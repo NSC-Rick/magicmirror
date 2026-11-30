@@ -1,0 +1,250 @@
+"""Shared domain constants for Magic Mirror Studio and Runtime.
+
+Both applications import from this module so state names, categories and
+action vocabularies never drift between Studio and Runtime.
+"""
+
+# ---------------------------------------------------------------------------
+# Runtime state machine
+# ---------------------------------------------------------------------------
+
+STATE_INITIALIZING = "INITIALIZING"
+STATE_DORMANT = "DORMANT"
+STATE_AWAKENING = "AWAKENING"
+STATE_GREETING = "GREETING"
+STATE_IDLE = "IDLE"
+STATE_LISTENING = "LISTENING"
+STATE_ACKNOWLEDGING = "ACKNOWLEDGING"
+STATE_THINKING = "THINKING"
+STATE_SPEAKING = "SPEAKING"
+STATE_REACTING = "REACTING"
+STATE_DEPARTING = "DEPARTING"
+STATE_MAINTENANCE = "MAINTENANCE"
+STATE_ERROR = "ERROR"
+
+RUNTIME_STATES = [
+    STATE_INITIALIZING,
+    STATE_DORMANT,
+    STATE_AWAKENING,
+    STATE_GREETING,
+    STATE_IDLE,
+    STATE_LISTENING,
+    STATE_ACKNOWLEDGING,
+    STATE_THINKING,
+    STATE_SPEAKING,
+    STATE_REACTING,
+    STATE_DEPARTING,
+    STATE_MAINTENANCE,
+    STATE_ERROR,
+]
+
+# Valid transitions. A transition not listed here is rejected by the runtime
+# state machine. ERROR is reachable from every state; DORMANT is always a
+# legal recovery target.
+TRANSITIONS = {
+    STATE_INITIALIZING: [STATE_DORMANT, STATE_MAINTENANCE, STATE_ERROR],
+    STATE_DORMANT: [STATE_AWAKENING, STATE_MAINTENANCE],
+    STATE_AWAKENING: [STATE_GREETING, STATE_IDLE, STATE_DORMANT],
+    STATE_GREETING: [STATE_IDLE, STATE_LISTENING, STATE_DORMANT],
+    STATE_IDLE: [
+        STATE_LISTENING,
+        STATE_GREETING,
+        STATE_DEPARTING,
+        STATE_DORMANT,
+        STATE_MAINTENANCE,
+    ],
+    STATE_LISTENING: [
+        STATE_ACKNOWLEDGING,
+        STATE_THINKING,
+        STATE_SPEAKING,
+        STATE_IDLE,
+        STATE_DEPARTING,
+        STATE_DORMANT,
+    ],
+    STATE_ACKNOWLEDGING: [STATE_THINKING, STATE_SPEAKING, STATE_LISTENING, STATE_DORMANT],
+    STATE_THINKING: [STATE_SPEAKING, STATE_REACTING, STATE_LISTENING, STATE_DORMANT],
+    STATE_SPEAKING: [STATE_LISTENING, STATE_IDLE, STATE_DEPARTING, STATE_DORMANT],
+    STATE_REACTING: [STATE_LISTENING, STATE_IDLE, STATE_SPEAKING, STATE_DORMANT],
+    STATE_DEPARTING: [STATE_DORMANT],
+    STATE_MAINTENANCE: [STATE_DORMANT, STATE_AWAKENING],
+    # ERROR may return to DORMANT for recovery.
+    STATE_ERROR: [STATE_DORMANT, STATE_INITIALIZING],
+}
+
+# Every state may fall into ERROR.
+for _state in RUNTIME_STATES:
+    if _state != STATE_ERROR and STATE_ERROR not in TRANSITIONS[_state]:
+        TRANSITIONS[_state].append(STATE_ERROR)
+
+# States that represent "something is actively engaging the guest".
+ACTIVE_STATES = [
+    STATE_AWAKENING,
+    STATE_GREETING,
+    STATE_LISTENING,
+    STATE_ACKNOWLEDGING,
+    STATE_THINKING,
+    STATE_SPEAKING,
+    STATE_REACTING,
+    STATE_DEPARTING,
+]
+
+# ---------------------------------------------------------------------------
+# Media
+# ---------------------------------------------------------------------------
+
+ASSET_TYPE_VIDEO = "video"
+ASSET_TYPE_AUDIO = "audio"
+ASSET_TYPE_IMAGE = "image"
+ASSET_TYPE_CHARACTER_REFERENCE = "character_reference"
+ASSET_TYPE_SOUND_EFFECT = "sound_effect"
+
+ASSET_TYPES = [
+    ASSET_TYPE_VIDEO,
+    ASSET_TYPE_AUDIO,
+    ASSET_TYPE_IMAGE,
+    ASSET_TYPE_CHARACTER_REFERENCE,
+    ASSET_TYPE_SOUND_EFFECT,
+]
+
+MEDIA_CATEGORY_AWAKENING = "awakening"
+MEDIA_CATEGORY_EMERGENCE = "emergence"
+MEDIA_CATEGORY_INTRODUCTION = "introduction"
+MEDIA_CATEGORY_GREETING = "greeting"
+MEDIA_CATEGORY_IDLE = "idle"
+MEDIA_CATEGORY_LISTENING = "listening"
+MEDIA_CATEGORY_ACKNOWLEDGMENT = "acknowledgment"
+MEDIA_CATEGORY_THINKING = "thinking"
+MEDIA_CATEGORY_EXTENDED_WAITING = "extended_waiting"
+MEDIA_CATEGORY_SPEAKING = "speaking"
+MEDIA_CATEGORY_REACTION = "reaction"
+MEDIA_CATEGORY_SPECIAL_EFFECT = "special_effect"
+MEDIA_CATEGORY_CLARIFICATION = "clarification"
+MEDIA_CATEGORY_ERROR = "error_fallback"
+MEDIA_CATEGORY_FAREWELL = "farewell"
+MEDIA_CATEGORY_DEPARTURE = "departure"
+
+MEDIA_CATEGORIES = [
+    MEDIA_CATEGORY_AWAKENING,
+    MEDIA_CATEGORY_EMERGENCE,
+    MEDIA_CATEGORY_INTRODUCTION,
+    MEDIA_CATEGORY_GREETING,
+    MEDIA_CATEGORY_IDLE,
+    MEDIA_CATEGORY_LISTENING,
+    MEDIA_CATEGORY_ACKNOWLEDGMENT,
+    MEDIA_CATEGORY_THINKING,
+    MEDIA_CATEGORY_EXTENDED_WAITING,
+    MEDIA_CATEGORY_SPEAKING,
+    MEDIA_CATEGORY_REACTION,
+    MEDIA_CATEGORY_SPECIAL_EFFECT,
+    MEDIA_CATEGORY_CLARIFICATION,
+    MEDIA_CATEGORY_ERROR,
+    MEDIA_CATEGORY_FAREWELL,
+    MEDIA_CATEGORY_DEPARTURE,
+]
+
+ALLOWED_UPLOAD_EXTENSIONS = {
+    "video": {".mp4", ".m4v", ".webm", ".mov"},
+    "audio": {".mp3", ".wav", ".ogg", ".m4a", ".flac"},
+    "image": {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"},
+}
+ALLOWED_EXTENSIONS = set().union(*ALLOWED_UPLOAD_EXTENSIONS.values())
+
+ORIENTATIONS = ["landscape", "portrait"]
+
+# ---------------------------------------------------------------------------
+# Character response library categories
+# ---------------------------------------------------------------------------
+
+RESPONSE_CATEGORIES = [
+    "greeting",
+    "acknowledgment",
+    "thinking",
+    "extended_processing",
+    "clarification",
+    "error",
+    "service_unavailable",
+    "farewell",
+]
+
+# ---------------------------------------------------------------------------
+# Experience Designer actions
+# ---------------------------------------------------------------------------
+
+ACTION_PLAY_VIDEO = "play_video"
+ACTION_PLAY_AUDIO = "play_audio"
+ACTION_WAIT = "wait"
+ACTION_SET_VOLUME = "set_volume"
+ACTION_SET_STATE = "set_state"
+ACTION_BLACK = "black"
+ACTION_LOOP_MEDIA = "loop_media"
+ACTION_STOP = "stop_sequence"
+
+EXPERIENCE_ACTIONS = [
+    ACTION_PLAY_VIDEO,
+    ACTION_PLAY_AUDIO,
+    ACTION_WAIT,
+    ACTION_SET_VOLUME,
+    ACTION_SET_STATE,
+    ACTION_BLACK,
+    ACTION_LOOP_MEDIA,
+    ACTION_STOP,
+]
+
+# Actions that reference a media asset via params.asset_id
+MEDIA_ACTIONS = {ACTION_PLAY_VIDEO, ACTION_PLAY_AUDIO, ACTION_LOOP_MEDIA}
+
+# ---------------------------------------------------------------------------
+# Event log
+# ---------------------------------------------------------------------------
+
+EVENT_TYPES = [
+    "studio_startup",
+    "runtime_startup",
+    "device_connected",
+    "device_disconnected",
+    "asset_upload",
+    "asset_transfer",
+    "checksum_verified",
+    "playback_started",
+    "playback_completed",
+    "playback_stopped",
+    "state_transition",
+    "character_selected",
+    "experience_executed",
+    "simulated_event",
+    "api_error",
+    "runtime_error",
+]
+
+SEVERITIES = ["debug", "info", "warning", "error"]
+
+# ---------------------------------------------------------------------------
+# API error codes (shared contract between Studio and Runtime)
+# ---------------------------------------------------------------------------
+
+ERR_UNAUTHORIZED = "unauthorized"
+ERR_VALIDATION = "validation_error"
+ERR_NOT_FOUND = "not_found"
+ERR_CONFLICT = "conflict"
+ERR_DUPLICATE_COMMAND = "duplicate_command"
+ERR_INVALID_STATE = "invalid_state_transition"
+ERR_ASSET_MISSING = "asset_missing"
+ERR_CHECKSUM_MISMATCH = "checksum_mismatch"
+ERR_PAYLOAD_TOO_LARGE = "payload_too_large"
+ERR_INTERNAL = "internal_error"
+ERR_BUSY = "runtime_busy"
+
+API_VERSION = "v1"
+
+RENDERING_MODES = [
+    "prerecorded",
+    "audio_reactive",
+    "cloud_lipsync",
+    "local_lipsync",
+    "procedural",
+]
+
+APP_NAME = "Magic Mirror Studio"
+APP_SUBTITLE = "Interactive Character Platform"
+RUNTIME_NAME = "Magic Mirror Runtime"
+VERSION = "0.1.0"

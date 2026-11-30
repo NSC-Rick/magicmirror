@@ -1,0 +1,68 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments
+venv/
+.venv/
+env/
+studio/venv/
+runtime/venv/
+
+# Environment & credentials
+.env
+*.env
+!.env.example
+*.pem
+*.key
+secrets.yaml
+secrets.yml
+config/local.yaml
+runtime/config.yaml
+studio/instance/
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+migrations/versions/*.pyc
+
+# Logs
+*.log
+logs/
+runtime/logs/
+
+# Media assets — owner-supplied artwork & large files stay local
+studio/storage/media/*
+!studio/storage/media/.gitkeep
+studio/storage/uploads/*
+!studio/storage/uploads/.gitkeep
+characters/*/media/
+runtime/media/
+runtime/assets/
+
+# Caches / tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.cache/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+
+# Misc
+*.tmp
+*.part
+node_modules/
