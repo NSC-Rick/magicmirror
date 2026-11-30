@@ -21,7 +21,10 @@ echo "Data:  $MM_HOME"
 echo "Installing OS dependencies…"
 sudo apt-get update
 sudo apt-get install -y python3 python3-venv python3-pip vlc libvlc-dev \
-  fonts-dejavu-core unclutter
+  fonts-dejavu-core unclutter grim imagemagick ffmpeg || \
+  sudo apt-get install -y python3 python3-venv python3-pip vlc libvlc-dev \
+  fonts-dejavu-core unclutter grim || true
+# grim = Wayland screenshot capture; imagemagick/ffmpeg = X11 fallbacks
 
 # -- Python environment --------------------------------------------------------
 echo "Creating virtual environment…"
@@ -49,6 +52,20 @@ volume: 60
 fullscreen: true
 display_env:
   DISPLAY: ":0"
+  WAYLAND_DISPLAY: "wayland-0"
+  XDG_RUNTIME_DIR: "/run/user/1000"
+display:
+  scaling_mode: fit
+  scale_percent: 100
+  offset_x: 0
+  offset_y: 0
+  fullscreen: true
+  hide_cursor: true
+  background_color: "#000000"
+  transition: direct_cut
+esp32:
+  transport: simulated    # simulated | none  (mqtt when firmware lands)
+screenshot_enabled: true
 log_file: $MM_HOME/logs/runtime.log
 max_upload_mb: 512
 state_timeouts:

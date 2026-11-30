@@ -1,4 +1,36 @@
-# v0.1.0 Commissioning Checklist
+# Commissioning Checklists
+
+## v0.2.0 — Sprint 2 (display / playback / maturity)
+
+Physical commissioning checklist — **none of these are claimed verified**;
+they require the real Pi + Studio pair:
+
+- [ ] Runtime starts successfully after boot (graphical session ready)
+- [ ] Studio connects to Runtime (`/api/v1/health`)
+- [ ] Runtime displays a pure black fullscreen surface (no desktop)
+- [ ] Persophany awakening animation plays
+- [ ] Video scales correctly to the 600×1024 portrait display (fit)
+- [ ] No window decorations visible
+- [ ] No desktop or taskbar visible
+- [ ] Mouse cursor is hidden
+- [ ] Playback progress reported accurately in Studio (position/duration/%)
+- [ ] Playback completion detected (status → `completed`)
+- [ ] Awakening transitions automatically to Idle when configured
+- [ ] Idle animation loops correctly
+- [ ] Return to Black works correctly (no desktop flash)
+- [ ] Maintenance Mode restores desktop access (VNC/local)
+- [ ] Resume Mirror Operation restores the black surface + DORMANT
+- [ ] Display calibration settings persist across restart
+- [ ] Remote display preview works or reports its limitation accurately
+- [ ] Audio playback validated (routing + volume)
+- [ ] Runtime recovers to DORMANT after reboot
+- [ ] Studio simulated device remains fully operational
+
+Environment notes from the dev Pi 3 commissioning (Trixie): Wayland +
+XWayland, VLC 3.0.24, DRM Video Accel hw decode, `DISPLAY=:0` via
+XWayland, rotated 600×1024.
+
+## v0.1.0 — Sprint 1
 
 ## Software acceptance (verified by automated tests + smoke test)
 

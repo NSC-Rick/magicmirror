@@ -35,15 +35,28 @@ Authorization: Bearer <device-api-token>
 | GET | `/assets` | Deployed asset index |
 | GET | `/assets/{id}` | Single asset metadata |
 | POST | `/assets/upload` | Multipart upload (`file` + form meta incl. `asset_id`, `checksum_sha256`). Stored via temp file + atomic rename; checksum-verified |
-| POST | `/playback/play` | `{asset_id}` or `{path}` (media-dir only), `loop`, `media_type` |
+| POST | `/playback/play` | `{asset_id}` or `{path}` (media-dir only), `loop`, `media_type`; response includes `playback` lifecycle block |
 | POST | `/playback/stop` | Stop current playback |
-| POST | `/playback/black` | Stop, show black frame, force DORMANT |
+| POST | `/playback/black` | Stop, show black frame on the persistent surface, force DORMANT |
 | POST | `/playback/volume` | `{volume: 0-100}` |
 | POST | `/character/select` | `{character_id}` |
 | POST | `/experiences/deploy` | `{experience: {id, name, steps:[...]}}` — persisted |
 | POST | `/experiences/execute` | `{experience_id}` or inline `{experience}`; `409 runtime_busy` if running |
 | POST | `/experiences/stop` | Cancel running sequence |
 | POST | `/events/simulate` | `{event, params}` — e.g. `presence`, `presence_lost` |
+| POST | `/animation/state` | `{state, character_id?}` — drive the animation lifecycle to a runtime state (validated against transitions) |
+| POST | `/characters/deploy` | `{profile}` — persist a character animation profile (categories → assets, selection modes, transitions, lighting cues) |
+| GET | `/characters` | Deployed animation profiles + active character |
+| DELETE | `/characters/{id}` | Remove a deployed animation profile |
+| GET | `/display/status` | Detected geometry, session type, fullscreen/scaling state, display availability |
+| GET/POST | `/display/config` | Read/update scaling (`fit|fill|stretch`), `scale` 50–150, `offset_x/y` ±500, `hide_cursor`, `background`; persisted to config.yaml |
+| POST | `/display/test` | Flash the black surface and return applied display geometry |
+| GET | `/display/screenshot` | Authenticated PNG capture; `X-Capture-Method`/`X-Capture-Timestamp`/`X-Capture-Warning` headers. `503 capture_failed` when no method works; `X-Capture-Warning` reports Wayland/hw-plane limitations |
+| POST | `/system/maintenance` | Enter maintenance: stop playback, release surface, suspend sequences + sensor wake, API stays up |
+| POST | `/system/resume` | Leave maintenance: restore black surface → DORMANT |
+| GET | `/esp32/status` | Coprocessor interface status (`simulated` vs real, zones, capabilities) |
+| POST | `/esp32/simulate` | `{event, params}` — inject a simulated ESP32 event (presence/motion/light/button) |
+| POST | `/esp32/command` | `{command, zone?, params?}` — lighting commands: `set_scene`, `set_brightness`, `set_color`, `start_effect`, `stop_effect`, `lighting_dormant`; zones `glass_leds`/`halo` |
 | POST | `/system/restart` | Soft restart: stop playback → INITIALIZING → DORMANT |
 
 ## Experience step vocabulary
@@ -58,6 +71,57 @@ Authorization: Bearer <device-api-token>
 | `set_state` | `{state}` (validated against transition rules) |
 | `black` | — |
 | `stop_sequence` | — |
+
+## Playback lifecycle
+
+`GET /status` and play responses carry a `playback` block driven by real
+player events (libvlc) rather than simulated timing:
+
+```json
+{
+  "playback": {
+    "asset_id": "...", "asset_name": "awakening.mp4",
+    "status": "active",
+    "position_ms": 1234, "duration_ms": 5600,
+    "percent_complete": 22.0, "loop": false,
+    "started_at": 1734…, "last_error": null,
+    "backend": "libvlc", "hw_accel": true
+  }
+}
+```
+
+`status` is one of `received, validated, starting, active, paused,
+completed, stopped, failed`. Internal frames (dormant black frame on the
+persistent surface) are never reported as playback. Rapid successive play
+commands are serialized — each gets its own lifecycle.
+
+## Animation lifecycle
+
+Characters are described by **animation profiles** deployed via
+`POST /characters/deploy`:
+
+```json
+{"character_id": "persophany",
+ "transition": "direct_cut",
+ "selection": {"idle": "weighted_random", "awakening": "sequential"},
+ "library": {
+   "awakening": [{"asset_id": "a3", "weight": 1, "repeat": 1}],
+   "idle":      [{"asset_id": "a1", "weight": 3},
+                 {"asset_id": "a2", "weight": 1}]},
+ "lighting": {"AWAKENING": {"zone": "halo", "scene": "awaken_ramp"}}}
+```
+
+Categories: `dormant, awakening, idle, listening, thinking, speaking,
+reaction, farewell, sleeping, ambient`. Selection modes (per category):
+`sequential`, `random`, `weighted_random`. Missing categories follow
+`shared.constants.ANIMATION_FALLBACKS` — a character works with an
+incomplete library. Transition types: `direct_cut`, `matched_frame`,
+`fade_black`, `crossfade` (reported `unsupported` on the single-surface
+libvlc backend — no composition pipeline).
+
+The default lifecycle maps to runtime states:
+`DORMANT → AWAKENING → IDLE → LISTENING → THINKING → SPEAKING → IDLE
+→ FAREWELL → DORMANT`.
 
 ## Runtime states
 

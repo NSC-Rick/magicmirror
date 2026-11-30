@@ -1,6 +1,8 @@
 [Unit]
 Description=Magic Mirror Runtime
-After=network-online.target graphical.target
+# Start after the display manager + network. Requires desktop autologin so a
+# graphical session (X11 or Wayland) actually exists at boot.
+After=network-online.target display-manager.service graphical.target
 Wants=network-online.target
 
 [Service]
@@ -12,8 +14,16 @@ ExecStart=__REPO__/runtime/venv/bin/python -m runtime.main
 Restart=always
 RestartSec=5
 
-# Ensure the player can reach the graphical session
+# --- Graphical session environment ---------------------------------------
+# X11 desktops: DISPLAY is enough.
+# Wayland (Pi OS default on Trixie): WAYLAND_DISPLAY + XDG_RUNTIME_DIR.
+# XWayland DISPLAY=:0 also lets cvlc fall back to the X11 path.
 Environment=DISPLAY=:0
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+
+# If your session differs, inspect it on the Pi:
+#   loginctl list-sessions && echo $XDG_RUNTIME_DIR
 
 [Install]
 WantedBy=graphical.target

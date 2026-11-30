@@ -18,11 +18,19 @@
 │  Magic Mirror Runtime (Raspberry Pi)                     │
 │  Flask API ── RuntimeContext                             │
 │    ├─ state_machine  (explicit, validated transitions)   │
-│    ├─ media_engine   (libvlc | cvlc | null backends)     │
+│    ├─ media_engine   (persistent fullscreen surface +    │
+│    │                  libvlc|cvlc|null backends,         │
+│    │                  event-driven lifecycle tracker)     │
+│    ├─ display        (scaling math: fit/fill/stretch,    │
+│    │                  offsets — pure, unit-tested)       │
+│    ├─ animation_eng. (per-character profiles: categories, │
+│    │                  selection modes, fallbacks, cues)  │
 │    ├─ asset_manager  (atomic, checksum-verified store)   │
 │    ├─ sequence_engine(cancellable experience executor)   │
 │    ├─ event_manager  (ring buffer + file log)            │
-│    └─ diagnostics    (psutil / /proc)                    │
+│    ├─ screenshot     (grim/scrot/ffmpeg capture)         │
+│    ├─ esp32          (pluggable coprocessor iface + sim) │
+│    └─ diagnostics    (psutil + /proc + display probing)  │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -64,6 +72,34 @@ it is never presented as hardware telemetry.
 Defined in `shared/constants` — 13 states with explicit transition rules.
 `ERROR` is reachable from every state; `DORMANT` is always a legal recovery
 target. Per-state timeouts (config) drive auto-departure from IDLE, etc.
+
+## Display & playback (v0.2)
+
+- **Persistent surface.** The libvlc backend keeps one fullscreen
+  `media_player` alive for the runtime's lifetime. Clips swap media on that
+  surface — no window recreation, no desktop exposure, no black flash.
+  Dormancy is a looping black frame on the same surface (marked `internal`
+  so it never appears in playback status or events).
+- **Scaling.** `runtime/display.py` holds pure math — `compute_scale` and
+  `cropped_size` for `fit`/`fill`/`stretch` plus scale-% and ±500px
+  offsets. OS-level rotation is authoritative; the runtime never rotates
+  media (no double rotation).
+- **Lifecycle.** `PlaybackTracker` follows real libvlc events:
+  `received → validated → starting → active → completed/stopped/failed`,
+  with position/duration/percent polled from the player. Rapid play
+  commands are serialized through a single in-flight tracker.
+- **Animation engine.** Character profiles map runtime states → animation
+  categories (`ANIMATION_LIFECYCLE`), pick assets via sequential /
+  random / weighted-random selection, and fall back through
+  `ANIMATION_FALLBACKS` when a category has no media — incomplete
+  libraries degrade gracefully. `direct_cut`/`matched_frame` are the
+  seamless transitions; `fade_black` inserts a deliberate gap; `crossfade`
+  is reported unsupported (single surface, no compositor).
+- **ESP32 boundary.** `runtime/esp32.py` is a pluggable interface with a
+  simulator (`SimulatedEsp32`) implementing the full surface — two
+  lighting zones (`glass_leds`, `halo`), inbound events, outbound lighting
+  cues. Transport is intentionally deferred until firmware exists
+  (UART/MQTT candidates documented); nothing hardware-specific is locked in.
 
 ## Provider architecture (future)
 

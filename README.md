@@ -1,6 +1,6 @@
 # Magic Mirror Studio
 
-**Interactive Character Platform — v0.1.0**
+**Interactive Character Platform — v0.2.0**
 
 Magic Mirror is a modular, extensible platform for building an interactive
 character mirror. It is *not* a traditional information-display Magic Mirror —
