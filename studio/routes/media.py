@@ -144,6 +144,10 @@ def api_upload():
         width=meta["width"],
         height=meta["height"],
         orientation=meta["orientation"],
+        codec=meta["codec"],
+        audio_codec=meta["audio_codec"],
+        frame_rate=meta["frame_rate"],
+        aspect_ratio=meta["aspect_ratio"],
         has_audio=meta["has_audio"],
         loop_eligible=request.form.get("loop_eligible", "true") != "false",
         storage_path=key,
@@ -217,6 +221,9 @@ def api_transfer(asset_id):
             "asset_type": asset.asset_type,
             "category": asset.category,
             "character_id": asset.character_id or "",
+            "width": asset.width or "",
+            "height": asset.height or "",
+            "duration_ms": int(asset.duration_sec * 1000) if asset.duration_sec else "",
             "checksum_sha256": asset.checksum_sha256,
         })
     except DeviceError as e:

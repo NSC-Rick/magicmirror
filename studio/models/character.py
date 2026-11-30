@@ -25,6 +25,8 @@ class Character(db.Model):
     voice_id = db.Column(db.String(160), default="")
     rendering_mode = db.Column(db.String(40), default="prerecorded")
     capabilities = db.Column(db.Text, default="[]")  # JSON list
+    animation_config = db.Column(db.Text, default="{}")  # JSON object (Sprint 2)
+    lighting_cues = db.Column(db.Text, default="{}")     # JSON object (Sprint 2)
     portrait_path = db.Column(db.String(512), default="")
     reference_sheet_path = db.Column(db.String(512), default="")
     status = db.Column(db.String(20), default="active")  # active | archived
@@ -45,6 +47,28 @@ class Character(db.Model):
     def capabilities_list(self, value):
         self.capabilities = json.dumps(value or [])
 
+    @property
+    def animation_config_dict(self):
+        try:
+            return json.loads(self.animation_config or "{}")
+        except (ValueError, TypeError):
+            return {}
+
+    @animation_config_dict.setter
+    def animation_config_dict(self, value):
+        self.animation_config = json.dumps(value or {})
+
+    @property
+    def lighting_cues_dict(self):
+        try:
+            return json.loads(self.lighting_cues or "{}")
+        except (ValueError, TypeError):
+            return {}
+
+    @lighting_cues_dict.setter
+    def lighting_cues_dict(self, value):
+        self.lighting_cues = json.dumps(value or {})
+
     def to_dict(self):
         return {
             "id": self.id,
@@ -61,6 +85,8 @@ class Character(db.Model):
             "voice_id": self.voice_id,
             "rendering_mode": self.rendering_mode,
             "capabilities": self.capabilities_list,
+            "animation_config": self.animation_config_dict,
+            "lighting_cues": self.lighting_cues_dict,
             "portrait_path": self.portrait_path,
             "reference_sheet_path": self.reference_sheet_path,
             "status": self.status,

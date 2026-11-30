@@ -137,3 +137,62 @@ class RuntimeClient:
 
     def restart(self):
         return self._request("POST", "/system/restart")
+
+    # -- Sprint 2: display, maintenance, animation, esp32 --------------------
+
+    def display_status(self):
+        return self._request("GET", "/display/status")
+
+    def set_display_config(self, config):
+        return self._request("POST", "/display/config", json=config)
+
+    def display_test(self):
+        return self._request("POST", "/display/test")
+
+    def screenshot(self):
+        """Returns (png_bytes, headers) — binary endpoint."""
+        try:
+            resp = requests.get(
+                self._url("/display/screenshot"),
+                headers=self._headers(), timeout=max(15, self.timeout))
+        except requests.RequestException as e:
+            raise DeviceError(f"connection failed: {e}", code="connection_error")
+        if resp.status_code != 200:
+            try:
+                msg = resp.json()["error"]["message"]
+            except (ValueError, KeyError):
+                msg = f"HTTP {resp.status_code}"
+            raise DeviceError(msg, code="capture_failed",
+                              status=resp.status_code)
+        return resp.content, dict(resp.headers)
+
+    def maintenance(self):
+        return self._request("POST", "/system/maintenance")
+
+    def resume(self):
+        return self._request("POST", "/system/resume")
+
+    def deploy_character_profile(self, profile):
+        return self._request("POST", "/characters/deploy",
+                             json={"profile": profile})
+
+    def character_profiles(self):
+        return self._request("GET", "/characters")
+
+    def animation_state(self, state, character_id=None):
+        payload = {"state": state}
+        if character_id:
+            payload["character_id"] = character_id
+        return self._request("POST", "/animation/state", json=payload)
+
+    def esp32_status(self):
+        return self._request("GET", "/esp32/status")
+
+    def esp32_simulate(self, event, params=None):
+        return self._request("POST", "/esp32/simulate",
+                             json={"event": event, "params": params or {}})
+
+    def esp32_command(self, command, zone=None, params=None):
+        return self._request("POST", "/esp32/command",
+                             json={"command": command, "zone": zone,
+                                   "params": params or {}})

@@ -26,7 +26,19 @@ class Device(db.Model):
     status = db.Column(db.String(20), default="unknown")  # online|offline|unknown
     last_seen_at = db.Column(db.DateTime, nullable=True)
     capabilities = db.Column(db.Text, default="{}")  # JSON object
+    display_config = db.Column(db.Text, default="{}")  # JSON object (Sprint 2)
     created_at = db.Column(db.DateTime, default=utcnow)
+
+    @property
+    def display_config_dict(self):
+        try:
+            return json.loads(self.display_config or "{}")
+        except (ValueError, TypeError):
+            return {}
+
+    @display_config_dict.setter
+    def display_config_dict(self, value):
+        self.display_config = json.dumps(value or {})
 
     @property
     def capabilities_dict(self):
@@ -58,6 +70,7 @@ class Device(db.Model):
             "status": self.status,
             "last_seen_at": self.last_seen_at.isoformat() if self.last_seen_at else None,
             "capabilities": self.capabilities_dict,
+            "display_config": self.display_config_dict,
         }
         if include_token:
             d["api_token"] = self.api_token

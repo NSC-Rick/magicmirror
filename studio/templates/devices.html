@@ -23,6 +23,7 @@
       <td class="dim">{{ d.last_seen_at or '—' }}</td>
       <td><div class="btn-row">
         <button class="btn sm" onclick="test('{{ d.id }}')">Test</button>
+        <a class="btn sm cyan" href="/devices/{{ d.id }}/display">Display</a>
         <button class="btn sm" onclick="diag('{{ d.id }}')">Diag</button>
         <button class="btn sm danger" onclick="del('{{ d.id }}')">×</button>
       </div></td>

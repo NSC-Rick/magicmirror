@@ -60,6 +60,8 @@ def create_app(config_object=Config):
 
     with app.app_context():
         db.create_all()
+        from .migrate_db import run_migrations
+        run_migrations()
         Path(app.config["STORAGE_DIR"]).mkdir(parents=True, exist_ok=True)
         from .seed import seed
         seed()

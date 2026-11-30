@@ -26,6 +26,18 @@ class SimulatedRuntime:
         self._events = []
         self._assets = {}  # asset_id -> meta
         self._experiences = {}
+        self._profiles = {}
+        self._display_cfg = dict(C.DISPLAY_DEFAULTS)
+        self._esp32_zones = {
+            z: {"scene": "off", "brightness": 0, "effect": None}
+            for z in C.ESP32_ZONES}
+        self._maintenance = False
+        self._playback = {
+            "asset_id": None, "asset_name": None, "status": None,
+            "position_ms": None, "duration_ms": None,
+            "percent_complete": None, "loop": False, "started_at": None,
+            "last_error": None, "backend": "simulated", "hw_accel": None,
+        }
         self._log("runtime_startup", "Simulated runtime initialized")
 
     # -- helpers -----------------------------------------------------------
@@ -76,6 +88,10 @@ class SimulatedRuntime:
             "current_asset": self.current_asset,
             "volume": self._volume,
             "uptime_sec": round(time.time() - self.started_at, 1),
+            "playback": dict(self._playback, simulated=True),
+            "maintenance": self._maintenance,
+            "esp32": {"connected": True, "transport": "simulated",
+                      "zones": self._esp32_zones, "simulated": True},
             "simulated": True,
         })
 
@@ -117,17 +133,29 @@ class SimulatedRuntime:
         if self.state in (C.STATE_DORMANT,):
             self._transition(C.STATE_AWAKENING)
         self.current_asset = asset_id or path
+        meta = self._assets.get(asset_id, {})
+        dur = meta.get("duration_ms") or 1000
+        self._playback.update({
+            "asset_id": asset_id, "asset_name": meta.get("name") or asset_id,
+            "status": C.PB_ACTIVE, "position_ms": 0,
+            "duration_ms": dur, "percent_complete": 0,
+            "loop": bool(loop), "started_at": time.time(),
+            "last_error": None,
+        })
         self._log("playback_started", f"simulated playback of {self.current_asset}",
                   data={"loop": loop})
-        return ok({"playing": self.current_asset, "state": self.state})
+        return ok({"playing": self.current_asset, "state": self.state,
+                   "playback": dict(self._playback)})
 
     def stop(self):
         self.current_asset = None
+        self._playback["status"] = C.PB_STOPPED
         self._log("playback_stopped", "simulated playback stopped")
         return ok({"stopped": True, "state": self.state})
 
     def black(self):
         self.current_asset = None
+        self._playback["status"] = C.PB_STOPPED
         if self.state != C.STATE_DORMANT:
             # Force-return to dormant; black is always a legal recovery target.
             prev = self.state
@@ -192,3 +220,102 @@ class SimulatedRuntime:
         self.state = C.STATE_DORMANT
         self._log("runtime_startup", "simulated runtime restarted")
         return ok({"restarted": True})
+
+    # -- Sprint 2 surface ----------------------------------------------------
+
+    def display_status(self):
+        return ok({
+            "detected": {"session_type": "simulated", "connected": True,
+                         "width": 600, "height": 1024, "refresh_hz": 60.0,
+                         "orientation": "portrait", "source": "simulated"},
+            "configured": dict(self._display_cfg),
+            "size": {"w": 600, "h": 1024, "source": "simulated"},
+            "surface_released": self._maintenance,
+            "simulated": True,
+        })
+
+    def set_display_config(self, config):
+        for k, v in (config or {}).items():
+            if k in self._display_cfg:
+                self._display_cfg[k] = v
+        self._log("display_config_changed", "simulated display config",
+                  data=config or {})
+        return ok({"configured": dict(self._display_cfg)})
+
+    def display_test(self):
+        self._log("display_config_changed", "display test (simulated)")
+        return ok({"tested": True, "display": self.display_status()["data"]})
+
+    def screenshot(self):
+        import base64 as b64
+        png = b64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAQAAAAAYLlVAAAAD0lEQVR42mNk"
+            "YPhfDwAChAI9jU77yAAAAABJRU5ErkJggg==")
+        return png, {"X-Capture-Method": "simulated",
+                     "X-Capture-Timestamp": str(time.time()),
+                     "X-Capture-Warning": "simulated capture"}
+
+    def maintenance(self):
+        self._maintenance = True
+        self.state = C.STATE_MAINTENANCE
+        self._log("maintenance_mode", "maintenance mode ON (simulated)")
+        return ok({"maintenance": True, "state": self.state})
+
+    def resume(self):
+        self._maintenance = False
+        self.state = C.STATE_DORMANT
+        self._log("maintenance_mode", "maintenance mode OFF (simulated)")
+        return ok({"maintenance": False, "state": self.state})
+
+    def deploy_character_profile(self, profile):
+        self._profiles[profile["character_id"]] = profile
+        self._log("character_selected",
+                  f"profile deployed {profile['character_id']} (simulated)")
+        return ok({"deployed": profile["character_id"]})
+
+    def character_profiles(self):
+        return ok({"profiles": self._profiles,
+                   "active_character_id": self.character_id})
+
+    def animation_state(self, state, character_id=None):
+        if character_id:
+            self.character_id = character_id
+        if state not in C.RUNTIME_STATES:
+            return err(C.ERR_VALIDATION, "unknown state")
+        prev = self.state
+        self.state = state
+        self._log("state_transition", f"{prev} -> {state} (simulated)")
+        return ok({"state": self.state})
+
+    def esp32_status(self):
+        return ok({"connected": True, "transport": "simulated",
+                   "zones": self._esp32_zones, "simulated": True})
+
+    def esp32_simulate(self, event, params=None):
+        if event not in C.ESP32_EVENTS:
+            return err(C.ERR_VALIDATION, f"unknown esp32 event '{event}'")
+        self._log("esp32_event", f"esp32 event: {event} (simulated)",
+                  data=params or {})
+        if event == "presence_detected" and self.state == C.STATE_DORMANT \
+                and not self._maintenance:
+            self.state = C.STATE_AWAKENING
+        return ok({"event": event, "state": self.state})
+
+    def esp32_command(self, command, zone=None, params=None):
+        if command not in C.ESP32_COMMANDS:
+            return err(C.ERR_VALIDATION, f"unknown command '{command}'")
+        zones = [zone] if zone else C.ESP32_ZONES
+        for z in zones:
+            if z not in self._esp32_zones:
+                return err(C.ERR_VALIDATION, f"unknown zone '{z}'")
+            st = self._esp32_zones[z]
+            p = params or {}
+            if command == "set_scene":
+                st["scene"] = p.get("scene", st["scene"])
+            elif command == "set_brightness":
+                st["brightness"] = p.get("brightness", st["brightness"])
+            elif command == "lighting_dormant":
+                st.update({"scene": "off", "brightness": 0, "effect": None})
+        self._log("esp32_command", f"{command} -> {zones} (simulated)",
+                  data=params or {})
+        return ok({"zones": zones, "applied": True, "simulated": True})

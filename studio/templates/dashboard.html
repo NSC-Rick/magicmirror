@@ -64,6 +64,18 @@
     </select>
   </div>
   <div class="card">
+    <h3>Playback</h3>
+    <div class="stat-row"><span class="k">Status</span><span id="pb_status">—</span></div>
+    <div class="stat-row"><span class="k">Asset</span><span id="pb_asset">—</span></div>
+    <div class="stat-row"><span class="k">Position</span><span id="pb_pos">—</span></div>
+    <div class="progress" id="pb_barwrap" style="display:block;margin:8px 0">
+      <div class="bar" id="pb_bar" style="width:0"></div></div>
+    <div class="stat-row"><span class="k">Loop</span><span id="pb_loop">—</span></div>
+    <div class="stat-row"><span class="k">Backend</span><span id="pb_backend">—</span></div>
+    <div class="stat-row"><span class="k">Last error</span><span id="pb_err" class="dim">none</span></div>
+    <div class="stat-row"><span class="k">Maintenance</span><span id="pb_maint">—</span></div>
+  </div>
+  <div class="card">
     <h3>Runtime Details</h3>
     <div class="stat-row"><span class="k">Device</span><span id="dname">{{ device.name }}</span></div>
     <div class="stat-row"><span class="k">Mode</span><span id="dmode">{{ device.mode }}</span></div>
@@ -105,6 +117,21 @@ async function poll() {
       g.memory_percent != null ? g.memory_percent + '%' : '—';
     document.getElementById('dstor').textContent =
       g.storage_free_mb != null ? g.storage_free_mb + ' MB' : '—';
+    const pb = s.playback || {};
+    document.getElementById('pb_status').textContent = pb.status || '—';
+    document.getElementById('pb_asset').textContent = pb.asset_name || '—';
+    document.getElementById('pb_pos').textContent =
+      pb.position_ms != null
+        ? Math.round(pb.position_ms/1000) + 's / ' + Math.round((pb.duration_ms||0)/1000) + 's'
+        : '—';
+    document.getElementById('pb_bar').style.width =
+      (pb.percent_complete || 0) + '%';
+    document.getElementById('pb_loop').textContent = pb.loop ? 'yes' : 'no';
+    document.getElementById('pb_backend').textContent =
+      (pb.backend || '—') + (pb.hw_accel ? ' (hw)' : '');
+    document.getElementById('pb_err').textContent = pb.last_error || 'none';
+    document.getElementById('pb_maint').textContent =
+      s.maintenance ? 'ON — desktop accessible' : 'off';
   } catch (e) { /* transient */ }
 }
 

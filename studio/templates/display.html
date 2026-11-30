@@ -1,0 +1,277 @@
+{% extends "base.html" %}
+{% block title %}Display — {{ device.name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div><h2>Display Configuration — {{ device.name }}</h2>
+    <div class="desc">Calibrate presentation on the physical mirror
+      <span class="badge {{ 'warn' if device.mode == 'simulated' else 'cyan' }}" id="devmode">{{ device.mode }}</span>
+      <span class="badge" id="maintBadge" style="display:none">maintenance</span></div>
+  </div>
+  <a class="btn" href="/devices/">← Devices</a>
+</div>
+
+<div class="grid cols-2">
+  <div class="card">
+    <h3>Detected Display</h3>
+    <div class="stat-row"><span class="k">Resolution</span><span id="det_res">—</span></div>
+    <div class="stat-row"><span class="k">Orientation</span><span id="det_orient">—</span></div>
+    <div class="stat-row"><span class="k">Refresh</span><span id="det_hz">—</span></div>
+    <div class="stat-row"><span class="k">Session</span><span id="det_sess">—</span></div>
+    <div class="stat-row"><span class="k">Source</span><span id="det_src">—</span></div>
+    <p class="dim mt">Orientation is managed by the OS
+      (Screen Configuration / wlr-randr). The runtime does not rotate the
+      display — it reads the detected geometry to scale correctly.</p>
+  </div>
+
+  <div class="card">
+    <h3>Calibration</h3>
+    <div class="form-row">
+      <div><label>Scaling mode</label>
+        <select id="c_mode" onchange="preview()">
+          {% for m in scaling_modes %}<option value="{{ m }}">{{ m }}</option>{% endfor %}
+        </select></div>
+      <div><label>Fullscreen</label>
+        <select id="c_full" onchange="preview()"><option value="true">fullscreen</option>
+          <option value="false">windowed</option></select></div>
+      <div><label>Character scale: <span id="scale_v">100</span>%</label>
+        <input type="range" min="{{ limits.scale_percent[0] }}" max="{{ limits.scale_percent[1] }}" step="1"
+          id="c_scale" value="100" oninput="scale_v.textContent=this.value;preview()"></div>
+      <div><label>Transition</label>
+        <select id="c_trans">
+          {% for t in transitions %}<option value="{{ t }}">{{ t.replace('_',' ') }}</option>{% endfor %}
+        </select></div>
+      <div><label>Horizontal offset (px): <span id="ox_v">0</span></label>
+        <input type="range" min="{{ limits.offset_x[0] }}" max="{{ limits.offset_x[1] }}" step="1"
+          id="c_ox" value="0" oninput="ox_v.textContent=this.value;preview()"></div>
+      <div><label>Vertical offset (px): <span id="oy_v">0</span></label>
+        <input type="range" min="{{ limits.offset_y[0] }}" max="{{ limits.offset_y[1] }}" step="1"
+          id="c_oy" value="0" oninput="oy_v.textContent=this.value;preview()"></div>
+      <div><label>Hide cursor</label>
+        <select id="c_cursor"><option value="true">hidden</option><option value="false">visible</option></select></div>
+      <div><label>Background</label>
+        <input type="text" id="c_bg" value="#000000"></div>
+    </div>
+    <div class="btn-row mt">
+      <button class="btn primary" onclick="save(true)">Apply to Device</button>
+      <button class="btn" onclick="save(false)">Save Only</button>
+      <button class="btn" onclick="testDisplay()">Test Display</button>
+      <button class="btn danger" onclick="resetDefaults()">Reset Defaults</button>
+    </div>
+  </div>
+</div>
+
+<div class="grid cols-2 mt">
+  <div class="card">
+    <h3>Preview <span class="dim" id="prev_info"></span></h3>
+    <div id="frame" style="position:relative;margin:0 auto;background:#000;
+      border:1px solid var(--border);overflow:hidden">
+      <div id="clip" style="position:absolute;background:linear-gradient(135deg,
+        var(--violet-dim),var(--cyan-dim));border:1px solid var(--violet);
+        display:flex;align-items:center;justify-content:center;color:var(--text-dim);
+        font-size:11px"></div>
+    </div>
+    <div class="dim mt" id="prev_math"></div>
+    <label>Preview source media (720×1280 default)</label>
+    <div class="form-row">
+      <div><input type="number" id="pv_w" value="720" oninput="preview()"></div>
+      <div><input type="number" id="pv_h" value="1280" oninput="preview()"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Remote Preview</h3>
+    <div class="btn-row" style="margin-bottom:10px">
+      <button class="btn cyan" onclick="shot()">Capture Screenshot</button>
+      <label class="flex" style="margin:0"><input type="checkbox" id="autoShot" style="width:auto"> auto-refresh (8s)</label>
+    </div>
+    <div id="shotBox" class="empty">No capture yet — screenshots are on-demand
+      to keep the Pi cool and network quiet.</div>
+    <div class="dim mt" id="shotMeta"></div>
+    <h3 class="mt">Maintenance</h3>
+    <div class="btn-row">
+      <button class="btn danger" onclick="maint(true)">Enter Maintenance Mode</button>
+      <button class="btn primary" onclick="maint(false)">Resume Mirror Operation</button>
+    </div>
+    <p class="dim">Maintenance releases the fullscreen surface so the Pi
+      desktop is reachable (VNC/mouse). Resume restores the black mirror.</p>
+  </div>
+</div>
+
+<div class="card mt">
+  <h3>ESP32 Coprocessor (simulated)</h3>
+  <div class="form-row">
+    <div><label>Simulated sensor event</label>
+      <select id="ev_name">{% for e in esp32_events %}<option>{{ e }}</option>{% endfor %}</select></div>
+    <div><label>Lighting command</label>
+      <select id="lc_cmd">{% for c in esp32_commands %}<option>{{ c }}</option>{% endfor %}</select></div>
+    <div><label>Zone</label>
+      <select id="lc_zone"><option value="">both zones</option>
+        {% for z in esp32_zones %}<option value="{{ z }}">{{ z }}</option>{% endfor %}</select></div>
+    <div><label>Scene / params</label>
+      <input type="text" id="lc_params" placeholder='{"scene":"idle_pulse"}'></div>
+  </div>
+  <div class="btn-row mt">
+    <button class="btn" onclick="esp32event()">Inject Event</button>
+    <button class="btn" onclick="esp32cmd()">Send Command</button>
+    <button class="btn" onclick="esp32status()">Zone Status</button>
+  </div>
+  <pre class="mono dim mt" id="esp32out" style="white-space:pre-wrap"></pre>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const DID = {{ device.id | tojson }};
+let DISP = {w: 600, h: 1024};
+let autoTimer = null;
+
+async function load() {
+  try {
+    const d = await api(`/devices/api/${DID}/display`);
+    const rt = d.runtime || {};
+    const det = rt.detected || {};
+    if (det.width) { DISP = {w: det.width, h: det.height}; }
+    else if (rt.size) { DISP = {w: rt.size.w, h: rt.size.h}; }
+    document.getElementById('det_res').textContent = det.width ? `${det.width} × ${det.height}` : 'unavailable';
+    document.getElementById('det_orient').textContent = det.orientation || '—';
+    document.getElementById('det_hz').textContent = det.refresh_hz ? det.refresh_hz + ' Hz' : '—';
+    document.getElementById('det_sess').textContent = det.session_type || '—';
+    document.getElementById('det_src').textContent = det.source || '—';
+    const cfg = Object.assign({}, rt.configured || {}, d.saved || {});
+    setCfg(cfg);
+    if (d.runtime && d.runtime.configured) {
+      document.getElementById('maintBadge').style.display = 'none';
+    }
+    preview();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+function setCfg(c) {
+  c_mode.value = c.scaling_mode || 'fit';
+  c_full.value = String(c.fullscreen !== false);
+  c_scale.value = c.scale_percent ?? 100; scale_v.textContent = c_scale.value;
+  c_ox.value = c.offset_x ?? 0; ox_v.textContent = c_ox.value;
+  c_oy.value = c.offset_y ?? 0; oy_v.textContent = c_oy.value;
+  c_trans.value = c.transition || 'direct_cut';
+  c_cursor.value = String(c.hide_cursor !== false);
+  c_bg.value = c.background_color || '#000000';
+}
+
+function cfg() {
+  return {
+    scaling_mode: c_mode.value,
+    fullscreen: c_full.value === 'true',
+    scale_percent: parseInt(c_scale.value),
+    offset_x: parseInt(c_ox.value),
+    offset_y: parseInt(c_oy.value),
+    transition: c_trans.value,
+    hide_cursor: c_cursor.value === 'true',
+    background_color: c_bg.value,
+  };
+}
+
+function preview() {
+  const vw = parseFloat(pv_w.value) || 720, vh = parseFloat(pv_h.value) || 1280;
+  const dw = DISP.w, dh = DISP.h;
+  const mode = c_mode.value;
+  const pct = parseInt(c_scale.value) / 100;
+  const fx = dw / vw, fy = dh / vh;
+  let f = mode === 'fill' ? Math.max(fx, fy) : Math.min(fx, fy);
+  if (mode === 'stretch') f = Math.max(fx, fy);
+  f *= pct;
+  const shownW = vw * f, shownH = vh * f;
+  const ox = parseInt(c_ox.value), oy = parseInt(c_oy.value);
+
+  const box = document.getElementById('frame');
+  const H = 340, W = Math.round(H * dw / dh);
+  box.style.width = W + 'px'; box.style.height = H + 'px';
+  box.style.background = c_bg.value;
+  const k = H / dh;
+  const clip = document.getElementById('clip');
+  clip.style.width = Math.round(shownW * k) + 'px';
+  clip.style.height = Math.round(shownH * k) + 'px';
+  clip.style.left = Math.round((dw - shownW) / 2 * k + ox * k) + 'px';
+  clip.style.top = Math.round((dh - shownH) / 2 * k + oy * k) + 'px';
+  clip.textContent = `${vw}×${vh} media`;
+  document.getElementById('prev_info').textContent = `display ${dw}×${dh}`;
+  const cw = Math.max(0, shownW - dw), ch = Math.max(0, shownH - dh);
+  document.getElementById('prev_math').textContent =
+    `scale ×${f.toFixed(3)} → ${Math.round(shownW)}×${Math.round(shownH)} on screen` +
+    ((cw || ch) ? ` · cropping ${Math.round(cw)}×${Math.round(ch)}px` : ' · no cropping');
+}
+
+async function save(apply) {
+  const payload = cfg(); payload.apply = apply;
+  try {
+    const r = await post(`/devices/api/${DID}/display`, payload);
+    toast(apply ? 'Applied to device' : 'Saved');
+    if (r.push_error) toast('Push failed: ' + r.push_error, 'err');
+  } catch (e) { toast(e.message, 'err'); }
+}
+function resetDefaults() {
+  setCfg({scaling_mode: 'fit', fullscreen: true, scale_percent: 100,
+    offset_x: 0, offset_y: 0, transition: 'direct_cut',
+    hide_cursor: true, background_color: '#000000'});
+  preview();
+}
+async function testDisplay() {
+  try { await post(`/devices/api/${DID}/display/test`); toast('Test sent'); }
+  catch (e) { toast(e.message, 'err'); }
+}
+
+async function shot() {
+  try {
+    const r = await fetch(`/devices/api/${DID}/screenshot`);
+    if (!r.ok) {
+      const b = await r.json().catch(() => ({}));
+      throw new Error((b.error && b.error.message) || 'capture failed');
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    shotBox.innerHTML = `<img src="${url}" style="width:100%;border-radius:8px">`;
+    shotBox.className = '';
+    shotMeta.textContent =
+      `method: ${r.headers.get('X-Capture-Method') || '?'} · ` +
+      new Date().toLocaleTimeString() +
+      (r.headers.get('X-Capture-Warning') ? ' · ' + r.headers.get('X-Capture-Warning') : '');
+  } catch (e) { shotBox.innerHTML = 'Capture unavailable: ' + e.message; }
+}
+document.getElementById('autoShot').onchange = function() {
+  if (this.checked) { shot(); autoTimer = setInterval(shot, 8000); }
+  else clearInterval(autoTimer);
+};
+
+async function maint(on) {
+  try {
+    const r = await post(`/devices/api/${DID}/${on ? 'maintenance' : 'resume'}`);
+    toast(on ? 'Maintenance ON — desktop accessible' : 'Mirror resumed');
+    document.getElementById('maintBadge').style.display = on ? 'inline-block' : 'none';
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function esp32event() {
+  try {
+    const r = await post(`/devices/api/${DID}/esp32/simulate`, {event: ev_name.value});
+    esp32out.textContent = JSON.stringify(r, null, 2);
+    toast('Event injected');
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function esp32cmd() {
+  let params = {};
+  try { params = JSON.parse(lc_params.value || '{}'); } catch { toast('bad params JSON', 'err'); return; }
+  try {
+    const r = await post(`/devices/api/${DID}/esp32/command`,
+      {command: lc_cmd.value, zone: lc_zone.value || null, params});
+    esp32out.textContent = JSON.stringify(r, null, 2);
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function esp32status() {
+  try {
+    const r = await api(`/devices/api/${DID}/esp32/status`);
+    esp32out.textContent = JSON.stringify(r, null, 2);
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+load(); preview();
+</script>
+{% endblock %}

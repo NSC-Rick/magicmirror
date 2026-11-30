@@ -27,6 +27,10 @@ class MediaAsset(db.Model):
     width = db.Column(db.Integer, nullable=True)
     height = db.Column(db.Integer, nullable=True)
     orientation = db.Column(db.String(16), default="")
+    codec = db.Column(db.String(40), default="")         # Sprint 2
+    audio_codec = db.Column(db.String(40), default="")   # Sprint 2
+    frame_rate = db.Column(db.Float, nullable=True)      # Sprint 2
+    aspect_ratio = db.Column(db.String(16), default="")  # Sprint 2
     has_audio = db.Column(db.Boolean, default=False)
     loop_eligible = db.Column(db.Boolean, default=True)
     enabled = db.Column(db.Boolean, default=True)
@@ -63,6 +67,10 @@ class MediaAsset(db.Model):
             "width": self.width,
             "height": self.height,
             "orientation": self.orientation,
+            "codec": self.codec,
+            "audio_codec": self.audio_codec,
+            "frame_rate": self.frame_rate,
+            "aspect_ratio": self.aspect_ratio,
             "has_audio": self.has_audio,
             "loop_eligible": self.loop_eligible,
             "enabled": self.enabled,
