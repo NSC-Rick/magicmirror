@@ -240,17 +240,26 @@ class SimulatedRuntime:
                 self._display_cfg[k] = v
         self._log("display_config_changed", "simulated display config",
                   data=config or {})
-        return ok({"configured": dict(self._display_cfg)})
+        return ok({"configured": dict(self._display_cfg),
+                   "applied": {"applied_now": [], "pending": [],
+                               "unsupported": []}, "simulated": True})
 
-    def display_test(self):
+    def display_refresh(self):
+        self._log("display_config_changed", "display refresh (simulated)")
+        return ok({"refreshed": True,
+                   "detection": {"width": 600, "height": 1024,
+                                 "session_type": "simulated",
+                                 "source": "simulated"},
+                   "simulated": True})
+
+    def display_test(self, seconds=None):
         self._log("display_config_changed", "display test (simulated)")
-        return ok({"tested": True, "display": self.display_status()["data"]})
+        return ok({"tested": True, "seconds": seconds or 8,
+                   "pattern": "600x1024", "simulated": True})
 
     def screenshot(self):
-        import base64 as b64
-        png = b64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAQAAAAAYLlVAAAAD0lEQVR42mNk"
-            "YPhfDwAChAI9jU77yAAAAABJRU5ErkJggg==")
+        from runtime.display import black_png_bytes
+        png = black_png_bytes(64, 64)
         return png, {"X-Capture-Method": "simulated",
                      "X-Capture-Timestamp": str(time.time()),
                      "X-Capture-Warning": "simulated capture"}

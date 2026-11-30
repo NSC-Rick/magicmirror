@@ -4,6 +4,7 @@ Values that cannot be measured are reported as None with a `supported: false`
 flag rather than being faked — Studio distinguishes measured/unavailable.
 """
 
+import glob
 import os
 import re
 import shutil
@@ -102,62 +103,202 @@ def _throttled():
         return None
 
 
-def probe_display():
-    """Best-effort display detection: session type, resolution, refresh,
-    orientation. Returns dict; unknown fields are None."""
+def _wayland_socket():
+    """Find a live Wayland socket even when the runtime was launched via SSH
+    (env vars absent). Returns (xdg_runtime_dir, socket_name) or None."""
+    for path in sorted(glob.glob("/run/user/*/wayland-*")):
+        name = os.path.basename(path)
+        if name.endswith(".lock"):
+            continue
+        if os.path.exists(path):
+            return os.path.dirname(path), name
+    return None
+
+
+def session_env(extra_env=None):
+    """Graphical-session environment: wayland|x11|none + env vars needed to
+    reach the compositor from an SSH-launched process."""
+    env = dict(extra_env or {})
+    for k, v in os.environ.items():
+        env.setdefault(k, v)
+
+    xdgr = env.get("XDG_RUNTIME_DIR")
+    wl = env.get("WAYLAND_DISPLAY")
+    sock = _wayland_socket()
+    if sock and not wl:
+        xdgr, wl = sock
+        env["XDG_RUNTIME_DIR"] = xdgr
+        env["WAYLAND_DISPLAY"] = wl
+    if not env.get("DISPLAY"):
+        env["DISPLAY"] = ":0"
+
+    if wl or env.get("XDG_SESSION_TYPE") == "wayland":
+        session = "wayland"
+    elif os.environ.get("DISPLAY") or env.get("DISPLAY"):
+        session = "x11" if not wl else "xwayland"
+    else:
+        session = "none"
+    return session, env
+
+
+_ROT = {"normal": 0, "left": 90, "inverted": 180, "right": 270,
+        "90": 90, "180": 180, "270": 270}
+
+
+def _parse_wlr_randr(text):
+    """Parse wlr-randr output into per-output dicts with effective geometry.
+
+        HDMI-A-1
+        Enabled: yes
+        Modes:
+          1024x600 px, 59.993000 Hz (preferred, current)
+        Position: 0,0
+        Transform: 270
+        Scale: 1.000000
+    """
+    outputs = {}
+    cur = None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("Enabled:"):
+            pass
+        m = re.match(r"^([A-Za-z][\w.-]*)$", s)
+        if m and not s.startswith(("Enabled", "Modes", "Position",
+                                  "Transform", "Scale", "Adaptive")):
+            cur = m.group(1)
+            outputs[cur] = {}
+            continue
+        if cur is None:
+            continue
+        out = outputs[cur]
+        if s.startswith("Enabled:"):
+            out["enabled"] = s.split(":", 1)[1].strip() == "yes"
+        elif "px," in s and "Hz" in s:
+            mm = re.match(r"(\d+)x(\d+)\s*px,\s*([\d.]+)\s*Hz\s*(.*)", s)
+            if mm:
+                flags = mm.group(4)
+                out["native_width"] = int(mm.group(1))
+                out["native_height"] = int(mm.group(2))
+                out["refresh_hz"] = float(mm.group(3))
+                if "current" in flags or "preferred" in flags:
+                    out["current"] = True
+        elif s.startswith("Transform:"):
+            out["transform"] = s.split(":", 1)[1].strip()
+        elif s.startswith("Scale:"):
+            try:
+                out["scale"] = float(s.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+        elif s.startswith("Position:"):
+            out["position"] = s.split(":", 1)[1].strip()
+    for name, out in outputs.items():
+        tw, th = out.get("native_width"), out.get("native_height")
+        deg = _ROT.get(str(out.get("transform", "normal")).lower(), 0)
+        if tw and th:
+            if deg in (90, 270):
+                out["width"], out["height"] = th, tw
+            else:
+                out["width"], out["height"] = tw, th
+            sc = out.get("scale") or 1.0
+            out["width"] = round(out["width"] / sc)
+            out["height"] = round(out["height"] / sc)
+        out["rotation_degrees"] = deg
+    return outputs
+
+
+def _parse_xrandr(text):
+    """Parse `xrandr --query` output. The connected line carries the
+    EFFECTIVE geometry (WxH+X+Y + rotation word); mode lines carry NATIVE
+    modes. `Screen 0: ... current W x H` is the effective framebuffer."""
+    info = {}
+    m = re.search(r"current\s+(\d+)\s+x\s+(\d+)", text)
+    if m:
+        info["screen_w"], info["screen_h"] = int(m.group(1)), int(m.group(2))
+    for line in text.splitlines():
+        m = re.search(r"^(\S+)\s+connected\s+(?:primary\s+)?"
+                      r"(\d+)x(\d+)\+(\d+)\+(\d+)"
+                      r"(?:\s+(left|right|inverted|normal))?",
+                      line)
+        if m:
+            info.update(
+                output=m.group(1),
+                width=int(m.group(2)), height=int(m.group(3)),
+                rotation=m.group(6) or "normal")
+    for line in text.splitlines():
+        m = re.match(r"\s+(\d+)x(\d+)\s+([\d.]+)\*", line)
+        if m:
+            info.setdefault("native_width", int(m.group(1)))
+            info.setdefault("native_height", int(m.group(2)))
+            info.setdefault("refresh_hz", float(m.group(3)))
+    if "width" not in info and "screen_w" in info:
+        info["width"], info["height"] = info["screen_w"], info["screen_h"]
+    info["rotation_degrees"] = _ROT.get(info.get("rotation", "normal"), 0)
+    return info
+
+
+def probe_display(display_env=None):
+    """Best-effort display detection: session type, effective resolution,
+    native mode, rotation, refresh. Prefers the compositor (wlr-randr) under
+    Wayland; falls back to xrandr / sysfs. All unmeasured fields are None."""
     info = {
-        "session_type": None,       # wayland | x11 | none | unknown
+        "session_type": None,       # wayland | x11 | xwayland | none
         "connected": None,
-        "width": None, "height": None,
+        "width": None, "height": None,        # effective (post-rotation)
+        "native_width": None, "native_height": None,
+        "rotation_degrees": None,
+        "transform": None,
         "refresh_hz": None,
-        "orientation": None,        # landscape|portrait from aspect
+        "orientation": None,        # landscape|portrait from effective aspect
+        "output": None,
         "source": None,
     }
-    env = os.environ
-    if env.get("WAYLAND_DISPLAY") or env.get("XDG_SESSION_TYPE") == "wayland":
-        info["session_type"] = "wayland"
-    elif env.get("DISPLAY"):
-        info["session_type"] = "x11"
-    else:
-        info["session_type"] = "unknown"
+    session, env = session_env(display_env)
+    info["session_type"] = session
 
-    # wlr-randr (wlroots compositors: labwc, wayfire, sway)
-    if shutil.which("wlr-randr") and info["session_type"] in ("wayland", "unknown"):
+    # wlr-randr (wlroots: labwc, wayfire, sway) — compositor-aware, Wayland only
+    if session in ("wayland", "xwayland", "none") and shutil.which("wlr-randr"):
         try:
-            out = subprocess.run(["wlr-randr"], capture_output=True,
-                                 text=True, timeout=5).stdout
-            m = re.search(r"(\d+)x(\d+)\s+px,\s+([\d.]+)\s*Hz", out)
-            if m:
-                info.update(width=int(m.group(1)), height=int(m.group(2)),
-                            refresh_hz=float(m.group(3)),
-                            connected=True, source="wlr-randr")
-        except (subprocess.SubprocessError, ValueError):
+            r = subprocess.run(["wlr-randr"], env=env, capture_output=True,
+                               text=True, timeout=5)
+            if r.returncode == 0:
+                outputs = _parse_wlr_randr(r.stdout)
+                for name, out in outputs.items():
+                    if out.get("enabled") and out.get("width"):
+                        info.update(
+                            connected=True, output=name,
+                            width=out["width"], height=out["height"],
+                            native_width=out.get("native_width"),
+                            native_height=out.get("native_height"),
+                            rotation_degrees=out.get("rotation_degrees"),
+                            transform=out.get("transform"),
+                            refresh_hz=out.get("refresh_hz"),
+                            source="wlr-randr")
+                        break
+        except (subprocess.SubprocessError, OSError):
             pass
 
     # xrandr (X11 / XWayland)
     if info["width"] is None and shutil.which("xrandr"):
         try:
-            env = dict(os.environ); env.setdefault("DISPLAY", ":0")
-            out = subprocess.run(["xrandr", "--query"], env=env,
-                                 capture_output=True, text=True,
-                                 timeout=5).stdout
-            m = re.search(r"connected.*?(\d+)x(\d+)\+0\+0.*?\*\s*([\d.]+)",
-                          out, re.S)
-            if not m:
-                m2 = re.search(r"\s(\d+)x(\d+)\s+([\d.]+)\*", out)
-                if m2:
-                    info.update(width=int(m2.group(1)),
-                                height=int(m2.group(2)),
-                                refresh_hz=float(m2.group(3)),
-                                connected=True, source="xrandr")
-            else:
-                info.update(width=int(m.group(1)), height=int(m.group(2)),
-                            refresh_hz=float(m.group(3)),
-                            connected=True, source="xrandr")
-        except (subprocess.SubprocessError, ValueError):
+            r = subprocess.run(["xrandr", "--query"], env=env,
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                parsed = _parse_xrandr(r.stdout)
+                if parsed.get("width"):
+                    info.update(
+                        connected=True,
+                        output=parsed.get("output"),
+                        width=parsed["width"], height=parsed["height"],
+                        native_width=parsed.get("native_width"),
+                        native_height=parsed.get("native_height"),
+                        rotation_degrees=parsed.get("rotation_degrees"),
+                        transform=parsed.get("rotation"),
+                        refresh_hz=parsed.get("refresh_hz"),
+                        source="xrandr")
+        except (subprocess.SubprocessError, OSError):
             pass
 
-    # /sys/class/drm fallback
+    # /sys/class/drm fallback — native mode only, no rotation info
     if info["width"] is None:
         try:
             for entry in sorted(os.listdir("/sys/class/drm")):
@@ -168,7 +309,8 @@ def probe_display():
                         first = _read(modes).split()[0]
                         w, h = first.split("x")
                         info.update(width=int(w), height=int(h),
-                                    connected=True,
+                                    native_width=int(w), native_height=int(h),
+                                    connected=True, output=entry,
                                     source=f"sysfs:{entry}")
                         break
         except (OSError, ValueError, IndexError):

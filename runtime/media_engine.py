@@ -17,7 +17,6 @@ Wayland WAYLAND_DISPLAY/XDG_RUNTIME_DIR) so the surface lands on the real
 monitor. Cursor hiding uses VLC's --mouse-hide-timeout.
 """
 
-import base64
 import logging
 import os
 import shutil
@@ -31,12 +30,6 @@ from shared import constants as C
 from . import display as dmod
 
 log = logging.getLogger("media_engine")
-
-# 64x64 black PNG used to hold a pure-black dormant frame.
-_BLACK_PNG_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAQAAAAAYLlVAAAAD0lEQVR42mNk"
-    "YPhfDwAChAI9jU77yAAAAABJRU5ErkJggg=="
-)
 
 
 class PlaybackTracker:
@@ -113,6 +106,8 @@ class PlayerBackend(ABC):
         self.config = config
         self.volume = getattr(config, "volume", 60)
 
+    last_geometry = None
+
     @abstractmethod
     def play(self, path, loop=False, media_type=None, meta=None) -> PlaybackHandle: ...
     @abstractmethod
@@ -120,6 +115,11 @@ class PlayerBackend(ABC):
     def release(self):
         """Drop the display surface entirely (maintenance mode)."""
         self.stop()
+    def reapply_geometry(self):
+        """Re-read display config into the renderer (no-op for backends
+        that only read config at play time)."""
+    def reapply_offsets(self, position_ms):
+        return False
     def set_volume(self, level):
         self.volume = max(0, min(100, int(level)))
     def tracker_position(self):
@@ -140,21 +140,35 @@ class LibVlcBackend(PlayerBackend):
         import vlc
         self._vlc = vlc
         self._tracker = tracker
-        self._display_cfg = display_cfg
-        self._display_size = display_size  # dict(w,h) or None
+        self._display_cfg = display_cfg    # SHARED dict — engine mutates in place
+        self._display_size = display_size  # SHARED dict (or None)
         self._on_event = on_event  # (event_name, payload) callback
         args = ["--no-video-title-show", "--quiet"]
         if display_cfg.get("hide_cursor", True):
             args.append("--mouse-hide-timeout=500")
         self._inst = vlc.Instance(*args)
-        self._player = self._inst.media_player_new()
-        self._player.audio_set_volume(self.volume)
-        self._fullscreen = bool(display_cfg.get("fullscreen", True))
-        self._generation = 0
+        self._player = None
         self._handle = None
-        self._attach_events()
+        self._last_play = None             # (path, loop, media_type, meta)
+        self._geometry_pending = False
+        self.last_geometry = None          # observability: last applied calc
         for k, v in (config.display_env or {}).items():
             os.environ.setdefault(k, str(v))
+        self._ensure_player()
+
+    # -- player lifecycle ------------------------------------------------------
+
+    def _ensure_player(self):
+        """Create the media_player on demand. After release() (maintenance)
+        the player is gone and must be rebuilt — this also rebuilds its
+        video window on the display session."""
+        if self._player is not None:
+            return self._player
+        self._player = self._inst.media_player_new()
+        self._player.audio_set_volume(self.volume)
+        self._attach_events()
+        log.info("libvlc media_player created")
+        return self._player
 
     # -- libvlc event wiring -------------------------------------------------
 
@@ -175,20 +189,29 @@ class LibVlcBackend(PlayerBackend):
                         lambda e: self._evt("length", e.u.new_length))
         em.event_attach(vlc.EventType.MediaPlayerTimeChanged,
                         lambda e: self._evt("time", e.u.new_time))
+        em.event_attach(vlc.EventType.MediaPlayerVout,
+                        lambda e: self._evt("vout"))
 
     def _evt(self, name, value=None):
         t = self._tracker
         if t.internal:
-            # internal frames (black surface) must not pollute lifecycle
-            if name in ("stopped", "ended"):
+            # internal frames (black surface, test pattern): keep the
+            # lifecycle clean AND reset view state so stale calibration
+            # can't distort the system surfaces.
+            if name in ("playing", "vout"):
+                self._schedule_geometry(internal=True)
+            elif name in ("stopped", "ended"):
                 self._finish()
             elif name == "error":
                 self._finish("internal frame error")
+                log.warning("internal surface playback error")
             return
         try:
             if name == "playing":
                 t.status = C.PB_ACTIVE
-                self._apply_geometry()
+                self._schedule_geometry()
+            elif name == "vout":
+                self._schedule_geometry()
             elif name == "paused":
                 t.status = C.PB_PAUSED
             elif name == "stopped":
@@ -206,6 +229,8 @@ class LibVlcBackend(PlayerBackend):
                 t.duration_ms = int(value) if value and value > 0 else None
             elif name == "time":
                 t.position_ms = int(value)
+                if self._geometry_pending:
+                    self._schedule_geometry()
         except Exception:
             pass
         try:
@@ -219,107 +244,190 @@ class LibVlcBackend(PlayerBackend):
             h.finish(error)
 
     # -- geometry ------------------------------------------------------------
+    #
+    # Geometry is applied off the libvlc event thread (python-vlc docs warn
+    # against calling back into libvlc from callbacks) and retried until the
+    # vout reports real video dimensions — 'playing' can fire before they
+    # are known, which was a silent no-op before.
 
-    def _apply_geometry(self):
-        """Apply scaling mode, character scale and offsets once video size
-        is known (called on 'playing' and after config changes)."""
+    def _schedule_geometry(self, internal=False):
+        self._geometry_pending = not internal
+        threading.Timer(0, self._apply_geometry_now).start()
+
+    def _video_size(self):
+        """Original (unpadded) video dims. Asset metadata wins when present
+        (croppadd inflates the vout-reported size); vout is the fallback."""
+        meta = (self._last_play or (None, None, None, {}))[3] or {}
+        try:
+            mw, mh = int(meta.get("width") or 0), int(meta.get("height") or 0)
+        except (TypeError, ValueError):
+            mw = mh = 0
+        if mw and mh:
+            return mw, mh, "meta"
+        try:
+            w, h = self._player.video_get_size(0)
+        except Exception:
+            w = h = 0
+        if w and h:
+            return w, h, "vout"
+        return 0, 0, "none"
+
+    def _apply_geometry_now(self):
+        if self._player is None:
+            return
         cfg = self._display_cfg
         disp = self._display_size or {}
         dw, dh = disp.get("w"), disp.get("h")
+        vw, vh, dim_src = self._video_size()
+        internal = self._tracker.internal
+        geom = dmod.render_geometry(
+            "fit" if internal else cfg.get("scaling_mode", "fit"),
+            vw, vh, dw, dh,
+            100 if internal else cfg.get("scale_percent", 100),
+            0 if internal else cfg.get("offset_x", 0),
+            0 if internal else cfg.get("offset_y", 0))
         try:
-            vw = self._player.video_get_size(0)[0]
-            vh = self._player.video_get_size(0)[1]
-        except Exception:
-            vw = vh = 0
-        f = dmod.compute_scale(cfg.get("scaling_mode", "fit"),
-                               vw, vh, dw, dh,
-                               cfg.get("scale_percent", 100))
-        try:
-            if cfg.get("scaling_mode") == "stretch" and dw and dh:
-                self._player.video_set_aspect_ratio(f"{dw}:{dh}")
+            if geom["aspect"]:
+                self._player.video_set_aspect_ratio(geom["aspect"])
             else:
                 self._player.video_set_aspect_ratio(None)
-            if f:
-                self._player.video_set_scale(f)
-            else:
-                self._player.video_set_scale(0)  # autoscale = fit
+            self._player.video_set_scale(geom["scale"] or 0)
+            applied = True
         except Exception as e:
+            applied = False
             log.warning("geometry apply failed: %s", e)
+        geom.update({"video": [vw, vh], "display": [dw, dh],
+                     "dim_source": dim_src, "backend_ok": applied,
+                     "internal": internal})
+        self.last_geometry = geom
+        if applied and dim_src != "none":
+            self._geometry_pending = False
+        log.info("geometry applied: %s", geom)
+
+    def reapply_geometry(self):
+        """Called by MediaEngine when display config changes."""
+        self._schedule_geometry(internal=self._tracker.internal)
+        # fullscreen can change live too
+        try:
+            if self._player is not None:
+                self._player.set_fullscreen(
+                    bool(self._display_cfg.get("fullscreen", True)))
+        except Exception:
+            pass
+
+    def reapply_offsets(self, position_ms):
+        """Offsets live in media options (croppadd) — they can only change
+        by restarting playback. We restart at the current position so the
+        change is near-live; returns True if a restart happened."""
+        if not self._last_play:
+            return False
+        path, loop, media_type, meta = self._last_play
+        log.info("replaying %s at %dms to apply offsets", path,
+                 position_ms or 0)
+        self.play(path, loop=loop, media_type=media_type, meta=meta,
+                  start_ms=position_ms)
+        return True
 
     # -- surface --------------------------------------------------------------
 
-    def _media_with_options(self, path, loop, meta):
+    def _media_with_options(self, path, loop, meta, start_ms=None):
         media = self._inst.media_new(str(path))
         if loop:
             media.add_option("input-repeat=-1")
-        # Pixel offsets via croppadd (needs video dims from asset metadata)
-        try:
-            vw_meta = int(meta.get("width")) if meta else None
-            vh_meta = int(meta.get("height")) if meta else None
-        except (TypeError, ValueError):
-            vw_meta = vh_meta = None
-        if vw_meta and vh_meta:
-            cfg = self._display_cfg
-            disp = self._display_size or {}
-            f = dmod.compute_scale(cfg.get("scaling_mode", "fit"),
-                                   vw_meta, vh_meta,
-                                   disp.get("w"), disp.get("h"),
-                                   cfg.get("scale_percent", 100))
-            pads = dmod.compute_padding(cfg.get("offset_x", 0),
-                                        cfg.get("offset_y", 0), f)
-            if any(pads.values()):
-                flt = "croppadd{" + ",".join(
-                    f"{k}={v}" for k, v in pads.items() if v) + "}"
-                media.add_option(f":video-filter={flt}")
+        if media_type == "image":
+            # VLC's image demuxer defaults to ~10s per image; -1 = hold.
+            media.add_option("image-duration=-1")
+        if start_ms:
+            media.add_option(f"start-time={max(0, start_ms) / 1000.0}")
+        cfg = self._display_cfg
+        ox, oy = cfg.get("offset_x", 0), cfg.get("offset_y", 0)
+        if ox or oy:
+            vw, vh, src = self._video_size()
+            if not vw or not vh:
+                try:
+                    vw = int(meta.get("width")) if meta else 0
+                    vh = int(meta.get("height")) if meta else 0
+                except (TypeError, ValueError):
+                    vw = vh = 0
+                src = "meta" if vw and vh else "none"
+            if vw and vh:
+                disp = self._display_size or {}
+                geom = dmod.render_geometry(
+                    cfg.get("scaling_mode", "fit"), vw, vh,
+                    disp.get("w"), disp.get("h"),
+                    cfg.get("scale_percent", 100), ox, oy)
+                pads = geom["pads"]
+                if pads:
+                    # croppadd pads the decoded frame in *video* pixels —
+                    # twice the visual offset, because VLC centers the
+                    # padded frame: 2p shifts content by p.
+                    flt = "croppadd{" + ",".join(
+                        f"{k}={v * 2}" for k, v in pads.items()) + "}"
+                    media.add_option(f"video-filter={flt}")
+                    log.info("offsets via %s (src=%s)", flt, src)
         return media
 
-    def play(self, path, loop=False, media_type=None, meta=None):
+    def play(self, path, loop=False, media_type=None, meta=None, start_ms=None):
+        player = self._ensure_player()
         self.stop()
+        self._last_play = (str(path), loop, media_type, meta or {})
         t = self._tracker
         t.status = C.PB_STARTING
         t.position_ms = None
         t.duration_ms = None
         handle = PlaybackHandle()
-        media = self._media_with_options(path, loop, meta)
-        self._player.set_media(media)
+        media = self._media_with_options(path, loop, meta, start_ms)
+        player.set_media(media)
         self._handle = handle
-        self._player.play()
-        if self._fullscreen:
-            # apply on both old+new vout; harmless if already fullscreen
+        self._geometry_pending = True
+        player.play()
+        if self._display_cfg.get("fullscreen", True):
             try:
-                self._player.set_fullscreen(True)
+                player.set_fullscreen(True)
             except Exception:
                 pass
-        handle._cancel = lambda: self._player.stop()
+        handle._cancel = player.stop
+        log.info("play %s loop=%s", path, loop)
         return handle
 
     def stop(self):
         try:
-            self._player.stop()
+            if self._player is not None:
+                self._player.stop()
         except Exception:
             pass
         if self._handle and not self._handle.done.is_set():
             self._handle.finish()
 
     def release(self):
-        """Release the video surface — window closes, desktop accessible."""
+        """Release the video surface — destroys the media_player so its
+        window closes and the desktop becomes accessible (maintenance)."""
         self.stop()
         try:
-            # Set a null media so the vout tears down fully.
-            self._player.set_media(self._inst.media_new("fake:///dev/null"))
-            self._player.stop()
+            if self._player is not None:
+                self._player.set_fullscreen(False)
         except Exception:
             pass
+        try:
+            if self._player is not None:
+                self._player.release()
+        except Exception:
+            pass
+        self._player = None
+        log.info("libvlc player released — surface dropped")
 
     def set_volume(self, level):
         super().set_volume(level)
         try:
-            self._player.audio_set_volume(self.volume)
+            if self._player is not None:
+                self._player.audio_set_volume(self.volume)
         except Exception:
             pass
 
     def tracker_position(self):
         try:
+            if self._player is None:
+                return None, None
             return self._player.get_time(), self._player.get_length()
         except Exception:
             return None, None
@@ -336,6 +444,7 @@ class CvlcBackend(PlayerBackend):
         super().__init__(config)
         self._tracker = tracker
         self._display_cfg = display_cfg
+        self._display_size = display_size
         self._on_event = on_event
         self._proc = None
         self._handle = None
@@ -414,17 +523,39 @@ class CvlcBackend(PlayerBackend):
 class NullBackend(PlayerBackend):
     name = "null"
     reports_position = True
+    supports_offsets = True
 
     def __init__(self, config, tracker, display_cfg, display_size, on_event):
         super().__init__(config)
         self._tracker = tracker
+        self._display_cfg = display_cfg
+        self._display_size = display_size
         self._on_event = on_event
         self.current = None
         self._handle = None
         self._started = None
         self._duration_ms = 1000
+        self._last_meta = {}
+
+    def reapply_geometry(self):
+        """Computes what the calibration would do — lets tests verify that
+        config changes reach the backend without a real vout."""
+        meta = self._last_meta
+        try:
+            vw = int(meta.get("width") or 0)
+            vh = int(meta.get("height") or 0)
+        except (TypeError, ValueError):
+            vw = vh = 0
+        disp = self._display_size or {}
+        cfg = self._display_cfg
+        self.last_geometry = dmod.render_geometry(
+            cfg.get("scaling_mode", "fit"), vw, vh,
+            disp.get("w"), disp.get("h"),
+            cfg.get("scale_percent", 100),
+            cfg.get("offset_x", 0), cfg.get("offset_y", 0))
 
     def play(self, path, loop=False, media_type=None, meta=None):
+        self._last_meta = meta or {}
         self.stop()
         handle = PlaybackHandle()
         self.current = str(path)
@@ -484,21 +615,47 @@ class MediaEngine:
             getattr(config, "display", {}) or {})
         if problems:
             log.warning("display config problems: %s", problems)
-        self.display_size = self._detect_display_size(config)
+        # Always a dict (empty when undetected) so the backend's shared
+        # reference can be mutated in place when geometry is learned later.
+        self.display_size = self._detect_display_size(config) or {}
         self.tracker = PlaybackTracker(backend_name="pending")
         self._on_event_cb = on_event
         self.backend = self._select_backend(config)
         self.tracker.backend = self.backend.name
         self.black_frame = Path(config.media_dir) / ".black.png"
-        if not self.black_frame.exists():
-            try:
-                self.black_frame.write_bytes(base64.b64decode(_BLACK_PNG_B64))
-            except OSError:
-                pass
+        self.test_frame = Path(config.media_dir) / ".testpattern.png"
         self._current = None
         self._play_lock = threading.Lock()
         self._surface_released = False
         self._generation = 0
+        self._end_black = False      # auto-return to black on clip end/error
+        self._test_timer = None
+        self._ensure_black_frame()
+        log.info("media engine: backend=%s display=%s cfg=%s",
+                 self.backend.name, self.display_size, self.display_cfg)
+
+    def _ensure_black_frame(self):
+        """Validate the cached black PNG with a real decode; regenerate if
+        missing or corrupt (a stale bad asset from an older version must not
+        survive the upgrade)."""
+        if self.black_frame.exists():
+            ok, info = dmod.validate_png(
+                self.black_frame.read_bytes())
+            if ok:
+                return True
+            log.warning("cached black frame invalid (%s) — regenerating",
+                        info)
+        try:
+            data = dmod.black_png_bytes(64, 64)
+            self.black_frame.write_bytes(data)
+            ok, info = dmod.validate_png(data)
+            if not ok:
+                log.error("generated black frame failed validation: %s", info)
+                return False
+            return True
+        except OSError as e:
+            log.error("cannot write black frame: %s", e)
+            return False
 
     # -- setup ---------------------------------------------------------------
 
@@ -529,43 +686,121 @@ class MediaEngine:
             except (ValueError, AttributeError):
                 pass
         from . import diagnostics
-        probed = diagnostics.probe_display()
+        probed = diagnostics.probe_display(
+            getattr(config, "display_env", None))
         if probed.get("width") and probed.get("height"):
             return {"w": probed["width"], "h": probed["height"],
                     "source": "detected"}
         return None
 
+    def refresh_display(self):
+        """Re-probe the compositor/display and adopt effective geometry —
+        no restart required (MM-005). Returns the fresh detection dict."""
+        from . import diagnostics
+        probed = diagnostics.probe_display(
+            getattr(self.config, "display_env", None))
+        if probed.get("width") and probed.get("height"):
+            if self.display_size is None:
+                self.display_size = {}
+            self.display_size.update(
+                w=probed["width"], h=probed["height"], source="detected")
+            log.info("display refreshed: %sx%s via %s",
+                     probed["width"], probed["height"], probed.get("source"))
+            if self.tracker.status == C.PB_ACTIVE or self.tracker.internal:
+                self.backend.reapply_geometry()
+        else:
+            log.warning("display refresh: no geometry detected (%s)",
+                        probed.get("source"))
+        return probed
+
     def _on_event(self, name, snapshot):
         if self.tracker.internal:
-            return  # black/internal frames never emit lifecycle events
+            return  # internal frames never emit lifecycle events
+        # Manual playback reaching its end returns the surface to the safe
+        # black state — a finished or failed clip must never leave the last
+        # frame frozen or the desktop exposed. (Animation-driven clips set
+        # _end_black=False; the animation engine owns those transitions.)
+        if name in ("ended", "error") and self._end_black:
+            log.info("playback %s — returning to black surface", name)
+            threading.Timer(0.2, self.black).start()
         if self._on_event_cb:
             self._on_event_cb(name, snapshot)
 
     # -- display configuration ---------------------------------------------------
 
     def set_display_config(self, cfg):
-        new_cfg, problems = dmod.validate_display_config({**self.display_cfg, **(cfg or {})})
-        self.display_cfg = new_cfg
+        """Validate + apply a display config. Returns (problems, applied).
+
+        IMPORTANT: display_cfg / display_size are mutated IN PLACE — the
+        backend holds references to these exact dicts. Rebinding them was
+        the v0.2.0 defect that made every calibration control a no-op.
+        """
+        merged = {**self.display_cfg, **(cfg or {})}
+        new_cfg, problems = dmod.validate_display_config(merged)
+        self.display_cfg.clear()
+        self.display_cfg.update(new_cfg)
+        applied = {"applied_now": [], "pending": [], "unsupported": []}
+
         disp = (cfg or {}).get("resolution")
         if disp:
             try:
                 w, h = str(disp).lower().split("x")
-                self.display_size = {"w": int(w), "h": int(h), "source": "configured"}
+                if self.display_size is None:
+                    self.display_size = {}
+                self.display_size.update(
+                    w=int(w), h=int(h), source="configured")
+                applied["applied_now"].append("resolution")
             except (ValueError, AttributeError):
                 problems.append("resolution must be like 600x1024")
-        if self.backend.name == "libvlc" and self.tracker.status == C.PB_ACTIVE:
-            self.backend._apply_geometry()
-        return problems
+
+        # Non-black background is outside libvlc's letterbox colour control —
+        # stored for Studio preview/test pattern but reported honestly.
+        if cfg.get("background_color", "#000000") not in ("#000", "#000000"):
+            applied["unsupported"].append(
+                "background_color (rendering is always black)")
+
+        if "hide_cursor" in cfg:
+            applied["pending"].append("hide_cursor (applies on restart)")
+
+        # Geometry + fullscreen apply live on libvlc; cvlc reads config only
+        # at process spawn → next play.
+        playing = self.tracker.status == C.PB_ACTIVE or self.tracker.internal
+        if self.backend.name == "libvlc":
+            if playing:
+                self.backend.reapply_geometry()
+                applied["applied_now"].extend(
+                    ["scaling_mode", "scale_percent", "fullscreen"])
+            else:
+                applied["pending"].append("geometry (no active playback)")
+            if "offset_x" in cfg or "offset_y" in cfg:
+                if self.tracker.status == C.PB_ACTIVE:
+                    pos, _ = self.backend.tracker_position()
+                    if self.backend.reapply_offsets(pos):
+                        applied["applied_now"].append(
+                            "offsets (playback restarted at position)")
+                    else:
+                        applied["pending"].append("offsets (next playback)")
+                else:
+                    applied["pending"].append("offsets (next playback)")
+        elif playing:
+            applied["pending"].append(
+                f"all display settings (backend '{self.backend.name}' "
+                "applies them on next playback)")
+        log.info("display config set: cfg=%s applied=%s problems=%s",
+                 new_cfg, applied, problems)
+        return problems, applied
 
     # -- playback ----------------------------------------------------------------
 
     def play(self, path, loop=False, media_type=None, asset_id=None,
-             asset_name=None, meta=None):
+             asset_name=None, meta=None, end_black=True):
         """Serialized playback entry — a playlock + generation counter keeps
         rapid successive commands from interleaving tracker updates."""
         with self._play_lock:
+            self._cancel_test()
             self._generation += 1
             self._surface_released = False
+            self._end_black = bool(end_black) and not loop
             t = self.tracker
             t.asset_id = asset_id
             t.asset_name = asset_name or os.path.basename(str(path))
@@ -576,6 +811,7 @@ class MediaEngine:
             t.status = C.PB_VALIDATED
             self._current = str(path)
             t.internal = False
+            log.info("play %s loop=%s meta=%s", path, loop, meta)
             handle = self.backend.play(path, loop=loop,
                                        media_type=media_type, meta=meta)
             if t.status in (C.PB_RECEIVED, C.PB_VALIDATED):
@@ -584,37 +820,97 @@ class MediaEngine:
 
     def stop(self):
         with self._play_lock:
+            self._cancel_test()
             self._current = None
             self.backend.stop()
             if self.tracker.status not in (C.PB_FAILED, C.PB_COMPLETED):
                 self.tracker.status = C.PB_STOPPED
+            log.info("playback stopped by command")
+
+    def _play_internal(self, path):
+        """System surface (black frame / test pattern): plays on the same
+        persistent surface but is invisible to the playback lifecycle."""
+        t = self.tracker
+        t.internal = True
+        self._end_black = False
+        self.backend.play(path, loop=True, media_type="image")
+        t.status = C.PB_STOPPED
+        t.position_ms = None
+        t.duration_ms = None
 
     def black(self):
         """Dormant black — persistent surface holds a pure black frame."""
         with self._play_lock:
+            self._cancel_test()
             self._current = None
+            self._surface_released = False
             self.tracker.asset_id = None
             self.tracker.asset_name = None
-            if self.black_frame.exists():
-                t = self.tracker
-                t.internal = True
-                self.backend.play(self.black_frame, loop=True,
-                                  media_type="image")
-                # internal frame: surface active, lifecycle reports "stopped"
-                t.status = C.PB_STOPPED
-                t.position_ms = None
-                t.duration_ms = None
-            else:
-                self.backend.stop()
-                self.tracker.status = C.PB_STOPPED
+            if self._ensure_black_frame():
+                self._play_internal(self.black_frame)
+                log.info("black surface active")
+                return {"black": True, "surface": "black_frame"}
+            # PNG unusable — still keep the surface up; VLC's window
+            # background is black so a stopped-but-present vout is the
+            # least-bad fallback, and it beats exposing the desktop.
+            self.backend.stop()
+            self.tracker.status = C.PB_STOPPED
+            log.error("black frame unavailable — surface stopped only")
+            return {"black": False, "surface": "stopped",
+                    "error": "black frame asset unavailable"}
+
+    def test_display(self, seconds=8):
+        """Show a calibration pattern fullscreen, then auto-restore the black
+        surface. Explicit exit: any play/black/maintenance command."""
+        with self._play_lock:
+            self._cancel_test()
+            if self._surface_released:
+                # Pattern would rebuild the vout and auto-black would then
+                # break maintenance mode — refuse rather than half-apply.
+                return {"tested": False,
+                        "error": "surface released — exit maintenance first"}
+            w, h = 600, 1024
+            if self.display_size:
+                w = self.display_size.get("w") or w
+                h = self.display_size.get("h") or h
+            try:
+                self.test_frame.write_bytes(
+                    dmod.calibration_pattern_png(w, h))
+            except OSError as e:
+                return {"tested": False, "error": str(e)}
+            self._surface_released = False
+            self._play_internal(self.test_frame)
+            seconds = max(1, min(120, int(seconds or 8)))
+            gen = self._generation
+            self._test_timer = threading.Timer(
+                seconds, self._restore_after_test, args=(gen,))
+            self._test_timer.daemon = True
+            self._test_timer.start()
+            log.info("test pattern shown (%sx%s) for %ss", w, h, seconds)
+            return {"tested": True, "seconds": seconds,
+                    "pattern": f"{w}x{h}",
+                    "display": dict(self.display_size or {})}
+
+    def _restore_after_test(self, generation):
+        if generation != self._generation:
+            return  # a real play command arrived meanwhile — don't clobber it
+        log.info("test pattern timeout — restoring black")
+        self.black()
+
+    def _cancel_test(self):
+        if self._test_timer:
+            self._test_timer.cancel()
+            self._test_timer = None
 
     def release_surface(self):
         """Maintenance mode — drop the video surface so the desktop shows."""
         with self._play_lock:
+            self._cancel_test()
             self._current = None
             self._surface_released = True
             self.backend.release()
             self.tracker.status = C.PB_STOPPED
+            log.info("surface released (maintenance)")
 
     def set_volume(self, level):
         self.backend.set_volume(level)

@@ -185,7 +185,8 @@ class AnimationEngine:
                      data={"loop": loop, "category": used_cat})
         handle = self.media.play(
             path, loop=loop, meta=meta,
-            asset_id=pick["asset_id"], asset_name=asset_name)
+            asset_id=pick["asset_id"], asset_name=asset_name,
+            end_black=False)
         repeat = int(pick.get("repeat", 1) or 1)
 
         def watcher():
@@ -208,7 +209,8 @@ class AnimationEngine:
                 if loop or remaining > 0:
                     handle = self.media.play(
                         path, loop=loop, meta=meta,
-                        asset_id=pick["asset_id"], asset_name=asset_name)
+                        asset_id=pick["asset_id"], asset_name=asset_name,
+                        end_black=False)
                     continue
             # clip finished — drive the lifecycle forward
             if not self._interrupt.is_set():

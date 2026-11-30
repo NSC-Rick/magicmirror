@@ -128,12 +128,14 @@ class RuntimeContext:
         self.sequences.stop()
         self.animations.resume_animation()
         self.animations.interrupt()
-        self.media.black()
+        result = self.media.black()
         self.sm.context["current_asset"] = None
         if self.sm.state != C.STATE_DORMANT:
             self.sm.force(C.STATE_DORMANT, "return to black")
         self.events.log("playback_stopped", "display black, dormant",
-                        device_id=self.config.device_id, correlation_id=corr)
+                        device_id=self.config.device_id, correlation_id=corr,
+                        data=result)
+        return result
 
     # -- maintenance mode ------------------------------------------------------
 
@@ -147,16 +149,25 @@ class RuntimeContext:
         self.media.release_surface()          # desktop becomes accessible
         if self.sm.state != C.STATE_MAINTENANCE:
             self.sm.force(C.STATE_MAINTENANCE, "maintenance requested")
+        result = {"surface_released": self.media._surface_released,
+                  "sensor_wake": "suppressed"}
         self.events.log("maintenance_mode", "maintenance mode ON",
-                        device_id=self.config.device_id, correlation_id=corr)
+                        device_id=self.config.device_id, correlation_id=corr,
+                        data=result)
+        return result
 
     def exit_maintenance(self, corr=None):
-        self.media.black()                    # restore persistent black surface
+        black = self.media.black()            # restore persistent black surface
         self.animations.resume_animation()
         if self.sm.state != C.STATE_DORMANT:
             self.sm.force(C.STATE_DORMANT, "resume mirror operation")
+        result = {"surface_released": self.media._surface_released,
+                  "black": black.get("black"),
+                  "surface": black.get("surface")}
         self.events.log("maintenance_mode", "maintenance mode OFF",
-                        device_id=self.config.device_id, correlation_id=corr)
+                        device_id=self.config.device_id, correlation_id=corr,
+                        data=result)
+        return result
 
     # -- events -----------------------------------------------------------------
 
@@ -247,12 +258,17 @@ class RuntimeContext:
         return diagnostics.collect(self.config.media_dir)
 
     def display_status(self):
-        return {"detected": diagnostics.probe_display(),
+        return {"detected": diagnostics.probe_display(
+                    self.config.display_env),
                 "configured": self.media.display_cfg,
                 "size": self.media.display_size,
                 "surface_released": self.media._surface_released,
                 "fullscreen": self.media.display_cfg.get("fullscreen"),
-                "scaling_mode": self.media.display_cfg.get("scaling_mode")}
+                "scaling_mode": self.media.display_cfg.get("scaling_mode"),
+                "backend": self.media.backend.name,
+                "backend_geometry": getattr(self.media.backend,
+                                            "last_geometry", None),
+                "playback": self.media.tracker.status}
 
     def request_restart(self):
         """Graceful in-process restart: stop playback, reset to dormant.

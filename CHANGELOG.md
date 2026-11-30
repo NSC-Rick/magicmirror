@@ -3,6 +3,73 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.1] — 2026-12-22
+
+Hardware commissioning + stabilization release. Corrects defects found
+running v0.2.0 on the physical Pi 3 (Raspberry Pi OS Trixie, Wayland +
+XWayland, VLC 3.0.24, rotated 600×1024 portrait display). No new features.
+
+### Fixed
+
+- **Black display failure (MM-001/002)**: the embedded black-frame PNG was
+  a truncated 70-byte file (no IEND, bad IDAT) → `libpng error: IDAT:
+  incorrect data check` → surface failed → desktop exposed on Return to
+  Black. Replaced with a pure-Python PNG encoder (no image-library dep),
+  a real decode validator (`validate_png`), and startup regeneration of
+  invalid cached `.black.png` assets. `black()` now returns a result dict
+  (`{"black": bool, "surface": str}`); non-loop playback auto-returns to
+  black on end/error so a finished clip never freezes a frame.
+- **Display geometry detection (MM-003/004)**: SSH-launched runtimes
+  detected "x11" from `DISPLAY=:0` and skipped wlr-randr entirely; the
+  xrandr parser then matched the *native* `1024x600` mode line instead of
+  the *effective* `600x1024+0+0 right` geometry → fit calculated against
+  the wrong viewport (rendered ~338×600). `probe_display` now discovers
+  the Wayland socket under `/run/user/*/wayland-*` regardless of env,
+  prefers wlr-randr (transform-aware: 90/270 swap native dims, scale
+  divides), and parses xrandr effective geometry + `current W x H` rather
+  than native modes. Reports 600×1024 portrait, transform, rotation.
+- **Calibration controls inert (MM-006/007)**: `set_display_config`
+  rebound `display_cfg`/`display_size` dicts while the backend held
+  references to the originals → every control was a silent no-op.
+  Both dicts are now mutated in place; the response returns an `applied`
+  block distinguishing `applied_now` / `pending` / `unsupported`, and
+  the backend records `last_geometry` (visible via `/display/status`).
+  Non-black `background_color` is honestly reported unsupported (libvlc
+  letterbox is always black). Offsets now realized via croppadd padding
+  (pads are doubled — VLC centers the padded frame); changing offsets
+  during playback restarts the clip at the current position.
+- **Test Display was a stub (MM-008)**: now renders a real calibration
+  pattern on the surface — boundary, centerlines+crosshair, corner
+  brackets, 5% safe-area outline, up arrow, resolution readout — sized to
+  the effective display; auto-restores black after N seconds (explicit
+  exit: any play/black/maintenance command); refused during maintenance.
+- **Screenshot skipped grim under SSH (MM-009)**: capture used the same
+  env-only session check that marked the session "x11". It now shares
+  `diagnostics.session_env()` socket discovery, so grim is found and used
+  on Wayland even when launched via SSH; failures return an actionable
+  message. Simulator screenshot replaced the same corrupt PNG.
+- **Maintenance didn't release the surface (MM-010)**: `release()` only
+  stopped media — the libvlc vout window persisted. It now exits
+  fullscreen and destroys the media_player (recreated lazily on next
+  play); enter/resume return `surface_released`/`black` so Studio can
+  confirm execution, not just acceptance.
+
+### Added
+
+- `POST /display/refresh` — re-probe compositor/display geometry at
+  runtime without restart (MM-005); `/display/config` POST returns an
+  `applied` block; `/display/status` adds `backend`, `backend_geometry`,
+  `transform`.
+- Studio: "Refresh Detection" button on the display page; Apply feedback
+  distinguishes applied-now / pending-restart / unsupported; maintenance
+  feedback surfaces partial failures.
+
+### Changed
+
+- `runtime/display.py` gained a pure-Python PNG encoder + decoder-based
+  validator + calibration-pattern generator (still zero image-library
+  dependencies).
+
 ## [0.2.0] — 2026-12-21
 
 Display engineering, playback orchestration and runtime maturity (Sprint 2).

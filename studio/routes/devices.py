@@ -191,8 +191,26 @@ def api_display_test(device_id):
     device = db.session.get(Device, device_id)
     if not device:
         return jsonify(err(C.ERR_NOT_FOUND, "device not found")), 404
+    p = request.get_json(force=True, silent=True) or {}
     try:
-        data = get_adapter(device).display_test().get("data", {})
+        data = get_adapter(device).display_test(
+            p.get("seconds")).get("data", {})
+        return jsonify(ok(data))
+    except DeviceError as e:
+        return jsonify(err(e.code, str(e))), 502
+
+
+@bp.route("/api/<device_id>/display/refresh", methods=["POST"])
+def api_display_refresh(device_id):
+    """Re-probe display geometry on the device (no runtime restart)."""
+    device = db.session.get(Device, device_id)
+    if not device:
+        return jsonify(err(C.ERR_NOT_FOUND, "device not found")), 404
+    try:
+        data = get_adapter(device).display_refresh().get("data", {})
+        log_event("display_config_changed",
+                  f"display geometry refreshed on {device.name}",
+                  device_id=device.id)
         return jsonify(ok(data))
     except DeviceError as e:
         return jsonify(err(e.code, str(e))), 502

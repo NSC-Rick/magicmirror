@@ -1,0 +1,530 @@
+"""v0.2.1 stabilization tests — hardware-commissioning fixes (MM-001..MM-010).
+
+These are LOGIC tests. Parser fixtures are the real diagnostic outputs
+captured on the physical Pi 3 (Trixie/Wayland, rotated 1024x600 → 600x1024).
+No real display, compositor, or libvlc instance is required — mocked-backend
+tests are marked as such in their docstrings and must NOT be taken as proof
+of physical correctness.
+"""
+
+import base64
+import struct
+import zlib
+from unittest.mock import patch
+
+import pytest
+
+from tests.conftest import AUTH
+from runtime import diagnostics
+from runtime.display import (black_png_bytes, calibration_pattern_png,
+                             validate_png, render_geometry)
+from runtime.screenshot import ScreenshotUnavailable, capture
+
+# -- real outputs captured on the physical Pi 3 -----------------------------
+
+XRANDR_REAL = """Screen 0: minimum 16 x 16, current 600 x 1024, maximum 8192 x 8192
+HDMI-A-1 connected 600x1024+0+0 right (normal left inverted right x axis y axis) 0mm x 0mm
+   1024x600     59.85*+
+"""
+
+WLR_RANDR_REAL = """HDMI-A-1
+  Enabled: yes
+  Modes:
+    1024x600 px, 59.993000 Hz (preferred, current)
+  Position: 0,0
+  Transform: 270
+  Scale: 1.000000
+"""
+
+# The corrupt 70-byte black PNG that shipped in v0.2.0 (no IEND, bad IDAT).
+_CORRUPT_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAPElEQVR4nO3PQQ0A"
+    "IQDAsMB/5xsppTgVnLlzAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwBHEB"
+    "A1nD5dMAAAAASUVORK5CYII=")
+
+
+class _RunResult:
+    def __init__(self, stdout="", returncode=0):
+        self.stdout = stdout
+        self.returncode = returncode
+        self.stderr = b""
+
+
+# --------------------------------------------------------------------------
+# MM-003/004 — display geometry + session detection
+# --------------------------------------------------------------------------
+
+def test_xrandr_effective_geometry_not_native_mode():
+    """Real xrandr: connected line is 600x1024+0+0 right; the mode line is
+    native 1024x600. Effective geometry must win (MM-004)."""
+    info = diagnostics._parse_xrandr(XRANDR_REAL)
+    assert info["width"] == 600 and info["height"] == 1024
+    assert info["native_width"] == 1024 and info["native_height"] == 600
+    assert info["rotation_degrees"] == 270
+    assert info["rotation"] == "right"
+    assert info["output"] == "HDMI-A-1"
+    assert abs(info["refresh_hz"] - 59.85) < 0.01
+
+
+def test_wlr_randr_transform_swaps_dimensions():
+    """Real wlr-randr: native 1024x600 + Transform 270 → effective 600x1024.
+    Rotation must NOT be double-applied (MM-003)."""
+    outputs = diagnostics._parse_wlr_randr(WLR_RANDR_REAL)
+    out = outputs["HDMI-A-1"]
+    assert out["enabled"] is True
+    assert out["native_width"] == 1024 and out["native_height"] == 600
+    assert out["width"] == 600 and out["height"] == 1024
+    assert out["rotation_degrees"] == 270
+    assert abs(out["refresh_hz"] - 59.993) < 0.01
+
+
+def test_wlr_randr_no_transform_keeps_native():
+    text = WLR_RANDR_REAL.replace("Transform: 270", "Transform: normal")
+    out = diagnostics._parse_wlr_randr(text)["HDMI-A-1"]
+    assert (out["width"], out["height"]) == (1024, 600)
+    assert out["rotation_degrees"] == 0
+
+
+def test_session_env_discovers_wayland_from_ssh(monkeypatch, tmp_path):
+    """SSH-launched runtime has no WAYLAND_DISPLAY/XDG_RUNTIME_DIR — the
+    compositor socket under /run/user/* must be found on disk (MM-003)."""
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("XDG_SESSION_TYPE", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    sock = tmp_path / "wayland-0"
+    sock.touch()
+    with patch("runtime.diagnostics.glob.glob",
+               return_value=[str(sock)]), \
+         patch("runtime.diagnostics.os.path.exists", return_value=True):
+        session, env = diagnostics.session_env()
+    assert session == "wayland"
+    assert env["WAYLAND_DISPLAY"] == "wayland-0"
+    assert env["XDG_RUNTIME_DIR"] == str(tmp_path)
+    assert env["DISPLAY"] == ":0"  # XWayland fallback stays available
+
+
+def test_probe_prefers_wlr_randr_on_wayland(monkeypatch):
+    """End-to-end probe on the real Pi setup: wayland session + wlr-randr →
+    600x1024 portrait, transform reported."""
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("XDG_SESSION_TYPE", raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+
+    def fake_run(cmd, **kw):
+        if cmd[0] == "wlr-randr":
+            return _RunResult(WLR_RANDR_REAL)
+        return _RunResult("", returncode=1)
+
+    with patch("runtime.diagnostics.shutil.which",
+               side_effect=lambda t: "/usr/bin/" + t), \
+         patch("runtime.diagnostics._wayland_socket",
+               return_value=("/run/user/1000", "wayland-0")), \
+         patch("runtime.diagnostics.subprocess.run", side_effect=fake_run):
+        info = diagnostics.probe_display()
+
+    assert info["source"] == "wlr-randr"
+    assert info["width"] == 600 and info["height"] == 1024
+    assert info["orientation"] == "portrait"
+    assert info["native_width"] == 1024 and info["native_height"] == 600
+    assert info["rotation_degrees"] == 270
+    assert info["transform"] == "270"
+
+
+def test_probe_falls_back_to_xrandr_without_wayland(monkeypatch):
+    """Pure X11 session (no wayland socket) → xrandr effective geometry."""
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("XDG_SESSION_TYPE", raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+
+    def fake_run(cmd, **kw):
+        if cmd[0] == "xrandr":
+            return _RunResult(XRANDR_REAL)
+        return _RunResult("", returncode=1)
+
+    with patch("runtime.diagnostics.shutil.which",
+               side_effect=lambda t: "/usr/bin/" + t
+               if t == "xrandr" else None), \
+         patch("runtime.diagnostics._wayland_socket", return_value=None), \
+         patch("runtime.diagnostics.subprocess.run", side_effect=fake_run):
+        info = diagnostics.probe_display()
+
+    assert info["source"] == "xrandr"
+    assert info["width"] == 600 and info["height"] == 1024
+    assert info["orientation"] == "portrait"
+    assert info["rotation_degrees"] == 270
+
+
+# --------------------------------------------------------------------------
+# MM-001/002 — black frame integrity
+# --------------------------------------------------------------------------
+
+def test_generated_black_png_is_valid():
+    ok, info = validate_png(black_png_bytes(64, 64))
+    assert ok, info
+    assert info["width"] == 64 and info["height"] == 64
+
+
+def test_corrupt_black_blob_is_detected():
+    """The exact base64 blob from v0.2.0 must fail real-decode validation."""
+    ok, info = validate_png(base64.b64decode(_CORRUPT_B64))
+    assert not ok
+    assert "reason" in info
+
+
+def test_engine_regenerates_corrupt_cached_black(tmp_path):
+    """An invalid cached .black.png from an older version is replaced at
+    startup — not trusted because the file merely exists (MM-001)."""
+    from runtime.media_engine import MediaEngine
+    from runtime.config import Config
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    bad = media_dir / ".black.png"
+    bad.write_bytes(base64.b64decode(_CORRUPT_B64))
+    cfg = Config({"media_dir": str(media_dir), "player": "null",
+                  "log_file": str(tmp_path / "l.log"),
+                  "state_timeouts": {}})
+    eng = MediaEngine(cfg)
+    ok, info = validate_png(bad.read_bytes())
+    assert ok, f"black frame was not regenerated: {info}"
+
+
+def test_black_plays_internal_surface(runtime_ctx):
+    """black() reports a successful black surface and hides it from the
+    playback lifecycle (internal frame)."""
+    eng = runtime_ctx.media
+    result = eng.black()
+    assert result["black"] is True
+    assert result["surface"] == "black_frame"
+    assert eng.tracker.internal is True
+    assert eng.tracker.status == "stopped"
+
+
+def test_black_endpoint_reports_surface(runtime_client):
+    r = runtime_client.post("/api/v1/playback/black", headers=AUTH)
+    d = r.get_json()["data"]
+    assert d["black"] is True
+    assert d["surface"] == "black_frame"
+    assert d["state"] == "DORMANT"
+
+
+# --------------------------------------------------------------------------
+# MM-005 — refresh
+# --------------------------------------------------------------------------
+
+def test_display_refresh_endpoint(runtime_client):
+    with patch("runtime.diagnostics.probe_display",
+               return_value={"width": 600, "height": 1024,
+                             "source": "wlr-randr",
+                             "session_type": "wayland",
+                             "orientation": "portrait"}):
+        r = runtime_client.post("/api/v1/display/refresh", headers=AUTH)
+    d = r.get_json()["data"]
+    assert d["refreshed"] is True
+    assert d["detection"]["width"] == 600
+    assert d["display"]["size"]["h"] == 1024
+
+
+def test_refresh_updates_engine_display_size(runtime_ctx):
+    eng = runtime_ctx.media
+    with patch("runtime.diagnostics.probe_display",
+               return_value={"width": 1920, "height": 1080,
+                             "source": "xrandr"}):
+        eng.refresh_display()
+    assert eng.display_size["w"] == 1920
+
+
+# --------------------------------------------------------------------------
+# MM-006/007 — calibration reaches the backend
+# --------------------------------------------------------------------------
+
+def test_config_dicts_mutated_not_rebound(runtime_ctx):
+    """Regression for the v0.2.0 defect: backend holds refs to the engine's
+    dicts — set_display_config must update them in place."""
+    eng = runtime_ctx.media
+    cfg_ref = eng.backend._display_cfg
+    size_ref = eng.backend._display_size
+    eng.set_display_config({"scaling_mode": "fill"})
+    assert eng.display_cfg is cfg_ref      # same object, mutated
+    assert eng.display_cfg["scaling_mode"] == "fill"
+    eng.set_display_config({"resolution": "600x1024"})
+    assert eng.display_size is size_ref
+    assert eng.display_size["w"] == 600
+
+
+def test_calibration_reaches_backend_geometry(runtime_ctx, tmp_path):
+    """After applying config while playing, the backend's last_geometry
+    reflects the calibrated render (mocked backend — logic only)."""
+    eng = runtime_ctx.media
+    eng.display_size.update(w=600, h=1024)
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"\x00")
+    eng.play(vid, meta={"width": 720, "height": 1280, "duration_ms": 100})
+    eng.set_display_config({"scaling_mode": "fit", "scale_percent": 100})
+    eng.backend.reapply_geometry()
+    g = eng.backend.last_geometry
+    assert g["displayed"]["w"] == 576 and g["displayed"]["h"] == 1024
+    assert abs(g["scale"] - 0.8) < 0.001
+
+
+def test_render_geometry_offsets_and_stretch():
+    g = render_geometry("stretch", 720, 1280, 600, 1024,
+                        offset_x=50, offset_y=-20)
+    assert g["aspect"] == "600:1024"          # forced display AR = stretch
+    assert g["pads"]["paddleft"] > 0          # +x shifts right via left pad
+    assert g["pads"]["paddbottom"] > 0        # -y shifts up via bottom pad
+
+
+def test_display_config_response_reports_applied(runtime_client):
+    r = runtime_client.post("/api/v1/display/config", headers=AUTH,
+                            json={"scaling_mode": "fill",
+                                  "background_color": "#112233"})
+    d = r.get_json()["data"]
+    assert d["configured"]["scaling_mode"] == "fill"
+    # non-black letterbox colour honestly reported as unsupported
+    assert any("background_color" in s for s in d["applied"]["unsupported"])
+
+
+# --------------------------------------------------------------------------
+# MM-008 — test display
+# --------------------------------------------------------------------------
+
+def test_test_pattern_is_valid_png_with_content():
+    data = calibration_pattern_png(600, 1024)
+    ok, info = validate_png(data)
+    assert ok, info
+    assert info["width"] == 600 and info["height"] == 1024
+    # pattern is not a solid color — boundary/crosshair rendered
+    assert len(set(data)) > 4
+
+
+def test_test_display_executes_and_restores(runtime_ctx):
+    eng = runtime_ctx.media
+    result = eng.test_display(seconds=1)
+    assert result["tested"] is True
+    assert eng.test_frame.exists()
+    ok, _ = validate_png(eng.test_frame.read_bytes())
+    assert ok
+    eng._restore_after_test(eng._generation)   # simulate timer expiry
+    assert eng.tracker.internal is True        # back on the black surface
+
+
+def test_test_display_refused_during_maintenance(runtime_ctx):
+    eng = runtime_ctx.media
+    eng.release_surface()
+    result = eng.test_display()
+    assert result["tested"] is False
+    assert "maintenance" in result["error"]
+
+
+def test_test_display_endpoint(runtime_client):
+    r = runtime_client.post("/api/v1/display/test",
+                            json={"seconds": 3}, headers=AUTH)
+    d = r.get_json()["data"]
+    assert d["tested"] is True and d["seconds"] == 3
+    assert d["pattern"]
+
+
+# --------------------------------------------------------------------------
+# MM-009 — screenshot reporting
+# --------------------------------------------------------------------------
+
+def test_screenshot_wayland_requires_grim(monkeypatch):
+    """On Wayland without grim the capture fails with an actionable message
+    rather than returning a misleading X11 image."""
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+    with patch("runtime.diagnostics._wayland_socket",
+               return_value=("/run/user/1000", "wayland-0")), \
+         patch("runtime.screenshot.shutil.which", return_value=None):
+        with pytest.raises(ScreenshotUnavailable) as e:
+            capture()
+    assert "grim" in str(e.value)
+
+
+def test_screenshot_grim_success(monkeypatch, tmp_path):
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+    png = black_png_bytes(8, 8)
+
+    def fake_run(cmd, env=None, capture_output=False, timeout=8):
+        if cmd[0] == "grim":
+            with open(cmd[-1], "wb") as f:
+                f.write(png)
+            return _RunResult()
+        return _RunResult("", returncode=1)
+
+    with patch("runtime.diagnostics._wayland_socket",
+               return_value=("/run/user/1000", "wayland-0")), \
+         patch("runtime.screenshot.shutil.which",
+               side_effect=lambda t: "/usr/bin/grim" if t == "grim" else None), \
+         patch("runtime.screenshot.subprocess.run", side_effect=fake_run):
+        data, meta = capture()
+    assert data == png
+    assert meta["method"] == "grim"
+    assert meta["warning"]  # hw-plane honesty warning present
+
+
+# --------------------------------------------------------------------------
+# MM-010 — maintenance lifecycle
+# --------------------------------------------------------------------------
+
+def test_maintenance_releases_and_resume_restores(runtime_ctx):
+    ctx = runtime_ctx
+    ctx.media.black()
+    on = ctx.enter_maintenance()
+    assert on["surface_released"] is True
+    assert ctx.media._surface_released is True
+    assert ctx.sm.state == "MAINTENANCE"
+    off = ctx.exit_maintenance()
+    assert off["black"] is True
+    assert ctx.media._surface_released is False
+    assert ctx.sm.state == "DORMANT"
+
+
+def test_maintenance_resume_endpoints(runtime_client):
+    r = runtime_client.post("/api/v1/system/maintenance", headers=AUTH)
+    assert r.get_json()["data"]["maintenance"] is True
+    assert r.get_json()["data"]["surface_released"] is True
+    r = runtime_client.post("/api/v1/system/resume", headers=AUTH)
+    d = r.get_json()["data"]
+    assert d["maintenance"] is False
+    assert d["black"] is True
+    assert d["state"] == "DORMANT"
+
+
+def test_sensor_wake_suppressed_in_maintenance(runtime_ctx):
+    ctx = runtime_ctx
+    ctx.enter_maintenance()
+    result = ctx.handle_simulated_event("presence", {})
+    assert result.get("suppressed") == "maintenance"
+    assert ctx.sm.state == "MAINTENANCE"
+
+
+# --------------------------------------------------------------------------
+# auto-black on playback end (safe display state, MM-002)
+# --------------------------------------------------------------------------
+
+def test_end_black_returns_to_safe_surface(runtime_ctx, tmp_path):
+    """A non-looping clip that ends on its own must hand the surface back
+    to black, not freeze the last frame (logic test, null backend)."""
+    eng = runtime_ctx.media
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"\x00")
+    eng.play(vid, loop=False,
+             meta={"width": 720, "height": 1280, "duration_ms": 50})
+    assert eng._end_black is True
+    eng._on_event("ended", {})     # simulate backend end event
+    import time
+    time.sleep(0.5)                # auto-black timer is 0.2s
+    assert eng.tracker.internal is True
+
+
+def test_looping_clip_does_not_auto_black(runtime_ctx, tmp_path):
+    eng = runtime_ctx.media
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"\x00")
+    eng.play(vid, loop=True,
+             meta={"width": 720, "height": 1280})
+    assert eng._end_black is False
+
+
+# --------------------------------------------------------------------------
+# Studio ↔ adapter integration (simulated adapter surface)
+# --------------------------------------------------------------------------
+
+def _sim_device_id(client):
+    devices = client.get("/devices/api").get_json()["data"]["devices"]
+    return [d for d in devices if d["mode"] == "simulated"][0]["id"]
+
+
+def test_studio_display_refresh_proxy(client):
+    did = _sim_device_id(client)
+    r = client.post(f"/devices/api/{did}/display/refresh", json={})
+    assert r.status_code == 200
+    assert r.get_json()["data"]["refreshed"] is True
+
+
+def test_studio_display_test_passes_seconds(client):
+    did = _sim_device_id(client)
+    r = client.post(f"/devices/api/{did}/display/test",
+                    json={"seconds": 5})
+    assert r.status_code == 200
+    assert r.get_json()["data"]["seconds"] == 5
+
+
+def test_studio_screenshot_returns_valid_png(client):
+    did = _sim_device_id(client)
+    r = client.get(f"/devices/api/{did}/screenshot")
+    assert r.status_code == 200
+    ok, _ = validate_png(r.data)
+    assert ok, "simulator screenshot PNG failed validation"
+
+
+def test_studio_apply_reports_runtime_result(client):
+    did = _sim_device_id(client)
+    r = client.post(f"/devices/api/{did}/display",
+                    json={"scaling_mode": "fill", "apply": True})
+    d = r.get_json()["data"]
+    assert d["saved"]["scaling_mode"] == "fill"
+    assert "runtime" in d and "applied" in d["runtime"]
+
+
+def test_studio_save_only_does_not_apply(client):
+    did = _sim_device_id(client)
+    r = client.post(f"/devices/api/{did}/display",
+                    json={"scaling_mode": "stretch", "apply": False})
+    d = r.get_json()["data"]
+    assert d["saved"]["scaling_mode"] == "stretch"
+    assert "runtime" not in d
+
+
+def test_runtime_client_display_refresh_method():
+    """Live adapter calls the right endpoint with auth (mocked transport)."""
+    from studio.services.device_client import RuntimeClient
+    calls = {}
+
+    class FakeResp:
+        status_code = 200
+        content = b"{}"
+
+        def json(self):
+            return {"ok": True, "data": {"refreshed": True}}
+
+    def fake_request(method, url, headers=None, **kw):
+        calls["method"] = method
+        calls["url"] = url
+        calls["auth"] = headers.get("Authorization")
+        return FakeResp()
+
+    client = RuntimeClient("http://pi:8080", "tok")
+    with patch("studio.services.device_client.requests.request",
+               side_effect=fake_request):
+        out = client.display_refresh()
+    assert calls["method"] == "POST"
+    assert calls["url"].endswith("/api/v1/display/refresh")
+    assert calls["auth"] == "Bearer tok"
+    assert out["data"]["refreshed"] is True
+
+
+def test_runtime_client_test_sends_seconds():
+    from studio.services.device_client import RuntimeClient
+    seen = {}
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"ok": True, "data": {"tested": True}}
+
+    def fake_request(method, url, headers=None, **kw):
+        seen["json"] = kw.get("json")
+        return FakeResp()
+
+    client = RuntimeClient("http://pi:8080", "tok")
+    with patch("studio.services.device_client.requests.request",
+               side_effect=fake_request):
+        client.display_test(seconds=9)
+    assert seen["json"] == {"seconds": 9}

@@ -196,8 +196,10 @@ def create_api(runtime):
 
     @bp.route("/playback/black", methods=["POST"])
     def playback_black():
-        runtime.go_dormant()
-        return respond({"state": runtime.sm.state, "black": True})
+        result = runtime.go_dormant() or {}
+        return respond({"state": runtime.sm.state,
+                        "black": result.get("black", True),
+                        "surface": result.get("surface")})
 
     @bp.route("/playback/volume", methods=["POST"])
     def volume():
@@ -331,24 +333,47 @@ def create_api(runtime):
     @bp.route("/display/config", methods=["GET", "POST"])
     def display_config():
         if request.method == "GET":
-            return respond({"configured": runtime.media.display_cfg})
+            return respond({"configured": runtime.media.display_cfg,
+                            "detected": runtime.display_status()
+                            .get("detected")})
         p = request.get_json(force=True, silent=True) or {}
-        problems = runtime.media.set_display_config(p)
+        problems, applied = runtime.media.set_display_config(p)
         if problems:
             return fail(C.ERR_VALIDATION, "; ".join(problems))
         runtime.save_display_config()
-        runtime.events.log("display_config_changed",
-                           "display config updated",
+        runtime.events.log(
+            "display_config_changed", "display config applied",
+            correlation_id=_correlation(),
+            data={"config": {k: v for k, v in p.items()
+                             if k in runtime.media.display_cfg},
+                  "applied": applied})
+        return respond({"configured": runtime.media.display_cfg,
+                        "applied": applied})
+
+    @bp.route("/display/refresh", methods=["POST"])
+    def display_refresh():
+        """Re-probe display geometry without restarting — MM-005."""
+        detection = runtime.media.refresh_display()
+        runtime.events.log("display_refreshed",
+                           f"display refresh via {detection.get('source')}",
                            correlation_id=_correlation(),
-                           data={k: v for k, v in p.items()
-                                 if k in runtime.media.display_cfg})
-        return respond({"configured": runtime.media.display_cfg})
+                           data=detection)
+        return respond({"refreshed": bool(detection.get("width")),
+                        "detection": detection,
+                        "display": runtime.display_status()})
 
     @bp.route("/display/test", methods=["POST"])
     def display_test():
-        """Flash the black surface briefly, then report applied geometry."""
-        runtime.media.black()
-        return respond({"tested": True, "display": runtime.display_status()})
+        """Render a real calibration pattern fullscreen, auto-restoring the
+        safe black surface after `seconds`."""
+        p = request.get_json(force=True, silent=True) or {}
+        result = runtime.media.test_display(p.get("seconds"))
+        if not result.get("tested"):
+            return fail(C.ERR_CAPTURE_FAILED, result.get("error"), 500)
+        runtime.events.log("display_test",
+                           f"test pattern shown ({result.get('pattern')})",
+                           correlation_id=_correlation(), data=result)
+        return respond(result)
 
     @bp.route("/display/screenshot")
     def display_screenshot():
@@ -374,13 +399,15 @@ def create_api(runtime):
 
     @bp.route("/system/maintenance", methods=["POST"])
     def maintenance_on():
-        runtime.enter_maintenance(_correlation())
-        return respond({"maintenance": True, "state": runtime.sm.state})
+        result = runtime.enter_maintenance(_correlation())
+        return respond({"maintenance": True, "state": runtime.sm.state,
+                        **result})
 
     @bp.route("/system/resume", methods=["POST"])
     def maintenance_off():
-        runtime.exit_maintenance(_correlation())
-        return respond({"maintenance": False, "state": runtime.sm.state})
+        result = runtime.exit_maintenance(_correlation())
+        return respond({"maintenance": False, "state": runtime.sm.state,
+                        **result})
 
     # -- esp32 -----------------------------------------------------------------
 

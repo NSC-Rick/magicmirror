@@ -146,8 +146,12 @@ class RuntimeClient:
     def set_display_config(self, config):
         return self._request("POST", "/display/config", json=config)
 
-    def display_test(self):
-        return self._request("POST", "/display/test")
+    def display_refresh(self):
+        return self._request("POST", "/display/refresh")
+
+    def display_test(self, seconds=None):
+        payload = {"seconds": seconds} if seconds else {}
+        return self._request("POST", "/display/test", json=payload)
 
     def screenshot(self):
         """Returns (png_bytes, headers) — binary endpoint."""

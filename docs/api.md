@@ -37,7 +37,7 @@ Authorization: Bearer <device-api-token>
 | POST | `/assets/upload` | Multipart upload (`file` + form meta incl. `asset_id`, `checksum_sha256`). Stored via temp file + atomic rename; checksum-verified |
 | POST | `/playback/play` | `{asset_id}` or `{path}` (media-dir only), `loop`, `media_type`; response includes `playback` lifecycle block |
 | POST | `/playback/stop` | Stop current playback |
-| POST | `/playback/black` | Stop, show black frame on the persistent surface, force DORMANT |
+| POST | `/playback/black` | Stop, show black frame on the persistent surface, force DORMANT; response includes `{black, surface}` — `surface: "black_frame"` confirms the frame rendered, `"stopped"` means the asset was unavailable |
 | POST | `/playback/volume` | `{volume: 0-100}` |
 | POST | `/character/select` | `{character_id}` |
 | POST | `/experiences/deploy` | `{experience: {id, name, steps:[...]}}` — persisted |
@@ -48,12 +48,13 @@ Authorization: Bearer <device-api-token>
 | POST | `/characters/deploy` | `{profile}` — persist a character animation profile (categories → assets, selection modes, transitions, lighting cues) |
 | GET | `/characters` | Deployed animation profiles + active character |
 | DELETE | `/characters/{id}` | Remove a deployed animation profile |
-| GET | `/display/status` | Detected geometry, session type, fullscreen/scaling state, display availability |
-| GET/POST | `/display/config` | Read/update scaling (`fit|fill|stretch`), `scale` 50–150, `offset_x/y` ±500, `hide_cursor`, `background`; persisted to config.yaml |
-| POST | `/display/test` | Flash the black surface and return applied display geometry |
-| GET | `/display/screenshot` | Authenticated PNG capture; `X-Capture-Method`/`X-Capture-Timestamp`/`X-Capture-Warning` headers. `503 capture_failed` when no method works; `X-Capture-Warning` reports Wayland/hw-plane limitations |
-| POST | `/system/maintenance` | Enter maintenance: stop playback, release surface, suspend sequences + sensor wake, API stays up |
-| POST | `/system/resume` | Leave maintenance: restore black surface → DORMANT |
+| GET | `/display/status` | Detected geometry (effective post-rotation size, native mode, transform, session type), configured display state, backend name + `backend_geometry` (last applied render calc), playback status |
+| GET/POST | `/display/config` | Read/update scaling (`fit|fill|stretch`), `scale` 50–150, `offset_x/y` ±500, `hide_cursor`, `background`; persisted to `.display.json` + config. POST returns `applied` = `{applied_now, pending, unsupported}` — e.g. non-black `background_color` is reported unsupported, offsets restart playback at the current position |
+| POST | `/display/refresh` | Re-probe display/compositor geometry without restart (use after OS rotation/resolution change); returns `refreshed`, `detection`, `display` |
+| POST | `/display/test` | `{seconds?}` — render a real calibration pattern fullscreen (boundary, centerlines+crosshair, corner brackets, safe-area outline, orientation arrow, resolution readout); auto-restores black after `seconds` (max 120); refused in maintenance |
+| GET | `/display/screenshot` | Authenticated PNG capture; `X-Capture-Method`/`X-Capture-Timestamp`/`X-Capture-Warning` headers. `503 capture_failed` when no method works; `X-Capture-Warning` reports Wayland/hw-plane limitations. On Wayland sessions only `grim` is attempted (X11 tools can't see Wayland surfaces) |
+| POST | `/system/maintenance` | Enter maintenance: stop playback, destroy the vout surface, suspend sequences + sensor wake, API stays up; response includes `surface_released` |
+| POST | `/system/resume` | Leave maintenance: restore black surface → DORMANT; response includes `surface_released`, `black`, `surface` |
 | GET | `/esp32/status` | Coprocessor interface status (`simulated` vs real, zones, capabilities) |
 | POST | `/esp32/simulate` | `{event, params}` — inject a simulated ESP32 event (presence/motion/light/button) |
 | POST | `/esp32/command` | `{command, zone?, params?}` — lighting commands: `set_scene`, `set_brightness`, `set_color`, `start_effect`, `stop_effect`, `lighting_dormant`; zones `glass_leds`/`halo` |

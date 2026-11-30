@@ -17,10 +17,16 @@
     <div class="stat-row"><span class="k">Orientation</span><span id="det_orient">—</span></div>
     <div class="stat-row"><span class="k">Refresh</span><span id="det_hz">—</span></div>
     <div class="stat-row"><span class="k">Session</span><span id="det_sess">—</span></div>
+    <div class="stat-row"><span class="k">Transform</span><span id="det_tf">—</span></div>
     <div class="stat-row"><span class="k">Source</span><span id="det_src">—</span></div>
+    <div class="btn-row mt">
+      <button class="btn" onclick="refreshDetect()">Refresh Detection</button>
+    </div>
     <p class="dim mt">Orientation is managed by the OS
       (Screen Configuration / wlr-randr). The runtime does not rotate the
-      display — it reads the detected geometry to scale correctly.</p>
+      display — it reads the detected geometry to scale correctly.
+      Use Refresh Detection after an OS rotation/resolution change
+      (no runtime restart needed).</p>
   </div>
 
   <div class="card">
@@ -136,6 +142,7 @@ async function load() {
     document.getElementById('det_orient').textContent = det.orientation || '—';
     document.getElementById('det_hz').textContent = det.refresh_hz ? det.refresh_hz + ' Hz' : '—';
     document.getElementById('det_sess').textContent = det.session_type || '—';
+    document.getElementById('det_tf').textContent = det.transform != null ? det.transform : '—';
     document.getElementById('det_src').textContent = det.source || '—';
     const cfg = Object.assign({}, rt.configured || {}, d.saved || {});
     setCfg(cfg);
@@ -200,11 +207,35 @@ function preview() {
     ((cw || ch) ? ` · cropping ${Math.round(cw)}×${Math.round(ch)}px` : ' · no cropping');
 }
 
+async function refreshDetect() {
+  try {
+    const r = await post(`/devices/api/${DID}/display/refresh`, {});
+    toast(r.refreshed ? 'Display detection refreshed' : 'Detection refresh ran — no geometry found', r.refreshed ? 'ok' : 'err');
+    load();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+function applyReport(applied) {
+  if (!applied) return '';
+  const parts = [];
+  if (applied.applied_now && applied.applied_now.length)
+    parts.push('applied now: ' + applied.applied_now.join(', '));
+  if (applied.pending && applied.pending.length)
+    parts.push('pending: ' + applied.pending.join(', '));
+  if (applied.unsupported && applied.unsupported.length)
+    parts.push('UNSUPPORTED: ' + applied.unsupported.join(', '));
+  return parts.join(' · ');
+}
+
 async function save(apply) {
   const payload = cfg(); payload.apply = apply;
   try {
     const r = await post(`/devices/api/${DID}/display`, payload);
-    toast(apply ? 'Applied to device' : 'Saved');
+    const applied = (r.runtime && r.runtime.applied) || {};
+    const report = applyReport(applied);
+    toast(apply ? ('Applied to device' + (report ? ' — ' + report : '')) : 'Saved (not applied to live display)');
+    if (applied.unsupported && applied.unsupported.length)
+      toast('Unsupported on this backend: ' + applied.unsupported.join(', '), 'err');
     if (r.push_error) toast('Push failed: ' + r.push_error, 'err');
   } catch (e) { toast(e.message, 'err'); }
 }
@@ -215,8 +246,10 @@ function resetDefaults() {
   preview();
 }
 async function testDisplay() {
-  try { await post(`/devices/api/${DID}/display/test`); toast('Test sent'); }
-  catch (e) { toast(e.message, 'err'); }
+  try {
+    const r = await post(`/devices/api/${DID}/display/test`, {seconds: 8});
+    toast(r.tested ? `Test pattern shown (${r.pattern}) for ${r.seconds}s — restores black automatically` : 'Test failed');
+  } catch (e) { toast(e.message, 'err'); }
 }
 
 async function shot() {
@@ -244,7 +277,10 @@ document.getElementById('autoShot').onchange = function() {
 async function maint(on) {
   try {
     const r = await post(`/devices/api/${DID}/${on ? 'maintenance' : 'resume'}`);
-    toast(on ? 'Maintenance ON — desktop accessible' : 'Mirror resumed');
+    let msg = on ? 'Maintenance ON — desktop accessible' : 'Mirror resumed';
+    if (!on && r.black === false) msg = 'Resumed but black surface failed: ' + (r.error || 'unknown');
+    if (on && r.surface_released === false) msg = 'Maintenance ON but surface may not have released';
+    toast(msg, (on ? r.surface_released !== false : r.black !== false) ? 'ok' : 'err');
     document.getElementById('maintBadge').style.display = on ? 'inline-block' : 'none';
   } catch (e) { toast(e.message, 'err'); }
 }

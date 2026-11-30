@@ -116,3 +116,190 @@ def cropped_size(mode, vid_w, vid_h, disp_w, disp_h):
         "cropped_w": round(vid_w - shown_w),
         "cropped_h": round(vid_h - shown_h),
     }
+
+
+def render_geometry(mode, vid_w, vid_h, disp_w, disp_h,
+                    scale_percent=100, offset_x=0, offset_y=0):
+    """Everything the backend needs to apply a calibration to a clip:
+
+    returns {"scale", "aspect", "pads", "displayed", "applied"}
+    - fit/fill: scale=f, aspect=None
+    - stretch:  scale=None (autoscale) + forced output aspect = display AR
+    - pads:     croppadd video-pixel padding realizing the px offsets
+    - applied:  False when there is nothing meaningful to apply (no dims)
+    """
+    f = compute_scale(mode, vid_w, vid_h, disp_w, disp_h, scale_percent)
+    out = {"scale": f, "aspect": None, "pads": {},
+           "displayed": None, "applied": False}
+    if mode == "stretch" and disp_w and disp_h:
+        out["aspect"] = f"{disp_w}:{disp_h}"
+    if f:
+        out["pads"] = {k: v for k, v in
+                       compute_padding(offset_x, offset_y, f).items() if v}
+        out["displayed"] = {"w": round(vid_w * f), "h": round(vid_h * f)}
+        out["applied"] = True
+    return out
+
+
+# ---------------------------------------------------------------------------
+# PNG generation + validation (pure zlib — no image library required)
+# ---------------------------------------------------------------------------
+
+import struct  # noqa: E402
+import zlib    # noqa: E402
+
+
+def _png_chunk(typ, data):
+    return (struct.pack(">I", len(data)) + typ + data +
+            struct.pack(">I", zlib.crc32(typ + data) & 0xFFFFFFFF))
+
+
+def encode_png(width, height, rgb_rows):
+    """Encode an 8-bit RGB PNG. rgb_rows: iterable of `height` bytestrings,
+    each exactly width*3 bytes."""
+    sig = b"\x89PNG\r\n\x1a\n"
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + bytes(row) for row in rgb_rows)
+    return (sig + _png_chunk(b"IHDR", ihdr) +
+            _png_chunk(b"IDAT", zlib.compress(raw, 6)) +
+            _png_chunk(b"IEND", b""))
+
+
+def solid_png(width, height, rgb=(0, 0, 0)):
+    row = bytes(rgb) * width
+    return encode_png(width, height, [row] * height)
+
+
+def black_png_bytes(width=64, height=64):
+    return solid_png(width, height, (0, 0, 0))
+
+
+def validate_png(data):
+    """Decode (not just sniff) a PNG: signature, chunk CRCs, IDAT inflate,
+    scanline length check. Returns (ok, info_dict)."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 33:
+        return False, {"reason": "too small"}
+    if bytes(data[:8]) != b"\x89PNG\r\n\x1a\n":
+        return False, {"reason": "bad signature"}
+    pos, idat = 8, bytearray()
+    info = {"width": None, "height": None}
+    try:
+        while pos + 8 <= len(data):
+            ln, typ = struct.unpack(">I4s", bytes(data[pos:pos + 8]))
+            body = bytes(data[pos + 8:pos + 8 + ln])
+            crc = struct.unpack(">I", bytes(data[pos + 8 + ln:pos + 12 + ln]))[0]
+            if zlib.crc32(typ + body) & 0xFFFFFFFF != crc:
+                return False, {"reason": f"CRC mismatch in {typ!r}"}
+            if typ == b"IHDR":
+                (info["width"], info["height"], info["bit_depth"],
+                 info["color_type"]) = struct.unpack(">IIBB", body[:10])
+            elif typ == b"IDAT":
+                idat += body
+            elif typ == b"IEND":
+                break
+            pos += 12 + ln
+        raw = zlib.decompress(bytes(idat))
+    except Exception as e:
+        return False, {"reason": f"decode failed: {e}"}
+    w, h = info["width"], info["height"]
+    if w and h:
+        channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(info["color_type"], 3)
+        expected = h * ((w * channels * info["bit_depth"] + 7) // 8 + 1)
+        if len(raw) != expected:
+            return False, {"reason": f"scanlines {len(raw)} != {expected}"}
+    return True, info
+
+
+# -- test pattern --------------------------------------------------------------
+
+# 3x5 bitmap font for digits + 'x' (resolution readout on the test pattern)
+_FONT = {
+    "0": (0b111, 0b101, 0b101, 0b101, 0b111),
+    "1": (0b010, 0b110, 0b010, 0b010, 0b111),
+    "2": (0b111, 0b001, 0b111, 0b100, 0b111),
+    "3": (0b111, 0b001, 0b111, 0b001, 0b111),
+    "4": (0b101, 0b101, 0b111, 0b001, 0b001),
+    "5": (0b111, 0b100, 0b111, 0b001, 0b111),
+    "6": (0b111, 0b100, 0b111, 0b101, 0b111),
+    "7": (0b111, 0b001, 0b010, 0b010, 0b010),
+    "8": (0b111, 0b101, 0b111, 0b101, 0b111),
+    "9": (0b111, 0b101, 0b111, 0b001, 0b111),
+    "x": (0b000, 0b101, 0b010, 0b101, 0b000),
+    " ": (0, 0, 0, 0, 0),
+}
+
+
+def _canvas(w, h, rgb=(0, 0, 0)):
+    return [bytearray(rgb * w) for _ in range(h)]
+
+
+def _px(cv, x, y, rgb):
+    if 0 <= y < len(cv) and 0 <= x < len(cv[0]) // 3:
+        cv[y][x * 3:x * 3 + 3] = bytes(rgb)
+
+
+def _rect(cv, x0, y0, x1, y1, rgb, thickness=1):
+    for t in range(thickness):
+        for x in range(x0 + t, x1 - t):
+            _px(cv, x, y0 + t, rgb)
+            _px(cv, x, y1 - 1 - t, rgb)
+        for y in range(y0 + t, y1 - t):
+            _px(cv, x0 + t, y, rgb)
+            _px(cv, x1 - 1 - t, y, rgb)
+
+
+def _hline(cv, x0, x1, y, rgb, dash=0):
+    for x in range(x0, x1):
+        if dash and (x // dash) % 2:
+            continue
+        _px(cv, x, y, rgb)
+
+
+def _vline(cv, y0, y1, x, rgb, dash=0):
+    for y in range(y0, y1):
+        if dash and (y // dash) % 2:
+            continue
+        _px(cv, x, y, rgb)
+
+
+def _text(cv, x, y, s, rgb, scale=3):
+    cx = x
+    for ch in s:
+        glyph = _FONT.get(ch, _FONT[" "])
+        for row_i, row in enumerate(glyph):
+            for col in range(3):
+                if row & (0b100 >> col):
+                    for dy in range(scale):
+                        for dx in range(scale):
+                            _px(cv, cx + col * scale + dx,
+                                y + row_i * scale + dy, rgb)
+        cx += 4 * scale
+
+
+def calibration_pattern_png(width, height):
+    """Calibration test pattern sized to the effective display:
+    border, crosshair + centerlines, corner brackets, 5% safe-area outline,
+    up arrow at top-center, resolution readout."""
+    w, h = int(width), int(height)
+    cv = _canvas(w, h)
+    white, gray, cyan, green = (200, 200, 200), (90, 90, 90), (0, 190, 200), (0, 170, 90)
+    _rect(cv, 0, 0, w, h, white, thickness=2)                       # boundary
+    m = max(4, int(min(w, h) * 0.05))                             # safe area
+    _rect(cv, m, m, w - m, h - m, gray, thickness=1)                # safe area
+    _hline(cv, m, w - m, h // 2, gray, dash=8)                      # centerlines
+    _vline(cv, m, h - m, w // 2, gray, dash=8)
+    cx, cy = w // 2, h // 2                                       # crosshair
+    _hline(cv, cx - 12, cx + 13, cy, cyan); _hline(cv, cx - 12, cx + 13, cy - 1, cyan)
+    _vline(cv, cy - 12, cy + 13, cx, cyan); _vline(cv, cy - 12, cy + 13, cx - 1, cyan)
+    arm = max(12, min(w, h) // 20)                                # corner brackets
+    for bx, by, sx, sy in ((0, 0, 1, 1), (w - 1, 0, -1, 1),
+                           (0, h - 1, 1, -1), (w - 1, h - 1, -1, -1)):
+        _hline(cv, min(bx, bx + sx * arm), max(bx, bx + sx * arm) + 1, by, green)
+        _vline(cv, min(by, by + sy * arm), max(by, by + sy * arm) + 1, bx, green)
+    ax, ay = cx, m + 8                                            # up arrow
+    for i in range(10):
+        _hline(cv, ax - i, ax + i + 1, ay + i, white)
+    _vline(cv, ay + 4, ay + 22, ax, white)
+    _text(cv, cx - len(f"{w}x{h}") * 6, h - m - 24, f"{w}x{h}", cyan, scale=3)
+    rows = [bytes(r) for r in cv]
+    return encode_png(w, h, rows)

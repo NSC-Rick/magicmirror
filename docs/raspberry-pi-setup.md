@@ -113,15 +113,19 @@ sudo systemctl disable magicmirror-runtime         # disable autostart
   so the Pi desktop is usable (VNC/keyboard). **Resume Mirror Operation**
   restores black + DORMANT. The API keeps responding while in maintenance.
 - Studio → **Screenshot**: authenticated `GET /display/screenshot`.
-  On Wayland, hardware-decoded video planes may not be captured — the
-  response header `X-Capture-Warning` reports that honestly instead of
+  On Wayland only `grim` is attempted — X11 tools cannot see Wayland
+  surfaces, and hardware-decoded video planes may still appear black;
+  the `X-Capture-Warning` header reports that honestly instead of
   returning a misleading image. VNC remains the independent fallback.
+- Studio → **Refresh Detection** (`POST /display/refresh`): re-probes
+  display geometry after an OS rotation/resolution change — no runtime
+  restart needed.
 
-## 8. Upgrading from v0.1.0 (in place — no clean install)
+## 8. Upgrading (in place — no clean install)
 
 ```bash
 cd ~/magicmirror
-git fetch --tags && git checkout v0.2.0
+git fetch --tags && git checkout v0.2.1
 runtime/venv/bin/pip install -r runtime/requirements.txt
 # refresh the systemd unit (env + graphical-session ordering changed):
 sed "s|__REPO__|$HOME/magicmirror|g; s|__USER__|$USER|g" \
@@ -140,6 +144,10 @@ characters, media, devices and tokens are preserved.
 If `config.yaml` is missing new keys, the runtime falls back to safe
 defaults — nothing needs to be re-entered.
 
+**v0.2.1 note:** any corrupt cached black frame
+(`~/magicmirror-data/media/.black.png`) is detected by a real PNG decode
+at startup and regenerated automatically — no manual cleanup needed.
+
 ## 9. Troubleshooting
 
 | Symptom | Check |
@@ -149,8 +157,11 @@ defaults — nothing needs to be re-entered.
 | Video plays with no picture | wrong `DISPLAY`/`XDG_RUNTIME_DIR`; `echo $DISPLAY` inside the desktop session |
 | Audio silent | `speaker-test`; check `vlc --aout` and the volume mixer output |
 | Desktop visible behind video | service missing display env; check `journalctl -u magicmirror-runtime` |
-| Black screen shows desktop | enable auto-login + unclutter; ensure `fullscreen: true` in config |
+| Black screen shows desktop | `journalctl -u magicmirror-runtime` for `libpng`/`IDAT` errors; the runtime regenerates a corrupt `.black.png` at startup — restart the service to force it |
+| Studio shows wrong resolution/orientation | Display page → Refresh Detection; verify with `wlr-randr` / `xrandr` in the desktop session — the connected line (`600x1024+0+0 right`) is the effective geometry, not the native `1024x600` mode |
+| Calibration controls have no visible effect | `/display/config` response `applied` block — `pending` means it applies on next playback, `unsupported` means the backend can't do it |
 | Screenshot blank/black | expected on Wayland with hw-decoded planes — see `X-Capture-Warning` |
+| Screenshot fails on Wayland | `which grim`; the runtime discovers `WAYLAND_DISPLAY` from the socket even when launched via SSH |
 | Cropping looks wrong | Device → Display page: verify scaling mode + offsets vs detected 600×1024 |
 | Partial uploads playable | can't happen — uploads are checksummed + atomically renamed |
 
@@ -171,59 +182,3 @@ defaults — nothing needs to be re-entered.
 - [ ] Reboot → runtime recovers to DORMANT with black surface
 - [ ] Runtime keeps working with Studio shut down
 - [ ] Simulated device in Studio still fully functional
-
-## 4. Test manually first
-
-```bash
-~/magicmirror/runtime/venv/bin/python -m runtime.main
-curl -H "Authorization: Bearer <token>" http://localhost:8080/api/v1/health
-```
-
-Then from Studio → Device Manager → Add Device (mode `live`, host = Pi IP,
-port 8080, token from step 2) → **Test**.
-
-## 5. Audio & display checks
-
-```bash
-speaker-test -t sine -f 440 -c 2 -l 1     # audio routing
-aplay -l                                  # list outputs (HDMI vs jack)
-```
-
-- Hide the mouse cursor: `unclutter` is installed by the script.
-- Prevent screen blanking: `xset s off -dpms` in the desktop session, or
-  disable blanking in `raspi-config` / Screen Blanking settings.
-- A completely black wallpaper + autologin to desktop gives the cleanest
-  dormant look; the runtime also holds a black frame via the player when
-  `playback/black` is issued.
-
-## 6. Autostart
-
-Choose `y` at the installer prompt, or manually:
-
-```bash
-sudo systemctl enable --now magicmirror-runtime
-journalctl -u magicmirror-runtime -f
-```
-
-## 7. Troubleshooting
-
-| Symptom | Check |
-|---|---|
-| Studio can't reach Pi | `curl http://<pi>:8080/api/v1/health` from the PC; firewall; same subnet |
-| 401 unauthorized | token mismatch between `config.yaml` and Device Manager |
-| Video plays with no picture | wrong `DISPLAY`/`WAYLAND_DISPLAY`; run `echo $DISPLAY` in the desktop session |
-| Audio silent | `speaker-test`; check `vlc --aout` and volume mixer output device |
-| Black screen shows desktop | enable auto-login + unclutter + black wallpaper |
-| Partial uploads playable | can't happen — uploads are checksummed + atomically renamed |
-
-## 8. Hardware validation checklist (do on real hardware)
-
-- [ ] Boot → runtime auto-starts, display black
-- [ ] `health`/`status`/`diagnostics` respond from Studio
-- [ ] Asset transfer + checksum verify
-- [ ] Video plays fullscreen, correct orientation
-- [ ] Audio audible at set volume; volume changes apply
-- [ ] `playback/black` → fully black screen
-- [ ] Experience executes end-to-end; stop cancels mid-run
-- [ ] Reboot → runtime recovers to DORMANT
-- [ ] Runtime keeps working with Studio shut down

@@ -1,5 +1,24 @@
 # Commissioning Checklists
 
+## v0.2.1 — Stabilization (hardware defect re-verification)
+
+The v0.2.0 field test found defects MM-001…MM-010. v0.2.1 fixes them in
+code; each item below must be **re-verified on the physical Pi by the
+project owner** — do not check these off based on automated tests:
+
+| # | Defect | Fix | Re-verify on hardware |
+|---|--------|-----|-----------------------|
+| MM-001/002 | Return to Black exposed desktop (corrupt black PNG — `libpng: IDAT incorrect data check`) | PNG regenerated + validated at startup | Return to Black shows fullscreen black, no desktop; no libpng errors in `journalctl -u magicmirror-runtime` |
+| MM-003/004 | Display reported 1024×600 landscape / x11; rendered ~338×600 | Wayland socket discovery + wlr-randr + effective-geometry xrandr parse | Studio display page shows 600×1024, portrait, session `wayland`, source `wlr-randr`, transform `270`; fit renders 576×1024 (12px side margins) |
+| MM-005 | No way to refresh geometry after OS change | `POST /display/refresh` + Studio "Refresh Detection" button | Rotate display in OS → Refresh Detection → new geometry shown, no restart |
+| MM-006/007 | Scaling/scale/offset controls had no effect | In-place config mutation + live `video_set_scale`/`aspect_ratio` + croppadd offsets | Fit/Fill/Stretch visibly change rendering; scale % resizes; offsets move content; Apply response lists `applied_now` |
+| MM-008 | Test Display was a stub | Real calibration pattern on surface | Pattern appears fullscreen: border, crosshair, corners, safe area, arrow, "600x1024"; auto-returns to black after ~8s |
+| MM-009 | Screenshot failed silently | grim via discovered Wayland env | Capture Screenshot returns an image or an explicit diagnostic message |
+| MM-010 | Maintenance/Resume didn't change the display | vout surface destroyed/recreated | Maintenance exposes the desktop; Resume restores black + DORMANT; Studio shows `surface_released`/`black` |
+
+Regression checks (keep green): playback, portrait scaling, black
+surround, character centering, decorations hidden, WayVNC access.
+
 ## v0.2.0 — Sprint 2 (display / playback / maturity)
 
 Physical commissioning checklist — **none of these are claimed verified**;
