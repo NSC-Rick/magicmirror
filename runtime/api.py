@@ -31,6 +31,11 @@ def create_api(runtime):
         if token != expected:
             return jsonify(err(C.ERR_UNAUTHORIZED, "invalid or missing token",
                                _correlation())), 401
+        if request.method in ("POST", "PUT", "DELETE"):
+            runtime._last_command = {
+                "method": request.method, "path": request.path,
+                "time": time.time(),
+                "correlation_id": _correlation()}
         # Duplicate-command protection (mutating verbs only)
         if request.method in ("POST", "PUT", "DELETE"):
             cmd_id = request.headers.get("X-Command-ID")
@@ -73,13 +78,22 @@ def create_api(runtime):
                         "current_asset": runtime.media.current,
                         "volume": runtime.media.volume,
                         "experience_running": runtime.sequences.running_id,
+                        "playback": runtime.media.playback_status(),
+                        "maintenance": runtime.maintenance,
+                        "animation": runtime.animations.status(),
+                        "esp32": runtime.esp32.status() if runtime.esp32 else None,
                         "simulated": False})
 
     @bp.route("/diagnostics")
     def diagnostics():
         return respond({**runtime.diag(),
                         "state": runtime.sm.state,
+                        "maintenance": runtime.maintenance,
                         "backend": runtime.media.backend.name,
+                        "playback": runtime.media.playback_status(),
+                        "display": runtime.display_status(),
+                        "last_command": runtime._last_command,
+                        "esp32": runtime.esp32.status() if runtime.esp32 else None,
                         "config": runtime.config.to_safe_dict()})
 
     @bp.route("/capabilities")
@@ -92,6 +106,14 @@ def create_api(runtime):
             "restart": True,
             "backend": runtime.media.backend.name,
             "orientation": runtime.config.orientation,
+            "display": True,
+            "animation": True,
+            "maintenance": True,
+            "screenshot": bool(runtime.config.screenshot_enabled),
+            "esp32": bool(runtime.esp32),
+            "scaling_modes": C.SCALING_MODES,
+            "animation_categories": C.ANIMATION_CATEGORIES,
+            "transition_types": C.TRANSITION_TYPES,
         })
 
     @bp.route("/events")
@@ -137,11 +159,18 @@ def create_api(runtime):
     def play():
         p = request.get_json(force=True, silent=True) or {}
         path = None
+        meta = {}
+        label = None
+        asset_id = None
         if p.get("asset_id"):
+            entry = runtime.assets.get(p["asset_id"])
             path = runtime.assets.path_for(p["asset_id"])
             if not path:
                 return fail(C.ERR_ASSET_MISSING,
                             f"asset {p['asset_id']} not on device", 404)
+            meta = (entry or {}).get("meta", {})
+            label = meta.get("name") or (entry or {}).get("filename")
+            asset_id = p["asset_id"]
         elif p.get("path"):
             # Restrict ad-hoc paths to the media dir — no arbitrary file reads.
             path = runtime.assets.media_dir / p["path"]
@@ -149,13 +178,15 @@ def create_api(runtime):
                 return fail(C.ERR_VALIDATION, "invalid path")
             if not path.exists():
                 return fail(C.ERR_ASSET_MISSING, "file not found", 404)
+            label = p["path"]
         else:
             return fail(C.ERR_VALIDATION, "asset_id or path required")
         runtime.play_media(str(path), loop=bool(p.get("loop")),
                            media_type=p.get("media_type"),
-                           label=p.get("asset_id") or p.get("path"),
+                           label=label, asset_id=asset_id, meta=meta,
                            corr=_correlation())
         return respond({"playing": runtime.media.current,
+                        "playback": runtime.media.playback_status(),
                         "state": runtime.sm.state})
 
     @bp.route("/playback/stop", methods=["POST"])
@@ -247,6 +278,141 @@ def create_api(runtime):
         result = runtime.handle_simulated_event(p["event"],
                                                 p.get("params", {}),
                                                 _correlation())
+        return respond(result)
+
+    # -- animation lifecycle ----------------------------------------------------
+
+    @bp.route("/animation/state", methods=["POST"])
+    def animation_state():
+        p = request.get_json(force=True, silent=True) or {}
+        target = p.get("state")
+        if target not in C.RUNTIME_STATES:
+            return fail(C.ERR_VALIDATION, "unknown state")
+        if p.get("character_id"):
+            runtime.active_character = p["character_id"]
+        ok_, result = runtime.request_lifecycle_state(target, _correlation())
+        if not ok_:
+            return fail(C.ERR_INVALID_STATE, result, 409)
+        return respond({"state": runtime.sm.state})
+
+    @bp.route("/characters/deploy", methods=["POST"])
+    def char_deploy():
+        p = request.get_json(force=True, silent=True) or {}
+        profile = p.get("profile") or p
+        try:
+            deployed = runtime.animations.deploy_profile(profile)
+        except ValueError as e:
+            return fail(C.ERR_VALIDATION, str(e))
+        runtime.save_profiles()
+        runtime.events.log("character_selected",
+                           f"animation profile deployed: "
+                           f"{deployed['character_id']}",
+                           correlation_id=_correlation())
+        return respond({"deployed": deployed["character_id"]}, 201)
+
+    @bp.route("/characters")
+    def char_list():
+        return respond({"profiles": runtime.animations.profiles,
+                        "active_character_id": runtime.active_character})
+
+    @bp.route("/characters/<cid>", methods=["DELETE"])
+    def char_delete(cid):
+        if runtime.animations.remove_profile(cid):
+            runtime.save_profiles()
+            return respond({"deleted": cid})
+        return fail(C.ERR_NOT_FOUND, "profile not found", 404)
+
+    # -- display management --------------------------------------------------------
+
+    @bp.route("/display/status")
+    def display_status():
+        return respond(runtime.display_status())
+
+    @bp.route("/display/config", methods=["GET", "POST"])
+    def display_config():
+        if request.method == "GET":
+            return respond({"configured": runtime.media.display_cfg})
+        p = request.get_json(force=True, silent=True) or {}
+        problems = runtime.media.set_display_config(p)
+        if problems:
+            return fail(C.ERR_VALIDATION, "; ".join(problems))
+        runtime.save_display_config()
+        runtime.events.log("display_config_changed",
+                           "display config updated",
+                           correlation_id=_correlation(),
+                           data={k: v for k, v in p.items()
+                                 if k in runtime.media.display_cfg})
+        return respond({"configured": runtime.media.display_cfg})
+
+    @bp.route("/display/test", methods=["POST"])
+    def display_test():
+        """Flash the black surface briefly, then report applied geometry."""
+        runtime.media.black()
+        return respond({"tested": True, "display": runtime.display_status()})
+
+    @bp.route("/display/screenshot")
+    def display_screenshot():
+        if not runtime.config.screenshot_enabled:
+            return fail(C.ERR_UNSUPPORTED, "screenshots disabled in config", 400)
+        from . import screenshot
+        try:
+            png, meta = screenshot.capture(runtime.config.display_env)
+        except screenshot.ScreenshotUnavailable as e:
+            return fail(C.ERR_CAPTURE_FAILED, str(e), 503)
+        runtime.events.log("screenshot_captured",
+                           f"screenshot via {meta['method']}",
+                           correlation_id=_correlation())
+        from flask import Response
+        resp = Response(png, mimetype="image/png")
+        resp.headers["X-Capture-Method"] = meta["method"]
+        resp.headers["X-Capture-Timestamp"] = str(meta["timestamp"])
+        if meta.get("warning"):
+            resp.headers["X-Capture-Warning"] = meta["warning"]
+        return resp
+
+    # -- maintenance --------------------------------------------------------------
+
+    @bp.route("/system/maintenance", methods=["POST"])
+    def maintenance_on():
+        runtime.enter_maintenance(_correlation())
+        return respond({"maintenance": True, "state": runtime.sm.state})
+
+    @bp.route("/system/resume", methods=["POST"])
+    def maintenance_off():
+        runtime.exit_maintenance(_correlation())
+        return respond({"maintenance": False, "state": runtime.sm.state})
+
+    # -- esp32 -----------------------------------------------------------------
+
+    @bp.route("/esp32/status")
+    def esp32_status():
+        if not runtime.esp32:
+            return fail(C.ERR_UNSUPPORTED, "esp32 disabled", 400)
+        return respond(runtime.esp32.status())
+
+    @bp.route("/esp32/simulate", methods=["POST"])
+    def esp32_simulate():
+        if not runtime.esp32:
+            return fail(C.ERR_UNSUPPORTED, "esp32 disabled", 400)
+        p = request.get_json(force=True, silent=True) or {}
+        try:
+            entry = runtime.esp32.simulate_event(p.get("event"),
+                                                 p.get("params"))
+        except ValueError as e:
+            return fail(C.ERR_VALIDATION, str(e))
+        return respond({"event": entry, "state": runtime.sm.state})
+
+    @bp.route("/esp32/command", methods=["POST"])
+    def esp32_command():
+        if not runtime.esp32:
+            return fail(C.ERR_UNSUPPORTED, "esp32 disabled", 400)
+        p = request.get_json(force=True, silent=True) or {}
+        try:
+            result = runtime.esp32.send(p.get("command"), zone=p.get("zone"),
+                                        params=p.get("params"),
+                                        corr=_correlation())
+        except ValueError as e:
+            return fail(C.ERR_VALIDATION, str(e))
         return respond(result)
 
     # -- system ----------------------------------------------------------------

@@ -1,13 +1,13 @@
 """Magic Mirror Runtime — entry point.
 
 Runs standalone on the Pi (no Studio required). Loads config, wires the
-state machine, media engine, asset store, sequence engine and REST API.
+state machine, media engine, animation engine, asset store, sequence
+engine, ESP32 coprocessor and REST API.
 """
 
 import json
 import logging
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -24,8 +24,10 @@ from .media_engine import MediaEngine
 from .asset_manager import AssetManager
 from .event_manager import EventManager
 from .sequence_engine import SequenceEngine
+from .animation_engine import AnimationEngine
 from .api import create_api
 from . import diagnostics
+from . import esp32 as esp32_mod
 
 log = logging.getLogger("runtime")
 
@@ -37,50 +39,83 @@ class RuntimeContext:
         self.sm = StateMachine(
             timeouts=config.state_timeouts,
             on_transition=self._on_transition)
-        self.media = MediaEngine(config)
+        self.media = MediaEngine(config, on_event=self._on_player_event)
         self.assets = AssetManager(config.media_dir)
         self.sequences = SequenceEngine(self.sm, self.media, self.events,
                                         self.assets)
+        self.esp32 = esp32_mod.create_coprocessor(
+            config, on_event=self._on_esp32_event, event_log=self.events)
+        self.animations = AnimationEngine(
+            self.sm, self.media, self.events, self.assets, esp32=self.esp32)
         self.active_character = None
         self.experiences = {}
         self._exp_file = Path(config.media_dir) / ".experiences.json"
-        self._restart_requested = False
+        self._profiles_file = Path(config.media_dir) / ".profiles.json"
+        self._display_file = Path(config.media_dir) / ".display.json"
+        self._last_command = None
         self._load_experiences()
+        self._load_profiles()
+        self._load_display_config()
 
         self.events.log("runtime_startup",
                         f"{C.RUNTIME_NAME} {C.VERSION} started",
                         device_id=config.device_id,
                         data={"backend": self.media.backend.name,
-                              "orientation": config.orientation})
+                              "orientation": config.orientation,
+                              "display": self.media.display_size,
+                              "esp32": getattr(self.esp32, "name", "none")})
         self.sm.transition(C.STATE_DORMANT, "startup complete")
-        if config.orientation == "portrait":
-            log.info("Portrait orientation configured — ensure the OS "
-                     "display is rotated accordingly")
+        # Establish the persistent black surface immediately at boot.
+        self.media.black()
 
-    # -- state ------------------------------------------------------------
+    # -- state / player events -------------------------------------------------
 
     def _on_transition(self, prev, new, reason):
         self.events.log("state_transition", f"{prev} -> {new}",
                         device_id=self.config.device_id,
                         data={"from": prev, "to": new, "reason": reason})
+        # Animation engine reacts to lifecycle states.
+        self.animations.on_state_entered(new, self.active_character)
+
+    def _on_player_event(self, name, snapshot):
+        etype = {"playing": "playback_started", "ended": "playback_completed",
+                 "stopped": "playback_stopped", "error": "playback_failed"}.get(name)
+        if etype:
+            self.events.log(etype, f"{name}: {snapshot.get('asset_name')}",
+                            device_id=self.config.device_id,
+                            data={"backend": snapshot.get("backend"),
+                                  "status": snapshot.get("status"),
+                                  "error": snapshot.get("last_error")})
+
+    def _on_esp32_event(self, name, params):
+        """Inbound coprocessor sensor event → state machine stimulus."""
+        if self.sm.state == C.STATE_MAINTENANCE:
+            return  # maintenance suppresses sensor-driven wake
+        mapped = {"presence_detected": "presence",
+                  "presence_cleared": "presence_lost",
+                  "motion_detected": "motion",
+                  "ambient_light_changed": "ambient_light",
+                  "button_pressed": "button"}.get(name, name)
+        self.handle_simulated_event(mapped, params)
 
     # -- media ops ----------------------------------------------------------
 
     def play_media(self, path, loop=False, media_type=None, label=None,
-                   corr=None):
-        """Single entry point for playback — serializes through the SM so
-        overlapping commands can't produce inconsistent state."""
-        self.sequences.stop()  # a manual command cancels a running sequence
-        self.media.play(path, loop=loop, media_type=media_type)
+                   asset_id=None, meta=None, corr=None):
+        """Manual playback — suspends the animation engine so commands and
+        auto-animation never fight over the surface."""
+        self.animations.suspend(True)
+        self.sequences.stop()
+        self.media.play(path, loop=loop, media_type=media_type,
+                        asset_id=asset_id, asset_name=label, meta=meta)
         if self.sm.state == C.STATE_DORMANT:
             try:
                 self.sm.transition(C.STATE_AWAKENING, "playback start")
             except InvalidTransition:
                 pass
-        self.sm.context["current_asset"] = label or path
+        self.sm.context["current_asset"] = asset_id or label or path
         self.events.log("playback_started", f"playing {label or path}",
-                        device_id=self.config.device_id,
-                        correlation_id=corr,
+                        device_id=self.config.device_id, correlation_id=corr,
                         data={"loop": loop, "backend": self.media.backend.name})
 
     def stop_playback(self, corr=None):
@@ -91,6 +126,8 @@ class RuntimeContext:
 
     def go_dormant(self, corr=None):
         self.sequences.stop()
+        self.animations.resume_animation()
+        self.animations.interrupt()
         self.media.black()
         self.sm.context["current_asset"] = None
         if self.sm.state != C.STATE_DORMANT:
@@ -98,20 +135,65 @@ class RuntimeContext:
         self.events.log("playback_stopped", "display black, dormant",
                         device_id=self.config.device_id, correlation_id=corr)
 
-    # -- events --------------------------------------------------------------
+    # -- maintenance mode ------------------------------------------------------
+
+    @property
+    def maintenance(self):
+        return self.sm.state == C.STATE_MAINTENANCE
+
+    def enter_maintenance(self, corr=None):
+        self.sequences.stop()
+        self.animations.interrupt()
+        self.media.release_surface()          # desktop becomes accessible
+        if self.sm.state != C.STATE_MAINTENANCE:
+            self.sm.force(C.STATE_MAINTENANCE, "maintenance requested")
+        self.events.log("maintenance_mode", "maintenance mode ON",
+                        device_id=self.config.device_id, correlation_id=corr)
+
+    def exit_maintenance(self, corr=None):
+        self.media.black()                    # restore persistent black surface
+        self.animations.resume_animation()
+        if self.sm.state != C.STATE_DORMANT:
+            self.sm.force(C.STATE_DORMANT, "resume mirror operation")
+        self.events.log("maintenance_mode", "maintenance mode OFF",
+                        device_id=self.config.device_id, correlation_id=corr)
+
+    # -- events -----------------------------------------------------------------
 
     def handle_simulated_event(self, name, params, corr=None):
+        if self.sm.state == C.STATE_MAINTENANCE:
+            return {"event": name, "state": self.sm.state,
+                    "suppressed": "maintenance"}
         self.events.log("simulated_event", f"simulated event: {name}",
                         device_id=self.config.device_id,
                         correlation_id=corr, data=params)
-        if name == "presence" and self.sm.state == C.STATE_DORMANT:
+        if name in ("presence", "presence_detected") and \
+                self.sm.state == C.STATE_DORMANT:
             self.sm.transition(C.STATE_AWAKENING, "presence detected")
         elif name == "presence_lost" and self.sm.state == C.STATE_IDLE:
             try:
                 self.sm.transition(C.STATE_DEPARTING, "presence lost")
             except InvalidTransition:
                 pass
+        elif name == "wake" and self.sm.state == C.STATE_DORMANT:
+            self.sm.transition(C.STATE_AWAKENING, "wake event")
         return {"event": name, "state": self.sm.state}
+
+    # -- animation lifecycle requests ---------------------------------------------
+
+    def request_lifecycle_state(self, target, corr=None):
+        """Drive a lifecycle transition (used by Studio + animation tests)."""
+        if self.sm.state == C.STATE_MAINTENANCE:
+            return False, "in maintenance mode"
+        self.animations.resume_animation()
+        try:
+            if self.sm.can(target):
+                self.sm.transition(target, "lifecycle request")
+            else:
+                self.sm.force(target, "lifecycle request (forced)")
+        except InvalidTransition as e:
+            return False, str(e)
+        return True, self.sm.state
 
     # -- experiences -----------------------------------------------------------
 
@@ -127,10 +209,50 @@ class RuntimeContext:
         except OSError:
             pass
 
+    # -- character profiles -------------------------------------------------------
+
+    def _load_profiles(self):
+        try:
+            for p in json.loads(self._profiles_file.read_text()):
+                self.animations.deploy_profile(p)
+        except (OSError, ValueError):
+            pass
+
+    def save_profiles(self):
+        try:
+            data = list(self.animations.profiles.values())
+            self._profiles_file.write_text(json.dumps(data, indent=2))
+        except OSError:
+            pass
+
+    # -- display config ------------------------------------------------------------
+
+    def _load_display_config(self):
+        try:
+            saved = json.loads(self._display_file.read_text())
+            self.media.set_display_config(saved)
+        except (OSError, ValueError):
+            pass
+
+    def save_display_config(self):
+        try:
+            self._display_file.write_text(
+                json.dumps(self.media.display_cfg, indent=2))
+        except OSError:
+            pass
+
     # -- system -----------------------------------------------------------------
 
     def diag(self):
         return diagnostics.collect(self.config.media_dir)
+
+    def display_status(self):
+        return {"detected": diagnostics.probe_display(),
+                "configured": self.media.display_cfg,
+                "size": self.media.display_size,
+                "surface_released": self.media._surface_released,
+                "fullscreen": self.media.display_cfg.get("fullscreen"),
+                "scaling_mode": self.media.display_cfg.get("scaling_mode")}
 
     def request_restart(self):
         """Graceful in-process restart: stop playback, reset to dormant.
@@ -164,6 +286,8 @@ def main():
                     "MM_API_TOKEN for real devices.")
         log.warning("Ephemeral token for this session: %s", config.api_token)
     app = create_app(config)
+    log.info("Runtime listening on %s:%s (backend=%s)",
+             config.host, config.port, app.ctx.media.backend.name)
     app.run(host=config.host, port=config.port, debug=False,
             threaded=True)
 

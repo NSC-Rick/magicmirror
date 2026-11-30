@@ -218,6 +218,161 @@ EVENT_TYPES = [
 
 SEVERITIES = ["debug", "info", "warning", "error"]
 
+EVENT_TYPES += [
+    "playback_failed",
+    "playback_progress",
+    "maintenance_mode",
+    "screenshot_captured",
+    "esp32_event",
+    "esp32_command",
+    "animation_step",
+    "display_config_changed",
+]
+
+# ---------------------------------------------------------------------------
+# Character animation engine
+# ---------------------------------------------------------------------------
+
+ANIMATION_CATEGORIES = [
+    "dormant",
+    "awakening",
+    "idle",
+    "listening",
+    "thinking",
+    "speaking",
+    "reaction",
+    "farewell",
+    "sleeping",
+    "ambient",
+]
+
+# Selection strategies for picking a media asset within a category
+SELECTION_MODES = ["sequential", "random", "weighted_random"]
+
+# Transition types between animation clips
+TRANSITION_DIRECT = "direct_cut"
+TRANSITION_MATCHED = "matched_frame"
+TRANSITION_FADE_BLACK = "fade_black"
+TRANSITION_CROSSFADE = "crossfade"
+TRANSITION_TYPES = [
+    TRANSITION_DIRECT,
+    TRANSITION_MATCHED,
+    TRANSITION_FADE_BLACK,
+    TRANSITION_CROSSFADE,
+]
+
+# Default character lifecycle — maps animation categories onto the existing
+# runtime state machine. "next" fires on clip completion; a category absent
+# from a character's library falls back to `fallback` (or is skipped).
+ANIMATION_LIFECYCLE = {
+    STATE_AWAKENING: {"category": "awakening", "next": STATE_IDLE,
+                      "interruptible": False},
+    STATE_GREETING: {"category": "speaking", "next": STATE_IDLE,
+                     "interruptible": True},
+    STATE_IDLE: {"category": "idle", "next": None,
+                 "loop": True, "interruptible": True},
+    STATE_LISTENING: {"category": "listening", "next": None,
+                      "loop": True, "interruptible": True},
+    STATE_ACKNOWLEDGING: {"category": "reaction", "next": STATE_THINKING,
+                          "interruptible": True},
+    STATE_THINKING: {"category": "thinking", "next": None,
+                     "loop": True, "interruptible": True},
+    STATE_SPEAKING: {"category": "speaking", "next": STATE_LISTENING,
+                     "interruptible": True},
+    STATE_REACTING: {"category": "reaction", "next": STATE_IDLE,
+                     "interruptible": True},
+    STATE_DEPARTING: {"category": "farewell", "next": STATE_DORMANT,
+                      "interruptible": False},
+}
+
+# Fallback chain when a category has no media: try these, else black.
+ANIMATION_FALLBACKS = {
+    "listening": ["idle"],
+    "thinking": ["idle"],
+    "reaction": ["idle"],
+    "speaking": ["idle"],
+    "farewell": ["sleeping", "idle"],
+    "sleeping": ["dormant"],
+    "ambient": ["idle"],
+    "awakening": ["idle"],
+    "idle": ["dormant"],
+    "dormant": [],
+}
+
+# ---------------------------------------------------------------------------
+# Display management
+# ---------------------------------------------------------------------------
+
+SCALING_MODES = ["fit", "fill", "stretch"]
+ORIENTATION_DEGREES = [0, 90, 180, 270]
+
+DISPLAY_DEFAULTS = {
+    "scaling_mode": "fit",
+    "scale_percent": 100,      # 50-150
+    "offset_x": 0,             # -500..500 px
+    "offset_y": 0,             # -500..500 px
+    "orientation_degrees": 0,
+    "fullscreen": True,
+    "hide_cursor": True,
+    "background_color": "#000000",
+    "transition": TRANSITION_DIRECT,
+}
+
+DISPLAY_LIMITS = {
+    "scale_percent": (50, 150),
+    "offset_x": (-500, 500),
+    "offset_y": (-500, 500),
+}
+
+# ---------------------------------------------------------------------------
+# Playback lifecycle
+# ---------------------------------------------------------------------------
+
+PB_RECEIVED = "received"
+PB_VALIDATED = "validated"
+PB_STARTING = "starting"
+PB_ACTIVE = "active"
+PB_PAUSED = "paused"
+PB_COMPLETED = "completed"
+PB_STOPPED = "stopped"
+PB_FAILED = "failed"
+
+PLAYBACK_STATUSES = [
+    PB_RECEIVED, PB_VALIDATED, PB_STARTING, PB_ACTIVE, PB_PAUSED,
+    PB_COMPLETED, PB_STOPPED, PB_FAILED,
+]
+
+# ---------------------------------------------------------------------------
+# ESP32 coprocessor (simulated in v0.2)
+# ---------------------------------------------------------------------------
+
+ESP32_ZONE_GLASS = "glass_leds"   # addressable micro-LEDs on the mirror glass
+ESP32_ZONE_HALO = "halo"          # rear ambient halo lighting
+ESP32_ZONES = [ESP32_ZONE_GLASS, ESP32_ZONE_HALO]
+
+ESP32_EVENTS = [
+    "presence_detected",
+    "presence_cleared",
+    "motion_detected",
+    "ambient_light_changed",
+    "button_pressed",
+]
+
+ESP32_COMMANDS = [
+    "set_scene",
+    "set_brightness",
+    "set_color",
+    "start_effect",
+    "stop_effect",
+    "lighting_dormant",
+]
+
+# Example lighting scene names used by character lighting cues
+LIGHTING_SCENES = [
+    "off", "ambient_glow", "awaken_ramp", "idle_pulse", "attentive",
+    "thinking_pulse", "speak_effect", "farewell_fade", "service",
+]
+
 # ---------------------------------------------------------------------------
 # API error codes (shared contract between Studio and Runtime)
 # ---------------------------------------------------------------------------
@@ -233,6 +388,9 @@ ERR_CHECKSUM_MISMATCH = "checksum_mismatch"
 ERR_PAYLOAD_TOO_LARGE = "payload_too_large"
 ERR_INTERNAL = "internal_error"
 ERR_BUSY = "runtime_busy"
+ERR_UNSUPPORTED = "unsupported"
+ERR_CAPTURE_FAILED = "capture_failed"
+ERR_MAINTENANCE = "in_maintenance_mode"
 
 API_VERSION = "v1"
 
@@ -247,4 +405,4 @@ RENDERING_MODES = [
 APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
-VERSION = "0.1.0"
+VERSION = "0.2.0"

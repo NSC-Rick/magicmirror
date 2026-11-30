@@ -22,6 +22,27 @@ fullscreen: true
 # XDG_RUNTIME_DIR set appropriately.
 display_env:
   DISPLAY: ":0"
+  WAYLAND_DISPLAY: "wayland-0"
+  XDG_RUNTIME_DIR: "/run/user/1000"
+
+# Display management (Sprint 2)
+display:
+  # resolution: "600x1024"   # optional override; detected automatically
+  scaling_mode: fit          # fit | fill | stretch
+  scale_percent: 100         # 50-150
+  offset_x: 0                # -500..500 px
+  offset_y: 0
+  orientation_degrees: 0     # informational; OS owns actual rotation
+  fullscreen: true
+  hide_cursor: true
+  background_color: "#000000"
+  transition: direct_cut     # direct_cut | matched_frame | fade_black
+
+# ESP32 coprocessor: simulated (default) | none
+esp32:
+  transport: simulated
+
+screenshot_enabled: true
 
 log_file: /home/pi/magicmirror/logs/runtime.log
 max_upload_mb: 512

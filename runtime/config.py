@@ -37,6 +37,12 @@ DEFAULTS = {
         "IDLE": {"seconds": 300, "to": "DEPARTING"},
     },
     "max_upload_mb": 512,
+    # Sprint 2 — display management (validated against DISPLAY_DEFAULTS;
+    # optional "resolution": "600x1024" overrides probing)
+    "display": {},
+    # Sprint 2 — ESP32 coprocessor transport: simulated | none
+    "esp32": {"transport": "simulated"},
+    "screenshot_enabled": True,
 }
 
 ENV_MAP = {
@@ -88,4 +94,7 @@ class Config:
             "player": self.player,
             "volume": self.volume,
             "fullscreen": self.fullscreen,
+            "display": self.display,
+            "esp32": {k: v for k, v in (self.esp32 or {}).items()
+                      if "token" not in k and "password" not in k},
         }
