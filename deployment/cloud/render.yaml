@@ -1,0 +1,33 @@
+# Render deployment blueprint — STUDIO ONLY.
+# The Runtime always lives on the Pi; it never deploys to cloud.
+# Future remote access: Pi initiates an outbound secure tunnel/WebSocket —
+# no inbound ports on the Pi are required.
+#
+# Deploy manually when ready: render.com > New > Blueprint > this repo.
+# Cloud deployment is NOT part of v0.1.0 acceptance.
+
+services:
+  - type: web
+    name: magicmirror-studio
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r studio/requirements.txt
+    startCommand: python -m studio.app
+    envVars:
+      - key: STUDIO_ENV
+        value: production
+      - key: STUDIO_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: magicmirror-db
+          property: connectionString
+      - key: STUDIO_HOST
+        value: 0.0.0.0
+      - key: STUDIO_PORT
+        value: 10000
+
+databases:
+  - name: magicmirror-db
+    plan: starter
+    postgresMajorVersion: "16"

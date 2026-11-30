@@ -1,0 +1,19 @@
+[Unit]
+Description=Magic Mirror Runtime
+After=network-online.target graphical.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__REPO__
+Environment=MM_CONFIG=__REPO__/runtime/config.yaml
+ExecStart=__REPO__/runtime/venv/bin/python -m runtime.main
+Restart=always
+RestartSec=5
+
+# Ensure the player can reach the graphical session
+Environment=DISPLAY=:0
+
+[Install]
+WantedBy=graphical.target
