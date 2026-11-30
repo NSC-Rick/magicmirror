@@ -1,0 +1,93 @@
+"""Local asset store for deployed media.
+
+Uploads land in a temp file, are checksum-verified, then atomically moved
+into the media dir — a partial transfer can never become playable.
+"""
+
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+
+
+def sha256_file(path, chunk=1024 * 1024):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(chunk), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def safe_name(name):
+    name = os.path.basename(name or "")
+    return re.sub(r"[^A-Za-z0-9._\-]", "_", name).strip("._") or "file"
+
+
+class AssetManager:
+    def __init__(self, media_dir):
+        self.media_dir = Path(media_dir)
+        self.media_dir.mkdir(parents=True, exist_ok=True)
+        self.index_file = self.media_dir / ".index.json"
+        self._index = self._load()
+
+    def _load(self):
+        try:
+            return json.loads(self.index_file.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def _save(self):
+        tmp = self.index_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._index, indent=2))
+        os.replace(tmp, self.index_file)
+
+    def store(self, file_obj, asset_id, filename, meta=None, checksum=None):
+        """Atomically save an uploaded file; returns (path, checksum, size)."""
+        asset_id = safe_name(asset_id)
+        ext = os.path.splitext(safe_name(filename))[1]
+        key = f"{asset_id}{ext}"
+        dest = self.media_dir / key
+        tmp = self.media_dir / (key + ".part")
+        with open(tmp, "wb") as f:
+            while True:
+                block = file_obj.read(1024 * 256)
+                if not block:
+                    break
+                f.write(block)
+        digest = sha256_file(tmp)
+        if checksum and checksum.lower() != digest:
+            tmp.unlink(missing_ok=True)
+            raise ValueError("checksum mismatch")
+        os.replace(tmp, dest)
+        size = dest.stat().st_size
+        self._index[asset_id] = {
+            "asset_id": asset_id,
+            "filename": safe_name(filename),
+            "key": key,
+            "size": size,
+            "checksum_sha256": digest,
+            "meta": meta or {},
+        }
+        self._save()
+        return dest, digest, size
+
+    def get(self, asset_id):
+        return self._index.get(safe_name(asset_id))
+
+    def path_for(self, asset_id):
+        entry = self.get(asset_id)
+        if not entry:
+            return None
+        p = self.media_dir / entry["key"]
+        return p if p.exists() else None
+
+    def list(self):
+        return list(self._index.values())
+
+    def delete(self, asset_id):
+        entry = self._index.pop(safe_name(asset_id), None)
+        if entry:
+            (self.media_dir / entry["key"]).unlink(missing_ok=True)
+            self._save()
+        return bool(entry)

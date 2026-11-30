@@ -1,0 +1,33 @@
+# Magic Mirror Runtime — example configuration
+# Copy to config.yaml on the Pi and edit. config.yaml is gitignored.
+# Any value can also be set via MM_* environment variables.
+
+device_id: mirror-01
+device_name: Living Room Mirror
+host: 0.0.0.0
+port: 8080
+
+# REQUIRED for real deployments — generate a long random token and enter the
+# same value in Studio's Device Manager.
+api_token: "CHANGE-ME-long-random-token"
+
+media_dir: /home/pi/magicmirror/media
+orientation: landscape      # landscape | portrait
+player: auto                # auto | libvlc | cvlc | null
+volume: 60
+fullscreen: true
+
+# Extra environment for the player process (X11/Wayland session).
+# X11 desktops typically need DISPLAY=:0. Wayland needs WAYLAND_DISPLAY and
+# XDG_RUNTIME_DIR set appropriately.
+display_env:
+  DISPLAY: ":0"
+
+log_file: /home/pi/magicmirror/logs/runtime.log
+max_upload_mb: 512
+
+# Optional auto-transitions (seconds idle before moving to target state)
+state_timeouts:
+  IDLE:
+    seconds: 300
+    to: DEPARTING
