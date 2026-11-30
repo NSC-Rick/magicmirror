@@ -1,0 +1,160 @@
+{% extends "base.html" %}
+{% block title %}Media Library — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h2>Media Library</h2>
+  <div class="desc">Video, audio and image assets with behavioral categories</div>
+</div>
+
+<div class="card">
+  <div class="dropzone" id="dz">
+    <strong>Drag & drop media here</strong> or click to browse<br>
+    <span class="dim">MP4/H.264 preferred · MP3/WAV/OGG · PNG/JPG/WebP</span>
+    <input type="file" id="fileInput" multiple hidden>
+    <div class="progress" id="prog"><div class="bar"></div></div>
+  </div>
+  <div class="form-row mt">
+    <div><label>Assign character</label>
+      <select id="up_char"><option value="">—</option>
+        {% for c in characters %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
+      </select></div>
+    <div><label>Category</label>
+      <select id="up_cat"><option value="">—</option>
+        {% for c in categories %}<option value="{{ c }}">{{ c.replace('_',' ') }}</option>{% endfor %}
+      </select></div>
+  </div>
+</div>
+
+<div class="card mt">
+  <div class="filters">
+    <input type="text" id="f_q" placeholder="Search…" oninput="load()">
+    <select id="f_char" onchange="load()"><option value="">All characters</option>
+      {% for c in characters %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
+    </select>
+    <select id="f_cat" onchange="load()"><option value="">All categories</option>
+      {% for c in categories %}<option value="{{ c }}">{{ c.replace('_',' ') }}</option>{% endfor %}
+    </select>
+    <select id="f_type" onchange="load()"><option value="">All types</option>
+      {% for t in asset_types %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+    </select>
+  </div>
+  <table class="tbl"><thead><tr>
+    <th>Preview</th><th>Name</th><th>Type</th><th>Category</th><th>Character</th>
+    <th>Size</th><th>Duration</th><th>Status</th><th>Actions</th>
+  </tr></thead><tbody id="assetBody">
+    <tr><td colspan="9" class="dim">Loading…</td></tr>
+  </tbody></table>
+</div>
+
+<div class="modal-back" id="prevModal">
+  <div class="modal">
+    <div class="flex-between"><h3 id="prevTitle">Preview</h3>
+      <button class="btn sm" onclick="prevModal.classList.remove('open')">Close</button></div>
+    <div id="prevBody"></div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const dz = document.getElementById('dz'), fi = document.getElementById('fileInput');
+dz.onclick = () => fi.click();
+dz.ondragover = e => { e.preventDefault(); dz.classList.add('drag'); };
+dz.ondragleave = () => dz.classList.remove('drag');
+dz.ondrop = e => { e.preventDefault(); dz.classList.remove('drag'); upload(e.dataTransfer.files); };
+fi.onchange = () => upload(fi.files);
+
+async function upload(files) {
+  const prog = document.getElementById('prog');
+  const bar = prog.querySelector('.bar');
+  for (const f of files) {
+    const fd = new FormData();
+    fd.append('file', f);
+    fd.append('character_id', document.getElementById('up_char').value);
+    fd.append('category', document.getElementById('up_cat').value);
+    prog.style.display = 'block';
+    await new Promise(resolve => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/media/api/upload');
+      xhr.upload.onprogress = e => {
+        if (e.lengthComputable) bar.style.width = (e.loaded / e.total * 100) + '%';
+      };
+      xhr.onload = () => {
+        try {
+          const b = JSON.parse(xhr.responseText);
+          if (!b.ok) toast('Upload failed: ' + b.error.message, 'err');
+          else toast('Uploaded ' + f.name);
+        } catch { toast('Upload failed', 'err'); }
+        resolve();
+      };
+      xhr.onerror = () => { toast('Upload failed', 'err'); resolve(); };
+      xhr.send(fd);
+    });
+  }
+  bar.style.width = '0'; prog.style.display = 'none';
+  load();
+}
+
+async function load() {
+  const p = new URLSearchParams({
+    q: f_q.value, character_id: f_char.value,
+    category: f_cat.value, asset_type: f_type.value,
+  });
+  const d = await api('/media/api?' + p);
+  const body = document.getElementById('assetBody');
+  if (!d.assets.length) {
+    body.innerHTML = '<tr><td colspan="9"><div class="empty">No assets yet — drop media above.</div></td></tr>';
+    return;
+  }
+  body.innerHTML = d.assets.map(a => `
+    <tr>
+      <td>${thumb(a)}</td>
+      <td>${a.name}<br><span class="dim mono">${a.original_filename || ''}</span></td>
+      <td>${a.asset_type}</td>
+      <td>${a.category ? '<span class="badge violet">' + a.category + '</span>' : '—'}</td>
+      <td>${a.character_id || '—'}</td>
+      <td>${fmtBytes(a.file_size)}</td>
+      <td>${fmtDuration(a.duration_sec)}</td>
+      <td><span class="badge ${a.enabled ? 'ok' : ''}">${a.enabled ? 'enabled' : 'disabled'}</span></td>
+      <td><div class="btn-row">
+        <button class="btn sm" onclick='preview(${JSON.stringify(a.id)},${JSON.stringify(a.asset_type)},${JSON.stringify(a.name)})'>▶</button>
+        <button class="btn sm" onclick="transfer('${a.id}')">⇪ Pi</button>
+        <button class="btn sm cyan" onclick="play('${a.id}')">Play</button>
+        <button class="btn sm danger" onclick="del('${a.id}')">×</button>
+      </div></td>
+    </tr>`).join('');
+}
+
+function thumb(a) {
+  if (a.asset_type === 'image')
+    return '<img class="thumb" src="' + a.preview_url + '">';
+  const icon = a.asset_type === 'video' ? '▶' : (a.asset_type === 'audio' ? '♪' : '◈');
+  return '<div class="thumb">' + icon + '</div>';
+}
+
+function preview(id, type, name) {
+  const body = document.getElementById('prevBody');
+  const url = '/media/file/' + id;
+  document.getElementById('prevTitle').textContent = name;
+  if (type === 'video') body.innerHTML = '<video src="' + url + '" controls autoplay style="width:100%"></video>';
+  else if (type === 'audio') body.innerHTML = '<audio src="' + url + '" controls autoplay style="width:100%"></audio>';
+  else body.innerHTML = '<img src="' + url + '" style="width:100%;border-radius:8px">';
+  prevModal.classList.add('open');
+}
+
+async function transfer(id) {
+  try { const r = await post('/media/api/' + id + '/transfer'); toast('Transferred to runtime'); }
+  catch (e) { toast('Transfer failed: ' + e.message, 'err'); }
+}
+async function play(id) {
+  try { await post('/media/api/' + id + '/play'); toast('Playback acknowledged by runtime'); }
+  catch (e) { toast('Play failed: ' + e.message, 'err'); }
+}
+async function del(id) {
+  if (!confirm('Delete this asset?')) return;
+  try { await api('/media/api/' + id, {method: 'DELETE'}); load(); }
+  catch (e) { toast('Delete blocked: ' + e.message, 'err'); }
+}
+load();
+</script>
+{% endblock %}

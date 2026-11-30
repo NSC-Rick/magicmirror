@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}Experience Designer — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div><h2>Experience Designer</h2>
+    <div class="desc">Ordered playback sequences executed on the mirror</div></div>
+  <button class="btn primary" onclick="createExp()">+ New Experience</button>
+</div>
+
+<div class="grid cols-2">
+  {% for e in experiences %}
+  <div class="card">
+    <div class="flex-between">
+      <div>
+        <div class="char-name">{{ e.name }}</div>
+        <div class="char-title">{{ e.steps | length }} steps ·
+          {{ e.character_id or 'any character' }}</div>
+      </div>
+    </div>
+    <div class="dim" style="margin:8px 0">{{ e.description }}</div>
+    <div class="btn-row">
+      <a class="btn sm" href="/experiences/{{ e.id }}">Edit</a>
+      <button class="btn sm" onclick="dup('{{ e.id }}')">Duplicate</button>
+      <button class="btn sm cyan" onclick="exec('{{ e.id }}')">Execute</button>
+      <button class="btn sm danger" onclick="del('{{ e.id }}')">×</button>
+    </div>
+  </div>
+  {% else %}
+  <div class="empty">No experiences yet. Create one to choreograph playback.</div>
+  {% endfor %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function createExp() {
+  const name = prompt('Experience name:');
+  if (!name) return;
+  try {
+    const r = await post('/experiences/api', {name});
+    location.href = '/experiences/' + r.experience.id;
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function dup(id) {
+  try { await post('/experiences/api/' + id + '/duplicate'); location.reload(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function exec(id) {
+  try { await post('/experiences/api/' + id + '/execute'); toast('Executed'); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function del(id) {
+  if (!confirm('Delete this experience?')) return;
+  try { await api('/experiences/api/' + id, {method: 'DELETE'}); location.reload(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+</script>
+{% endblock %}

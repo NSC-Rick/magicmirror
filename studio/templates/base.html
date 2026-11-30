@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}{{ app_name }}{% endblock %}</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+</head>
+<body>
+<button class="hamburger" onclick="document.querySelector('.sidebar').classList.toggle('open')">☰</button>
+<div class="layout">
+  <nav class="sidebar">
+    <div class="brand">
+      <h1>{{ app_name }}</h1>
+      <div class="sub">{{ app_subtitle }}</div>
+      <div class="ver">v{{ version }} · <span class="mode">{{ studio_env }}</span></div>
+    </div>
+    <div class="nav">
+      <a href="/" class="{{ 'active' if request.path == '/' }}"><span class="icon">◈</span>Dashboard</a>
+      <div class="sep">Create</div>
+      <a href="/characters/" class="{{ 'active' if request.path.startswith('/characters') }}"><span class="icon">◉</span>Character Studio</a>
+      <a href="/media/" class="{{ 'active' if request.path.startswith('/media') }}"><span class="icon">▣</span>Media Library</a>
+      <a href="/experiences/" class="{{ 'active' if request.path.startswith('/experiences') }}"><span class="icon">▶</span>Experience Designer</a>
+      <a href="/behavior" class="{{ 'active' if request.path == '/behavior' }}"><span class="icon">⚡</span>Behavior Engine</a>
+      <a href="/conversation" class="{{ 'active' if request.path == '/conversation' }}"><span class="icon">◌</span>Conversation Lab</a>
+      <a href="/ai-services" class="{{ 'active' if request.path == '/ai-services' }}"><span class="icon">◇</span>AI Services</a>
+      <div class="sep">Operate</div>
+      <a href="/devices/" class="{{ 'active' if request.path.startswith('/devices') }}"><span class="icon">▤</span>Device Manager</a>
+      <a href="/diagnostics/" class="{{ 'active' if request.path.startswith('/diagnostics') }}"><span class="icon">≡</span>Diagnostics</a>
+      <a href="/mobile" class="{{ 'active' if request.path == '/mobile' }}"><span class="icon">▢</span>Mobile Remote</a>
+      <a href="/settings/" class="{{ 'active' if request.path.startswith('/settings') }}"><span class="icon">⚙</span>Settings</a>
+    </div>
+  </nav>
+  <main class="main">
+    {% block content %}{% endblock %}
+  </main>
+</div>
+<div id="toasts"></div>
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

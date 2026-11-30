@@ -1,0 +1,156 @@
+{% extends "base.html" %}
+{% block title %}{{ character.name }} — Character Studio{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div>
+    <h2><span class="color-dot" style="background:{{ character.signature_color }}"></span>{{ character.name }}</h2>
+    <div class="desc">{{ character.title }} · {{ character.character_type }}
+      <span class="badge {{ 'ok' if character.status == 'active' else '' }}">{{ character.status }}</span></div>
+  </div>
+  <div class="btn-row">
+    <button class="btn primary" onclick="save()">Save Changes</button>
+    <button class="btn" onclick="dup()">Duplicate</button>
+    <button class="btn danger" onclick="del()">Delete</button>
+  </div>
+</div>
+
+<div class="grid cols-3">
+  <div class="card">
+    <h3>Portrait</h3>
+    <div class="char-portrait" id="portraitPrev" style="width:100%;height:160px;
+      {% if character.portrait_path %}background-image:url('/media/raw/{{ character.portrait_path }}'){% endif %}">
+      {% if not character.portrait_path %}No portrait{% endif %}
+    </div>
+    <input type="file" id="portraitFile" accept="image/*" class="mt">
+    <button class="btn sm mt" onclick="uploadImage('portrait')">Upload Portrait</button>
+    <h3 class="mt">Reference Sheet</h3>
+    <input type="file" id="refFile" accept="image/*">
+    <button class="btn sm mt" onclick="uploadImage('reference')">Upload Reference</button>
+  </div>
+
+  <div class="card" style="grid-column: span 2">
+    <h3>Identity</h3>
+    <div class="form-row">
+      <div><label>Name</label><input type="text" id="f_name" value="{{ character.name }}"></div>
+      <div><label>Title</label><input type="text" id="f_title" value="{{ character.title }}"></div>
+      <div><label>Type</label><input type="text" id="f_type" value="{{ character.character_type }}"></div>
+      <div><label>Signature Color</label><input type="text" id="f_color" value="{{ character.signature_color }}"></div>
+      <div><label>Voice Provider</label><input type="text" id="f_voice_provider" value="{{ character.voice_provider }}"></div>
+      <div><label>Voice ID</label><input type="text" id="f_voice_id" value="{{ character.voice_id }}"></div>
+      <div><label>Rendering Mode</label>
+        <select id="f_rendering">
+          {% for m in rendering_modes %}
+          <option value="{{ m }}" {{ 'selected' if character.rendering_mode == m }}>{{ m }}</option>
+          {% endfor %}
+        </select></div>
+      <div><label>Capabilities (comma separated)</label>
+        <input type="text" id="f_caps" value="{{ character.capabilities_list | join(', ') }}"></div>
+    </div>
+    <label>Description</label><textarea id="f_desc" rows="2">{{ character.description }}</textarea>
+    <label>Personality</label><textarea id="f_personality" rows="2">{{ character.personality }}</textarea>
+    <label>Appearance</label><textarea id="f_appearance" rows="2">{{ character.appearance }}</textarea>
+    <label>Backstory</label><textarea id="f_backstory" rows="3">{{ character.backstory }}</textarea>
+    <label>Purpose</label><textarea id="f_purpose" rows="2">{{ character.purpose }}</textarea>
+  </div>
+</div>
+
+<div class="grid cols-2 mt">
+  <div class="card">
+    <h3>Response Library</h3>
+    <div class="desc dim" style="margin-bottom:10px">
+      Prerecorded responses decoupled from media — the character answers instantly
+      while heavier processing happens elsewhere.</div>
+    <table class="tbl"><thead><tr><th>Category</th><th>Text</th><th>Media</th><th></th></tr></thead>
+    <tbody id="respBody">
+      {% for r in responses %}
+      <tr data-rid="{{ r.id }}">
+        <td><span class="badge violet">{{ r.category }}</span></td>
+        <td>{{ r.text }}</td>
+        <td class="dim">{{ r.media_asset_id or '—' }}</td>
+        <td><button class="btn sm danger" onclick="delResp('{{ r.id }}')">×</button></td>
+      </tr>
+      {% endfor %}
+    </tbody></table>
+    <div class="form-row mt">
+      <div><label>Category</label>
+        <select id="nr_cat">{% for c in response_categories %}<option>{{ c }}</option>{% endfor %}</select></div>
+      <div><label>Associated media (optional)</label>
+        <select id="nr_media"><option value="">—</option>
+          {% for a in assets %}<option value="{{ a.id }}">{{ a.name }}</option>{% endfor %}
+        </select></div>
+    </div>
+    <label>Response text</label><input type="text" id="nr_text">
+    <button class="btn sm primary mt" onclick="addResp()">Add Response</button>
+  </div>
+
+  <div class="card">
+    <h3>Media Assets ({{ assets | length }})</h3>
+    {% if assets %}
+    <table class="tbl"><thead><tr><th>Name</th><th>Type</th><th>Category</th></tr></thead>
+    <tbody>
+      {% for a in assets %}
+      <tr><td>{{ a.name }}</td><td>{{ a.asset_type }}</td><td>{{ a.category or '—' }}</td></tr>
+      {% endfor %}
+    </tbody></table>
+    {% else %}<div class="empty">No media assigned. Upload in <a href="/media/">Media Library</a>.</div>{% endif %}
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const CID = {{ character.id | tojson }};
+
+async function save() {
+  try {
+    await api('/characters/api/' + CID, {method: 'PUT', json: {
+      name: f_name.value, title: f_title.value, character_type: f_type.value,
+      signature_color: f_color.value, voice_provider: f_voice_provider.value,
+      voice_id: f_voice_id.value, rendering_mode: f_rendering.value,
+      description: f_desc.value, personality: f_personality.value,
+      appearance: f_appearance.value, backstory: f_backstory.value,
+      purpose: f_purpose.value,
+      capabilities: f_caps.value.split(',').map(s => s.trim()).filter(Boolean),
+    }});
+    toast('Saved');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function uploadImage(kind) {
+  const input = document.getElementById(kind === 'portrait' ? 'portraitFile' : 'refFile');
+  if (!input.files.length) return toast('Choose a file first', 'err');
+  const fd = new FormData();
+  fd.append('file', input.files[0]);
+  fd.append('kind', kind);
+  try {
+    const r = await fetch('/characters/api/' + CID + '/upload', {method: 'POST', body: fd});
+    const b = await r.json();
+    if (!b.ok) throw new Error(b.error.message);
+    toast(kind + ' uploaded'); setTimeout(() => location.reload(), 600);
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function addResp() {
+  try {
+    await post('/characters/api/' + CID + '/responses', {
+      category: nr_cat.value, text: nr_text.value,
+      media_asset_id: nr_media.value || null,
+    });
+    location.reload();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function delResp(rid) {
+  try { await api('/characters/api/responses/' + rid, {method: 'DELETE'}); location.reload(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function dup() {
+  try { await post('/characters/api/' + CID + '/duplicate'); location.href = '/characters/'; }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function del() {
+  if (!confirm('Delete this character? Prefer Archive if media is attached.')) return;
+  try { await api('/characters/api/' + CID, {method: 'DELETE'}); location.href = '/characters/'; }
+  catch (e) { toast(e.message, 'err'); }
+}
+</script>
+{% endblock %}

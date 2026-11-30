@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h2>{{ title }}</h2>
+  <div class="desc">{{ description }}</div>
+</div>
+<div class="card" style="max-width:640px">
+  <h3>Planned capabilities</h3>
+  <ul>
+    {% for item in planned %}<li style="margin:8px 0">{{ item }}</li>{% endfor %}
+  </ul>
+  <p class="dim mt">This workspace is a functional placeholder in v0.1.0.
+    Capability interfaces are defined in <span class="mono">shared/protocols</span>
+    so future implementation plugs in without restructuring.</p>
+</div>
+{% endblock %}

@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Mobile Remote — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h2>Mirror Remote</h2>
+  <div class="desc" id="connLabel">connecting…</div>
+</div>
+
+<select id="mdevice" onchange="poll()" class="mt">
+  {% for d in devices %}<option value="{{ d.id }}">{{ d.name }}</option>{% endfor %}
+</select>
+
+<div class="remote-state" id="mstate">—</div>
+<div class="dim" style="text-align:center" id="msim"></div>
+
+<div class="remote-grid mt">
+  <button class="btn primary" onclick="ctl('awaken')">Awaken</button>
+  <button class="btn" onclick="ctl('greeting')">Greeting</button>
+  <button class="btn" onclick="ctl('presence')">Presence</button>
+  <button class="btn" onclick="ctl('stop')">Stop</button>
+  <button class="btn danger" onclick="ctl('black')">Black / Dormant</button>
+  <button class="btn" onclick="runExp()">Run Experience</button>
+</div>
+
+<div class="card mt">
+  <label>Character</label>
+  <select id="mchar" onchange="ctl('character',{character_id:this.value})">
+    {% for c in characters %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
+  </select>
+  <label>Experience</label>
+  <select id="mexp">{% for e in experiences %}<option value="{{ e.id }}">{{ e.name }}</option>{% endfor %}</select>
+  <label>Volume</label>
+  <input type="range" class="vol-slider" min="0" max="100" value="60"
+    onchange="ctl('volume',{volume:parseInt(this.value)})">
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function poll() {
+  const id = mdevice.value;
+  if (!id) return;
+  try {
+    const d = await api('/api/status?device_id=' + id);
+    document.getElementById('mstate').textContent = d.status.state || '—';
+    document.getElementById('msim').textContent = d.status.simulated ? 'simulated runtime' : '';
+    document.getElementById('connLabel').textContent =
+      d.reachable ? 'connected' : 'unreachable';
+  } catch (e) { document.getElementById('connLabel').textContent = 'error'; }
+}
+async function ctl(action, data) {
+  data = data || {}; data.device_id = mdevice.value;
+  try { await post('/api/control/' + action, data); toast(action + ' OK'); poll(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function runExp() {
+  const id = mexp.value;
+  if (!id) return toast('No experience', 'err');
+  try { await post('/experiences/api/' + id + '/execute', {device_id: mdevice.value});
+    toast('Experience executed'); } catch (e) { toast(e.message, 'err'); }
+}
+poll(); setInterval(poll, 5000);
+</script>
+{% endblock %}

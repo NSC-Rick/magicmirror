@@ -1,0 +1,144 @@
+{% extends "base.html" %}
+{% block title %}{{ experience.name }} — Experience Designer{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div>
+    <h2>{{ experience.name }}</h2>
+    <div class="desc">
+      <input type="text" id="exp_desc" value="{{ experience.description }}"
+        placeholder="Description…" style="width:360px;display:inline-block">
+      <button class="btn sm" onclick="saveMeta()">Save</button>
+      {% if problems %}
+        <span class="badge err">{{ problems | length }} problem(s)</span>
+      {% else %}
+        <span class="badge ok">valid</span>
+      {% endif %}
+    </div>
+  </div>
+  <div class="btn-row">
+    <button class="btn cyan" onclick="deploy()">Deploy to Runtime</button>
+    <button class="btn primary" onclick="execute()">Execute</button>
+    <button class="btn danger" onclick="stopExp()">Stop</button>
+  </div>
+</div>
+
+{% if problems %}
+<div class="card" style="border-color:var(--err)">
+  <h3>Validation Problems</h3>
+  <ul>{% for p in problems %}<li class="dim">{{ p }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+
+<div class="card">
+  <h3>Steps</h3>
+  <div id="steps"></div>
+  <div class="form-row mt">
+    <div><label>Action</label>
+      <select id="newAction" onchange="renderParamFields()">
+        {% for a in actions %}<option value="{{ a }}">{{ a }}</option>{% endfor %}
+      </select></div>
+    <div id="paramFields"></div>
+  </div>
+  <button class="btn sm primary mt" onclick="addStep()">+ Add Step</button>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const EXP_ID = {{ experience.id | tojson }};
+const ASSETS = {{ [a.to_dict() for a in assets] | tojson }};
+const MEDIA_ACTIONS = {{ media_actions | list | tojson }};
+const STATES = {{ states | tojson }};
+let steps = {{ experience.to_dict().steps | tojson }};
+
+function renderSteps() {
+  const el = document.getElementById('steps');
+  if (!steps.length) { el.innerHTML = '<div class="empty">No steps — add one below.</div>'; return; }
+  el.innerHTML = '<table class="tbl"><tbody>' + steps.map((s, i) => `
+    <tr>
+      <td class="dim" style="width:30px">${i + 1}.</td>
+      <td><span class="badge cyan">${s.action}</span></td>
+      <td class="dim mono">${JSON.stringify(s.params)}</td>
+      <td style="width:120px"><div class="btn-row">
+        <button class="btn sm" onclick="move(${i},-1)" ${i===0?'disabled':''}>↑</button>
+        <button class="btn sm" onclick="move(${i},1)" ${i===steps.length-1?'disabled':''}>↓</button>
+        <button class="btn sm danger" onclick="rm(${i})">×</button>
+      </div></td>
+    </tr>`).join('') + '</tbody></table>';
+}
+
+function renderParamFields() {
+  const a = document.getElementById('newAction').value;
+  const el = document.getElementById('paramFields');
+  if (MEDIA_ACTIONS.includes(a)) {
+    el.innerHTML = '<label>Media asset</label><select id="p_asset">' +
+      ASSETS.map(x => `<option value="${x.id}">${x.name} (${x.asset_type})</option>`).join('') +
+      '</select>' + (a === 'loop_media' ? '<label><input type="checkbox" id="p_loop" checked> Loop</label>' : '');
+  } else if (a === 'wait') {
+    el.innerHTML = '<label>Seconds</label><input type="number" id="p_seconds" value="3" min="0" step="0.5">';
+  } else if (a === 'set_volume') {
+    el.innerHTML = '<label>Volume 0-100</label><input type="number" id="p_volume" value="60" min="0" max="100">';
+  } else if (a === 'set_state') {
+    el.innerHTML = '<label>State</label><select id="p_state">' +
+      STATES.map(s => `<option>${s}</option>`).join('') + '</select>';
+  } else {
+    el.innerHTML = '<div class="dim" style="margin-top:18px">No parameters</div>';
+  }
+}
+
+function stepParams(action) {
+  if (MEDIA_ACTIONS.includes(action)) {
+    const p = {asset_id: document.getElementById('p_asset').value};
+    if (action === 'loop_media' && document.getElementById('p_loop'))
+      p.loop = document.getElementById('p_loop').checked;
+    return p;
+  }
+  if (action === 'wait') return {seconds: parseFloat(document.getElementById('p_seconds').value)};
+  if (action === 'set_volume') return {volume: parseInt(document.getElementById('p_volume').value)};
+  if (action === 'set_state') return {state: document.getElementById('p_state').value};
+  return {};
+}
+
+function addStep() {
+  const a = document.getElementById('newAction').value;
+  steps.push({action: a, params: stepParams(a)});
+  saveSteps();
+}
+function move(i, d) {
+  const j = i + d;
+  [steps[i], steps[j]] = [steps[j], steps[i]];
+  saveSteps();
+}
+function rm(i) { steps.splice(i, 1); saveSteps(); }
+
+async function saveSteps() {
+  try {
+    const r = await api('/experiences/api/' + EXP_ID + '/steps',
+      {method: 'PUT', json: {steps}});
+    steps = r.experience.steps;
+    renderSteps();
+    if (r.problems.length) toast('Validation: ' + r.problems.join('; '), 'err');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function saveMeta() {
+  try { await api('/experiences/api/' + EXP_ID,
+    {method: 'PUT', json: {description: exp_desc.value}}); toast('Saved'); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function deploy() {
+  try { await post('/experiences/api/' + EXP_ID + '/deploy'); toast('Deployed'); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function execute() {
+  try { await post('/experiences/api/' + EXP_ID + '/execute'); toast('Executed'); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function stopExp() {
+  try { await post('/experiences/api/stop'); toast('Stopped'); }
+  catch (e) { toast(e.message, 'err'); }
+}
+
+renderSteps(); renderParamFields();
+</script>
+{% endblock %}

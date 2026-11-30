@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}Diagnostics — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div><h2>Diagnostics</h2>
+    <div class="desc">Studio and runtime event logs</div></div>
+  <button class="btn" onclick="load()">Refresh</button>
+</div>
+
+<div class="card">
+  <div class="filters">
+    <select id="f_sev" onchange="load()"><option value="">All severities</option>
+      {% for s in severities %}<option>{{ s }}</option>{% endfor %}</select>
+    <select id="f_type" onchange="load()"><option value="">All event types</option>
+      {% for t in event_types %}<option>{{ t }}</option>{% endfor %}</select>
+    <select id="f_src" onchange="load()"><option value="studio">Studio events</option>
+      <option value="runtime">Runtime events</option></select>
+    <select id="f_dev" onchange="load()"><option value="">All devices</option>
+      {% for d in devices %}<option value="{{ d.id }}">{{ d.name }}</option>{% endfor %}</select>
+  </div>
+  <table class="tbl"><thead><tr>
+    <th>Time</th><th>Severity</th><th>Source</th><th>Type</th><th>Message</th><th>Corr.</th>
+  </tr></thead><tbody id="logBody">
+    <tr><td colspan="6" class="dim">Loading…</td></tr>
+  </tbody></table>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function load() {
+  const body = document.getElementById('logBody');
+  try {
+    if (f_src.value === 'runtime') {
+      const d = await api('/api/runtime-events?device_id=' + f_dev.value);
+      const evs = d.events || [];
+      body.innerHTML = evs.length ? evs.map(e => row(e)).join('') : empty();
+      return;
+    }
+    const p = new URLSearchParams({
+      severity: f_sev.value, type: f_type.value, device_id: f_dev.value});
+    const d = await api('/api/events?' + p);
+    body.innerHTML = d.events.length ? d.events.map(e => row(e)).join('') : empty();
+  } catch (e) { body.innerHTML = '<tr><td colspan="6">' + e.message + '</td></tr>'; }
+}
+function empty() { return '<tr><td colspan="6"><div class="empty">No events.</div></td></tr>'; }
+function row(e) {
+  const sev = e.severity || 'info';
+  return `<tr>
+    <td class="mono dim">${(e.timestamp || '').replace('T',' ').slice(0,19)}</td>
+    <td><span class="badge ${sev === 'error' ? 'err' : (sev === 'warning' ? 'warn' : '')}">${sev}</span></td>
+    <td>${e.source || ''}${e.simulated ? ' <span class="badge warn">sim</span>' : ''}</td>
+    <td class="mono">${e.event_type || ''}</td>
+    <td>${e.message || ''}</td>
+    <td class="mono dim">${e.correlation_id || ''}</td>
+  </tr>`;
+}
+load(); setInterval(load, 8000);
+</script>
+{% endblock %}

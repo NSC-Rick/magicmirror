@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}Device Manager — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div><h2>Device Manager</h2>
+    <div class="desc">Register and manage Magic Mirror Runtime devices</div></div>
+  <button class="btn primary" onclick="newModal.classList.add('open')">+ Add Device</button>
+</div>
+
+<div class="card">
+  <table class="tbl"><thead><tr>
+    <th>Name</th><th>Mode</th><th>Address</th><th>Hardware</th>
+    <th>Runtime</th><th>Status</th><th>Last seen</th><th>Actions</th>
+  </tr></thead><tbody>
+    {% for d in devices %}
+    <tr>
+      <td>{{ d.name }}</td>
+      <td><span class="badge {{ 'warn' if d.mode == 'simulated' else 'cyan' }}">{{ d.mode }}</span></td>
+      <td class="mono">{{ (d.host ~ ':' ~ d.port) if d.host else '—' }}</td>
+      <td class="dim">{{ d.hardware_description or '—' }}</td>
+      <td class="mono">{{ d.runtime_version or '—' }}</td>
+      <td><span class="badge {{ 'ok' if d.status == 'online' else ('err' if d.status == 'offline' else '') }}">{{ d.status }}</span></td>
+      <td class="dim">{{ d.last_seen_at or '—' }}</td>
+      <td><div class="btn-row">
+        <button class="btn sm" onclick="test('{{ d.id }}')">Test</button>
+        <button class="btn sm" onclick="diag('{{ d.id }}')">Diag</button>
+        <button class="btn sm danger" onclick="del('{{ d.id }}')">×</button>
+      </div></td>
+    </tr>
+    {% else %}
+    <tr><td colspan="8"><div class="empty">No devices registered.</div></td></tr>
+    {% endfor %}
+  </tbody></table>
+</div>
+
+<div class="modal-back" id="newModal">
+  <div class="modal">
+    <h3>Add Device</h3>
+    <label>Name</label><input type="text" id="nd_name" placeholder="Living Room Mirror">
+    <div class="form-row">
+      <div><label>Mode</label>
+        <select id="nd_mode" onchange="nd_host.disabled = this.value !== 'live'">
+          <option value="live">Live (Raspberry Pi)</option>
+          <option value="simulated">Simulated</option>
+        </select></div>
+      <div><label>Orientation</label>
+        <select id="nd_orient"><option>landscape</option><option>portrait</option></select></div>
+    </div>
+    <div class="form-row">
+      <div><label>Host / IP</label><input type="text" id="nd_host" placeholder="192.168.1.50"></div>
+      <div><label>API Port</label><input type="number" id="nd_port" value="8080"></div>
+    </div>
+    <label>API Token (must match runtime config)</label>
+    <input type="text" id="nd_token" placeholder="leave blank to generate">
+    <label>Hardware description</label>
+    <input type="text" id="nd_hw" placeholder="Raspberry Pi 3, HDMI portrait">
+    <div class="btn-row mt">
+      <button class="btn primary" onclick="create()">Add</button>
+      <button class="btn" onclick="newModal.classList.remove('open')">Cancel</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function create() {
+  try {
+    const r = await post('/devices/api', {
+      name: nd_name.value, mode: nd_mode.value, host: nd_host.value,
+      port: parseInt(nd_port.value) || 8080, api_token: nd_token.value,
+      hardware_description: nd_hw.value, orientation: nd_orient.value,
+    });
+    toast('Device added' + (r.device.api_token ? ' — token: ' + r.device.api_token : ''));
+    setTimeout(() => location.reload(), 1500);
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function test(id) {
+  try { await post('/devices/api/' + id + '/test'); toast('Connection OK'); }
+  catch (e) { toast('Connection failed: ' + e.message, 'err'); }
+  setTimeout(() => location.reload(), 800);
+}
+async function diag(id) {
+  try {
+    const r = await api('/devices/api/' + id + '/diagnostics');
+    alert(JSON.stringify({diagnostics: r.diagnostics, status: r.status}, null, 2));
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function del(id) {
+  if (!confirm('Remove this device?')) return;
+  try { await api('/devices/api/' + id, {method: 'DELETE'}); location.reload(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+</script>
+{% endblock %}

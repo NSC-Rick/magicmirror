@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}Character Studio — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div><h2>Character Studio</h2>
+    <div class="desc">Create and manage interactive characters</div></div>
+  <button class="btn primary" onclick="document.getElementById('newModal').classList.add('open')">+ New Character</button>
+</div>
+
+<div class="grid cols-2">
+  {% for c in characters %}
+  <div class="card char-card">
+    <div class="char-portrait"
+      {% if c.portrait_path %}style="background-image:url('/media/raw/{{ c.portrait_path }}')"{% endif %}>
+      {% if not c.portrait_path %}◉{% endif %}
+    </div>
+    <div style="flex:1">
+      <div class="flex-between">
+        <div>
+          <div class="char-name">
+            <span class="color-dot" style="background:{{ c.signature_color }}"></span>{{ c.name }}
+          </div>
+          <div class="char-title">{{ c.title }} · {{ c.character_type }}</div>
+        </div>
+        <span class="badge {{ 'ok' if c.status == 'active' else '' }}">{{ c.status }}</span>
+      </div>
+      <div class="dim" style="margin:8px 0">{{ c.personality }}</div>
+      <div class="btn-row">
+        <a class="btn sm" href="/characters/{{ c.id }}">Open</a>
+        <button class="btn sm" onclick="dup('{{ c.id }}')">Duplicate</button>
+        <button class="btn sm" onclick="archive('{{ c.id }}')">
+          {{ 'Archive' if c.status == 'active' else 'Unarchive' }}</button>
+      </div>
+    </div>
+  </div>
+  {% else %}
+  <div class="empty">No characters yet.</div>
+  {% endfor %}
+</div>
+
+<div class="modal-back" id="newModal">
+  <div class="modal">
+    <h3>New Character</h3>
+    <label>Name</label><input type="text" id="nc_name">
+    <label>Title</label><input type="text" id="nc_title">
+    <label>Type</label><input type="text" id="nc_type" placeholder="e.g. Mystical sorceress">
+    <label>Signature Color</label><input type="text" id="nc_color" value="#8b5cf6">
+    <div class="btn-row mt">
+      <button class="btn primary" onclick="createChar()">Create</button>
+      <button class="btn" onclick="document.getElementById('newModal').classList.remove('open')">Cancel</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function createChar() {
+  try {
+    const r = await post('/characters/api', {
+      name: nc_name.value, title: nc_title.value,
+      character_type: nc_type.value, signature_color: nc_color.value,
+    });
+    toast('Character created');
+    location.href = '/characters/' + r.character.id;
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function dup(id) {
+  try { await post('/characters/api/' + id + '/duplicate'); location.reload(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function archive(id) {
+  try { await post('/characters/api/' + id + '/archive'); location.reload(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+</script>
+{% endblock %}

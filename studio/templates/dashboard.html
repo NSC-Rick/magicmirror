@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div>
+    <h2>Dashboard</h2>
+    <div class="desc">Runtime operations overview
+      {% if device and device.mode == 'simulated' %}
+        <span class="badge warn">simulation mode</span>
+      {% elif device %}
+        <span class="badge cyan">live mode</span>
+      {% endif %}
+    </div>
+  </div>
+  <select id="deviceSelect" onchange="setDevice(this.value)">
+    {% for d in devices %}
+    <option value="{{ d.id }}" {{ 'selected' if device and d.id == device.id }}>
+      {{ d.name }} ({{ d.mode }})
+    </option>
+    {% endfor %}
+  </select>
+</div>
+
+{% if not device %}
+<div class="empty">No mirror devices registered.
+  <a href="/devices/">Add a device</a> or use the seeded Simulated Mirror.</div>
+{% else %}
+<div class="grid cols-4">
+  <div class="card"><h3>Studio</h3>
+    <div class="stat">v{{ version }}</div>
+    <div class="stat-label">{{ studio_env }} mode</div></div>
+  <div class="card"><h3>Runtime</h3>
+    <div id="rstate" class="stat">—</div>
+    <div class="stat-label" id="rreachable">checking…</div></div>
+  <div class="card"><h3>Uptime</h3>
+    <div id="ruptime" class="stat">—</div>
+    <div class="stat-label">runtime seconds</div></div>
+  <div class="card"><h3>CPU Temp</h3>
+    <div id="rtemp" class="stat">—</div>
+    <div class="stat-label">when available</div></div>
+</div>
+
+<div class="grid cols-2 mt">
+  <div class="card">
+    <h3>Controls</h3>
+    <div class="btn-row">
+      <button class="btn primary" onclick="ctl('awaken')">Awaken</button>
+      <button class="btn" onclick="ctl('greeting')">Play Greeting</button>
+      <button class="btn" onclick="ctl('presence')">Simulate Presence</button>
+      <button class="btn" onclick="ctl('stop')">Stop Playback</button>
+      <button class="btn danger" onclick="ctl('black')">Return to Black</button>
+      <button class="btn" onclick="ctl('restart')">Restart Runtime</button>
+    </div>
+    <label>Volume <span id="volVal" class="dim"></span></label>
+    <input type="range" class="vol-slider" min="0" max="100" value="60"
+      oninput="document.getElementById('volVal').textContent=this.value"
+      onchange="ctl('volume',{volume:parseInt(this.value)})">
+    <label>Active Character</label>
+    <select id="charSelect" onchange="ctl('character',{character_id:this.value})">
+      {% for c in characters %}
+      <option value="{{ c.id }}"
+        {{ 'selected' if device.active_character_id == c.id }}>{{ c.name }}</option>
+      {% endfor %}
+    </select>
+  </div>
+  <div class="card">
+    <h3>Runtime Details</h3>
+    <div class="stat-row"><span class="k">Device</span><span id="dname">{{ device.name }}</span></div>
+    <div class="stat-row"><span class="k">Mode</span><span id="dmode">{{ device.mode }}</span></div>
+    <div class="stat-row"><span class="k">State</span><span id="dstate">—</span></div>
+    <div class="stat-row"><span class="k">Current asset</span><span id="dasset">—</span></div>
+    <div class="stat-row"><span class="k">CPU</span><span id="dcpu">—</span></div>
+    <div class="stat-row"><span class="k">Memory</span><span id="dmem">—</span></div>
+    <div class="stat-row"><span class="k">Free storage</span><span id="dstor">—</span></div>
+    <div class="stat-row"><span class="k">Last contact</span><span id="dseen">{{ device.last_seen_at or '—' }}</span></div>
+  </div>
+</div>
+{% if device_error %}<div class="toast err">Runtime error: {{ device_error }}</div>{% endif %}
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+let DEVICE_ID = {{ (device.id if device else null) | tojson }};
+
+function setDevice(id) { DEVICE_ID = id; poll(); }
+
+async function poll() {
+  if (!DEVICE_ID) return;
+  try {
+    const d = await api('/api/status?device_id=' + DEVICE_ID);
+    const s = d.status || {}, g = d.diagnostics || {};
+    document.getElementById('rstate').innerHTML = stateBadge(s.state || '—', s.simulated);
+    document.getElementById('rreachable').textContent =
+      d.reachable ? (s.simulated ? 'simulated runtime' : 'live hardware') : 'unreachable';
+    document.getElementById('ruptime').textContent =
+      s.uptime_sec !== undefined ? Math.round(s.uptime_sec) : '—';
+    document.getElementById('rtemp').textContent =
+      g.cpu_temp_c != null ? g.cpu_temp_c + '°C' : '—';
+    document.getElementById('dstate').textContent = s.state || '—';
+    document.getElementById('dasset').textContent = s.current_asset || 'none';
+    document.getElementById('dcpu').textContent =
+      g.cpu_percent != null ? g.cpu_percent + '%' : '—';
+    document.getElementById('dmem').textContent =
+      g.memory_percent != null ? g.memory_percent + '%' : '—';
+    document.getElementById('dstor').textContent =
+      g.storage_free_mb != null ? g.storage_free_mb + ' MB' : '—';
+  } catch (e) { /* transient */ }
+}
+
+async function ctl(action, data) {
+  data = data || {};
+  data.device_id = DEVICE_ID;
+  try {
+    const r = await post('/api/control/' + action, data);
+    toast(action + ' acknowledged' + (r.state ? ' → ' + r.state : ''));
+    poll();
+  } catch (e) { toast(action + ' failed: ' + e.message, 'err'); }
+}
+
+poll(); setInterval(poll, 4000);
+</script>
+{% endblock %}

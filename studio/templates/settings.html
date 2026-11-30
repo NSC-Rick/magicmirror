@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Settings — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h2>Settings</h2>
+  <div class="desc">Studio configuration (read from environment)</div>
+</div>
+
+<div class="grid cols-2">
+  <div class="card">
+    <h3>Application</h3>
+    <div class="stat-row"><span class="k">Version</span><span>{{ version }}</span></div>
+    {% for k, v in config.items() %}
+    <div class="stat-row"><span class="k">{{ k }}</span><span class="mono">{{ v }}</span></div>
+    {% endfor %}
+  </div>
+  <div class="card">
+    <h3>Configuration</h3>
+    <p class="dim">Settings are environment-driven for cloud readiness.
+      Copy <span class="mono">.env.example</span> to <span class="mono">.env</span>
+      and restart Studio to apply changes.</p>
+    <p class="dim">Secrets (database credentials, device tokens) are never
+      displayed here or written to logs.</p>
+    <h3 class="mt">Runtime defaults</h3>
+    <p class="dim">Runtime config lives on each Pi in
+      <span class="mono">~/magicmirror/config.yaml</span> — see
+      docs/raspberry-pi-setup.md.</p>
+  </div>
+</div>
+{% endblock %}
