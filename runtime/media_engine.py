@@ -31,6 +31,29 @@ from . import display as dmod
 
 log = logging.getLogger("media_engine")
 
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp",
+               ".tif", ".tiff"}
+_AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a", ".opus"}
+
+
+def infer_media_type(path, meta=None):
+    """MM-011: media_type must never silently default. Explicit argument
+    wins (handled by callers), then asset meta, then file extension.
+    Callers (animation engine, sequence engine, API path plays) routinely
+    omit media_type — without inference, image assets never received
+    image-duration=-1 and expired after VLC's ~10s image demux default."""
+    meta = meta or {}
+    for key in ("media_type", "asset_type", "kind"):
+        mt = meta.get(key)
+        if mt in ("image", "video", "audio"):
+            return mt
+    ext = os.path.splitext(str(path))[1].lower()
+    if ext in _IMAGE_EXTS:
+        return "image"
+    if ext in _AUDIO_EXTS:
+        return "audio"
+    return None
+
 
 class PlaybackTracker:
     """Live lifecycle view of the current (or last) playback."""
@@ -811,7 +834,11 @@ class MediaEngine:
             t.status = C.PB_VALIDATED
             self._current = str(path)
             t.internal = False
-            log.info("play %s loop=%s meta=%s", path, loop, meta)
+            # MM-011: callers may omit media_type — infer it so images get
+            # image-duration handling regardless of entry point.
+            media_type = media_type or infer_media_type(path, meta)
+            log.info("play %s loop=%s media_type=%s meta=%s",
+                     path, loop, media_type, meta)
             handle = self.backend.play(path, loop=loop,
                                        media_type=media_type, meta=meta)
             if t.status in (C.PB_RECEIVED, C.PB_VALIDATED):

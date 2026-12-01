@@ -432,6 +432,66 @@ def test_looping_clip_does_not_auto_black(runtime_ctx, tmp_path):
 
 
 # --------------------------------------------------------------------------
+# MM-011 — media_type inference (image-duration handling must not depend on
+# callers remembering to pass media_type)
+# --------------------------------------------------------------------------
+
+def test_infer_media_type_from_extension():
+    from runtime.media_engine import infer_media_type
+    assert infer_media_type("/m/idle.png") == "image"
+    assert infer_media_type("/m/logo.JPEG") == "image"
+    assert infer_media_type("/m/song.mp3") == "audio"
+    assert infer_media_type("/m/clip.mp4") is None
+    assert infer_media_type("/m/x.png", {"media_type": "video"}) == "video"
+
+
+def test_play_infers_image_type(runtime_ctx, tmp_path):
+    """A .png played without media_type must reach the backend as image —
+    regression for the silent media_type=none path (animation engine,
+    sequence engine, ad-hoc path plays)."""
+    eng = runtime_ctx.media
+    img = tmp_path / "still.png"
+    img.write_bytes(b"\x00")
+    captured = {}
+    orig = eng.backend.play
+    def spy(path, loop=False, media_type=None, meta=None):
+        captured["media_type"] = media_type
+        return orig(path, loop=loop, media_type=media_type, meta=meta)
+    eng.backend.play = spy
+    eng.play(img)
+    assert captured["media_type"] == "image"
+
+
+def test_play_explicit_media_type_wins(runtime_ctx, tmp_path):
+    eng = runtime_ctx.media
+    vid = tmp_path / "clip.png"
+    vid.write_bytes(b"\x00")
+    captured = {}
+    orig = eng.backend.play
+    def spy(path, loop=False, media_type=None, meta=None):
+        captured["media_type"] = media_type
+        return orig(path, loop=loop, media_type=media_type, meta=meta)
+    eng.backend.play = spy
+    eng.play(vid, media_type="video")
+    assert captured["media_type"] == "video"
+
+
+def test_play_meta_media_type_used(runtime_ctx, tmp_path):
+    """Asset meta carrying media_type is honored when no explicit arg."""
+    eng = runtime_ctx.media
+    f = tmp_path / "asset.bin"
+    f.write_bytes(b"\x00")
+    captured = {}
+    orig = eng.backend.play
+    def spy(path, loop=False, media_type=None, meta=None):
+        captured["media_type"] = media_type
+        return orig(path, loop=loop, media_type=media_type, meta=meta)
+    eng.backend.play = spy
+    eng.play(f, meta={"media_type": "image"})
+    assert captured["media_type"] == "image"
+
+
+# --------------------------------------------------------------------------
 # Studio ↔ adapter integration (simulated adapter surface)
 # --------------------------------------------------------------------------
 

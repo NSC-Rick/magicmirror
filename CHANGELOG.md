@@ -3,6 +3,21 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- **MM-011 — media_type silently dropped**: `MediaEngine.play()` only
+  honored an explicit `media_type` argument; the animation engine never
+  passed it, sequences only mapped video/audio actions, and
+  `/playback/play` ignored the asset's stored meta. Image clips therefore
+  never received `image-duration=-1` and expired after VLC's ~10 s image
+  demux default. `media_type` is now inferred from asset meta → file
+  extension at the engine level, covering every call site.
+- Added `experiments/mpv-poc/` — standalone MPV persistent-display
+  proof-of-concept (MM-012 evaluation harness; isolated, no runtime
+  changes).
+
 ## [0.2.1] — 2026-12-22
 
 Hardware commissioning + stabilization release. Corrects defects found
