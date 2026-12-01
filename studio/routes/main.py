@@ -20,6 +20,8 @@ def dashboard():
         except DeviceError as e:
             error = str(e)
     characters = Character.query.filter_by(status="active").all()
+    portraits = {c.id: f"/media/raw/{c.portrait_path}"
+                 for c in characters if c.portrait_path}
     return render_template(
         "dashboard.html",
         devices=devices,
@@ -28,6 +30,7 @@ def dashboard():
         diagnostics=diagnostics,
         device_error=error,
         characters=characters,
+        portraits=portraits,
         states=C.RUNTIME_STATES,
     )
 

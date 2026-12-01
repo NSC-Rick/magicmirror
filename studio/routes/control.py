@@ -8,7 +8,7 @@ didn't confirm.
 from flask import Blueprint, jsonify, request
 
 from ..extensions import db
-from ..models import Device, EventLog, MediaAsset
+from ..models import Character, Device, EventLog, MediaAsset
 from ..services.adapter import get_adapter, default_device
 from ..services.device_client import DeviceError
 from ..services.events import log_event
@@ -180,6 +180,188 @@ def restart():
     device, data = res
     log_event("runtime_startup", "runtime restart requested",
               device_id=device.id)
+    return jsonify(ok(data))
+
+
+# ---------------------------------------------------------------------------
+# Character Control Center — canonical category controls (MM-020+)
+# ---------------------------------------------------------------------------
+
+def _deployed_asset_ids(adapter):
+    """Asset ids present on the device (deployed index)."""
+    return {e.get("asset_id") for e in
+            adapter.assets().get("data", {}).get("assets", [])}
+
+
+def _runtime_snapshot(adapter):
+    """(runtime_state, playing_category, capabilities) — None-able."""
+    try:
+        st = adapter.status().get("data", {})
+    except DeviceError:
+        return None, None, {}
+    anim = st.get("animation") or {}
+    return (st.get("state"),
+            anim.get("playing_category") or
+            (st.get("playback") or {}).get("category"),
+            adapter.capabilities().get("data", {}))
+
+
+@bp.route("/control/categories")
+def control_categories():
+    """Control Center availability payload: every canonical media category
+    with presentation metadata, per-character asset counts and per-category
+    state. Generated from shared MEDIA_CATEGORIES — new categories appear
+    automatically."""
+    device = _device()
+    char_id = request.args.get("character_id") or \
+        (device.active_character_id if device else None)
+
+    assoc = {}
+    if char_id:
+        for a in MediaAsset.query.filter_by(
+                character_id=char_id, enabled=True).all():
+            assoc.setdefault(a.category, []).append(a)
+
+    deployed_ids, reachable, capabilities = set(), False, {}
+    runtime_state = playing_category = None
+    if device:
+        try:
+            adapter = get_adapter(device)
+            deployed_ids = _deployed_asset_ids(adapter)
+            runtime_state, playing_category, capabilities = \
+                _runtime_snapshot(adapter)
+            reachable = True
+        except DeviceError:
+            pass
+
+    categories = []
+    for cat in C.MEDIA_CATEGORIES:
+        pres = C.category_presentation(cat)
+        items = assoc.get(cat, [])
+        deployed = [a for a in items if a.id in deployed_ids]
+        if not reachable:
+            state = "unavailable"
+        elif playing_category == cat:
+            state = "playing"
+        elif deployed:
+            state = "ready"
+        elif items:
+            state = "undeployed"
+        else:
+            state = "empty"
+        categories.append({**pres, "associated": len(items),
+                           "deployed": len(deployed), "state": state})
+
+    groups = []
+    for g in C.MEDIA_CATEGORY_GROUPS:
+        cats = [c for c in categories if c["group"] == g["id"]]
+        if cats:
+            cats.sort(key=lambda c: c["order"])
+            groups.append({**g, "categories": cats})
+
+    char = db.session.get(Character, char_id) if char_id else None
+    return jsonify(ok({
+        "groups": groups,
+        "categories": categories,
+        "character": char.to_dict() if char else None,
+        "totals": {
+            "associated": sum(len(v) for v in assoc.values()),
+            "deployed": sum(c["deployed"] for c in categories),
+        },
+        "runtime": {"reachable": reachable, "state": runtime_state,
+                    "playing_category": playing_category,
+                    "capabilities": capabilities},
+    }))
+
+
+@bp.route("/control/categories/<category>/assets")
+def control_category_assets(category):
+    """Assets eligible for manual selection in a category — deployed flag
+    distinguishes 'on device' from 'library only'."""
+    if category not in C.MEDIA_CATEGORIES:
+        return jsonify(err(C.ERR_VALIDATION, "unknown category")), 400
+    device = _device()
+    char_id = request.args.get("character_id") or \
+        (device.active_character_id if device else None)
+    q = MediaAsset.query.filter_by(category=category, enabled=True)
+    if char_id:
+        q = q.filter_by(character_id=char_id)
+    deployed_ids = set()
+    if device:
+        try:
+            deployed_ids = _deployed_asset_ids(get_adapter(device))
+        except DeviceError:
+            pass
+    assets = [{
+        "id": a.id,
+        "name": a.name,
+        "asset_type": a.asset_type,
+        "duration_sec": a.duration_sec,
+        "width": a.width,
+        "height": a.height,
+        "file_ext": a.file_ext,
+        "loop_eligible": a.loop_eligible,
+        "deployed": a.id in deployed_ids,
+        "preview_url": f"/media/file/{a.id}",
+    } for a in q.order_by(MediaAsset.name).all()]
+    return jsonify(ok({"category": category, "assets": assets}))
+
+
+@bp.route("/control/category", methods=["POST"])
+def trigger_category():
+    """Trigger an animation category for the active character.
+
+    selection=auto|random → the runtime picks (its selection logic);
+    selection=manual      → asset_id required; the asset must belong to
+                            the active character + category (no silent
+                            substitution)."""
+    p = request.get_json(force=True, silent=True) or {}
+    device = _device()
+    if not device:
+        return jsonify(err(C.ERR_NOT_FOUND, "no device")), 404
+    category = p.get("category")
+    if category not in C.MEDIA_CATEGORIES:
+        return jsonify(err(C.ERR_VALIDATION, "unknown category")), 400
+    selection = p.get("selection", "auto")
+    if selection not in ("auto", "random", "manual"):
+        return jsonify(err(C.ERR_VALIDATION, "invalid selection mode")), 400
+    char_id = p.get("character_id") or device.active_character_id
+    asset_id = None
+    if selection == "manual":
+        asset_id = p.get("asset_id")
+        if not asset_id:
+            return jsonify(err(C.ERR_VALIDATION, "asset_id required")), 400
+        asset = db.session.get(MediaAsset, asset_id)
+        if not asset or asset.category != category or not asset.enabled:
+            return jsonify(err(
+                C.ERR_VALIDATION,
+                "asset is not an enabled asset in this category")), 400
+        if asset.character_id and char_id and \
+                asset.character_id != char_id:
+            return jsonify(err(
+                C.ERR_VALIDATION,
+                "asset belongs to a different character")), 400
+    try:
+        result = get_adapter(device).play_category(
+            category, character_id=char_id, asset_id=asset_id,
+            loop=bool(p.get("loop")), selection=selection)
+    except DeviceError as e:
+        log_event("api_error", f"category trigger failed: {e}",
+                  severity="error", device_id=device.id)
+        return jsonify(err(e.code, str(e))), 502
+    if not result.get("ok", True):
+        e = result.get("error", {})
+        log_event("api_error",
+                  f"category trigger refused: {e.get('message')}",
+                  severity="warning", device_id=device.id)
+        return jsonify(err(e.get("code", C.ERR_ASSET_MISSING),
+                           e.get("message", "trigger refused"))), 502
+    data = result.get("data", {})
+    log_event("playback_started",
+              f"category trigger {category}: "
+              f"{data.get('asset_name') or asset_id}",
+              device_id=device.id,
+              data={"category": category, "selection": selection})
     return jsonify(ok(data))
 
 

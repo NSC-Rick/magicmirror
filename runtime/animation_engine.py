@@ -72,7 +72,10 @@ class AnimationEngine:
         entries = [e for e in entries if e.get("asset_id")]
         if not entries:
             return None
-        mode = profile["selection"].get(category, "sequential")
+        return self._pick_entries(profile, category, entries)
+
+    def _pick_entries(self, profile, category, entries, mode=None):
+        mode = mode or profile["selection"].get(category, "sequential")
         key = (profile["character_id"], category)
         if len(entries) > 1:
             last = self._last_asset.get(key)
@@ -103,6 +106,75 @@ class AnimationEngine:
             if pick:
                 return pick, alt
         return None, None
+
+    # -- manual category trigger (Character Control Center) -------------------
+    #
+    # Trigger a single animation category on demand, outside the lifecycle.
+    # Auto selection reuses the deployed profile's library + selection mode;
+    # when the profile has no entries for the category, on-device assets whose
+    # stored meta carries the same category are used (deployment tags assets
+    # with character_id + category). The same-category pool never substitutes
+    # assets belonging to another character, and never silently substitutes a
+    # different category — the caller wants to exercise *this* category.
+
+    def _category_pool(self, profile, category, character_id):
+        entries = list((profile or {}).get("library", {}).get(category) or [])
+        seen = {e.get("asset_id") for e in entries if e.get("asset_id")}
+        for a in self.assets.list():
+            meta = a.get("meta") or {}
+            if meta.get("category") != category:
+                continue
+            if a["asset_id"] in seen:
+                continue
+            cid = meta.get("character_id")
+            if character_id and cid and cid != character_id:
+                continue
+            entries.append({"asset_id": a["asset_id"]})
+            seen.add(a["asset_id"])
+        return [e for e in entries if e.get("asset_id")]
+
+    def trigger_category(self, category, character_id=None, asset_id=None,
+                         loop=False, selection=None, corr=None):
+        """Play one clip for `category`. Returns a result dict; `played`
+        reports what actually went to the surface (or the refusal reason).
+        selection='random' forces a random pick; default (None) uses the
+        profile's configured selection mode (auto)."""
+        if self.sm.state == C.STATE_MAINTENANCE:
+            return {"triggered": False, "category": category,
+                    "error": "in maintenance mode"}
+        profile = self.profiles.get(character_id) if character_id else None
+        if asset_id:
+            pick, used_cat = {"asset_id": asset_id}, category
+        else:
+            pool = self._category_pool(profile, category, character_id)
+            if not pool:
+                return {"triggered": False, "category": category,
+                        "error": "no deployed assets for category"}
+            pick = self._pick_entries(
+                profile or {"character_id": character_id or "",
+                            "selection": {}}, category, pool,
+                mode="random" if selection == "random" else None)
+            used_cat = category
+        path = self.assets.path_for(pick["asset_id"])
+        if not path:
+            return {"triggered": False, "category": category,
+                    "asset_id": pick["asset_id"],
+                    "error": "asset missing on device"}
+        entry = self.assets.get(pick["asset_id"]) or {}
+        meta = dict(entry.get("meta") or {})
+        asset_name = meta.get("name") or pick["asset_id"]
+        use_loop = bool(loop) or bool(pick.get("loop"))
+        self._playing_cat = used_cat
+        self.log.log("animation_step",
+                     f"manual trigger: {pick['asset_id']} ({used_cat})",
+                     correlation_id=corr,
+                     data={"loop": use_loop, "category": used_cat})
+        self.media.play(path, loop=use_loop, meta=meta,
+                        asset_id=pick["asset_id"], asset_name=asset_name,
+                        end_black=not use_loop, category=used_cat)
+        return {"triggered": True, "category": used_cat,
+                "asset_id": pick["asset_id"], "asset_name": asset_name,
+                "loop": use_loop}
 
     # -- lifecycle ------------------------------------------------------------
 

@@ -32,10 +32,12 @@ class SimulatedRuntime:
             z: {"scene": "off", "brightness": 0, "effect": None}
             for z in C.ESP32_ZONES}
         self._maintenance = False
+        self._last_cat_asset = {}  # category -> last played asset_id
         self._playback = {
-            "asset_id": None, "asset_name": None, "status": None,
-            "position_ms": None, "duration_ms": None,
-            "percent_complete": None, "loop": False, "started_at": None,
+            "asset_id": None, "asset_name": None, "category": None,
+            "status": None, "position_ms": None, "duration_ms": None,
+            "percent_complete": None, "loop": False, "on_complete": None,
+            "started_at": None,
             "last_error": None, "backend": "simulated", "hw_accel": None,
         }
         self._log("runtime_startup", "Simulated runtime initialized")
@@ -113,6 +115,10 @@ class SimulatedRuntime:
             "experiences": True,
             "simulated_events": True,
             "restart": True,
+            "media_categories": C.MEDIA_CATEGORIES,
+            "category_trigger": True,
+            "playback_options": {"loop": True, "end_black": True,
+                                 "hold_frame": True},
             "simulated": True,
         })
 
@@ -129,23 +135,67 @@ class SimulatedRuntime:
                   data={"asset_id": asset_id})
         return ok({"asset_id": asset_id, "checksum_verified": True})
 
-    def play(self, asset_id=None, path=None, loop=False, media_type=None):
+    def play(self, asset_id=None, path=None, loop=False, media_type=None,
+             category=None):
         if self.state in (C.STATE_DORMANT,):
             self._transition(C.STATE_AWAKENING)
         self.current_asset = asset_id or path
         meta = self._assets.get(asset_id, {})
         dur = meta.get("duration_ms") or 1000
         self._playback.update({
-            "asset_id": asset_id, "asset_name": meta.get("name") or asset_id,
+            "asset_id": asset_id,
+            "asset_name": meta.get("name") or asset_id,
+            "category": category or meta.get("category"),
             "status": C.PB_ACTIVE, "position_ms": 0,
             "duration_ms": dur, "percent_complete": 0,
-            "loop": bool(loop), "started_at": time.time(),
+            "loop": bool(loop),
+            "on_complete": "loop" if loop else "black",
+            "started_at": time.time(),
             "last_error": None,
         })
         self._log("playback_started", f"simulated playback of {self.current_asset}",
                   data={"loop": loop})
         return ok({"playing": self.current_asset, "state": self.state,
                    "playback": dict(self._playback)})
+
+    def play_category(self, category, character_id=None, asset_id=None,
+                      loop=False, selection=None):
+        """Simulated Control Center trigger — same selection semantics as
+        the runtime animation engine (no cross-character/category
+        substitution, no immediate repeats)."""
+        if character_id:
+            self.character_id = character_id
+        if self.state == C.STATE_MAINTENANCE:
+            return err(C.ERR_MAINTENANCE, "in maintenance mode")
+        if asset_id:
+            pick = asset_id
+            meta = self._assets.get(pick)
+            if not meta:
+                return err(C.ERR_ASSET_MISSING, "asset not on device")
+        else:
+            cands = [aid for aid, m in self._assets.items()
+                     if m.get("category") == category
+                     and (not m.get("character_id")
+                          or m.get("character_id") == self.character_id)]
+            if not cands:
+                return err(C.ERR_ASSET_MISSING,
+                           f"no deployed assets for '{category}'")
+            last = self._last_cat_asset.get(category)
+            pool = [c for c in cands if c != last] or cands
+            if selection == "random":
+                import random
+                pick = random.choice(pool)
+            else:  # auto — sequential with repeat avoidance
+                idx = pool.index(last) + 1 if last in pool else 0
+                pick = pool[idx % len(pool)]
+            self._last_cat_asset[category] = pick
+            meta = self._assets[pick]
+        result = self.play(asset_id=pick, loop=loop, category=category)
+        data = result.get("data", {})
+        return ok({"triggered": True, "category": category,
+                   "asset_id": pick,
+                   "asset_name": meta.get("name") or pick,
+                   "loop": bool(loop), **data})
 
     def stop(self):
         self.current_asset = None

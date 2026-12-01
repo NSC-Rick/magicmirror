@@ -118,6 +118,32 @@ class RuntimeContext:
                         device_id=self.config.device_id, correlation_id=corr,
                         data={"loop": loop, "backend": self.media.backend.name})
 
+    def play_category(self, category, character_id=None, asset_id=None,
+                      loop=False, selection=None, corr=None):
+        """Control Center trigger — manual control like play_media, but the
+        animation engine picks the clip (auto/manual asset selection)."""
+        self.animations.suspend(True)
+        self.sequences.stop()
+        cid = character_id or self.active_character
+        result = self.animations.trigger_category(
+            category, character_id=cid, asset_id=asset_id, loop=loop,
+            selection=selection, corr=corr)
+        if result.get("triggered"):
+            self.sm.context["current_asset"] = result["asset_id"]
+            if self.sm.state == C.STATE_DORMANT:
+                try:
+                    self.sm.transition(C.STATE_AWAKENING, "category trigger")
+                except InvalidTransition:
+                    pass
+            self.events.log("playback_started",
+                            f"category {category}: {result['asset_name']}",
+                            device_id=self.config.device_id,
+                            correlation_id=corr,
+                            data={"category": category,
+                                  "asset_id": result["asset_id"],
+                                  "loop": result["loop"]})
+        return result
+
     def stop_playback(self, corr=None):
         self.media.stop()
         self.sm.context["current_asset"] = None

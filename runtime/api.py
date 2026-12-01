@@ -113,6 +113,13 @@ def create_api(runtime):
             "esp32": bool(runtime.esp32),
             "scaling_modes": C.SCALING_MODES,
             "animation_categories": C.ANIMATION_CATEGORIES,
+            "media_categories": C.MEDIA_CATEGORIES,
+            "category_trigger": True,
+            "playback_options": {
+                "loop": True,
+                "end_black": True,
+                "hold_frame": runtime.media.backend.supports_hold_frame,
+            },
             "transition_types": C.TRANSITION_TYPES,
         })
 
@@ -296,6 +303,31 @@ def create_api(runtime):
         if not ok_:
             return fail(C.ERR_INVALID_STATE, result, 409)
         return respond({"state": runtime.sm.state})
+
+    @bp.route("/animation/category", methods=["POST"])
+    def animation_category():
+        """Control Center: trigger one clip in a canonical media category.
+        Auto mode picks via the deployed profile's selection logic (or
+        on-device assets tagged with the category); asset_id forces a
+        specific clip (manual mode)."""
+        p = request.get_json(force=True, silent=True) or {}
+        category = p.get("category")
+        if not category or category not in C.MEDIA_CATEGORIES:
+            return fail(C.ERR_VALIDATION, "unknown category")
+        if p.get("character_id"):
+            runtime.active_character = p["character_id"]
+        result = runtime.play_category(
+            category, character_id=p.get("character_id"),
+            asset_id=p.get("asset_id"), loop=bool(p.get("loop")),
+            selection=p.get("selection"),
+            corr=_correlation())
+        if not result.get("triggered"):
+            code = C.ERR_MAINTENANCE if "maintenance" in \
+                (result.get("error") or "") else C.ERR_ASSET_MISSING
+            return fail(code, result.get("error"), 409)
+        return respond({**result,
+                        "playback": runtime.media.playback_status(),
+                        "state": runtime.sm.state})
 
     @bp.route("/characters/deploy", methods=["POST"])
     def char_deploy():

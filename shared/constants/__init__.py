@@ -142,6 +142,112 @@ MEDIA_CATEGORIES = [
     MEDIA_CATEGORY_DEPARTURE,
 ]
 
+# -- Character Control Center presentation (MM-020+) ------------------------
+#
+# Presentation metadata for the canonical MEDIA_CATEGORIES list. The Control
+# Center generates its grouped category controls from this table — never a
+# separate hardcoded list. Categories added to MEDIA_CATEGORIES without an
+# entry here still appear: category_presentation() falls back to the
+# "other" group with a derived label.
+
+CATEGORY_GROUP_ARRIVAL = "arrival"
+CATEGORY_GROUP_INTERACTION = "interaction"
+CATEGORY_GROUP_SPECIAL = "special"
+CATEGORY_GROUP_FAREWELL = "farewell"
+CATEGORY_GROUP_OTHER = "other"
+
+MEDIA_CATEGORY_GROUPS = [
+    {"id": CATEGORY_GROUP_ARRIVAL, "label": "Arrival & Introduction",
+     "order": 10},
+    {"id": CATEGORY_GROUP_INTERACTION, "label": "Character Interaction",
+     "order": 20},
+    {"id": CATEGORY_GROUP_SPECIAL, "label": "Special Animations",
+     "order": 30},
+    {"id": CATEGORY_GROUP_FAREWELL, "label": "Farewell & Departure",
+     "order": 40},
+    {"id": CATEGORY_GROUP_OTHER, "label": "Other", "order": 90},
+]
+
+MEDIA_CATEGORY_PRESENTATION = {
+    MEDIA_CATEGORY_AWAKENING: {
+        "label": "Awakening", "icon": "◐", "group": CATEGORY_GROUP_ARRIVAL,
+        "order": 10},
+    MEDIA_CATEGORY_EMERGENCE: {
+        "label": "Emergence", "icon": "◍", "group": CATEGORY_GROUP_ARRIVAL,
+        "order": 20},
+    MEDIA_CATEGORY_INTRODUCTION: {
+        "label": "Introduction", "icon": "▸", "group": CATEGORY_GROUP_ARRIVAL,
+        "order": 30},
+    MEDIA_CATEGORY_GREETING: {
+        "label": "Greeting", "icon": "◉", "group": CATEGORY_GROUP_ARRIVAL,
+        "order": 40},
+    MEDIA_CATEGORY_IDLE: {
+        "label": "Idle", "icon": "◌", "group": CATEGORY_GROUP_INTERACTION,
+        "order": 10},
+    MEDIA_CATEGORY_LISTENING: {
+        "label": "Listening", "icon": "◔", "group": CATEGORY_GROUP_INTERACTION,
+        "order": 20},
+    MEDIA_CATEGORY_ACKNOWLEDGMENT: {
+        "label": "Acknowledgment", "icon": "◆",
+        "group": CATEGORY_GROUP_INTERACTION, "order": 30},
+    MEDIA_CATEGORY_THINKING: {
+        "label": "Thinking", "icon": "◇", "group": CATEGORY_GROUP_INTERACTION,
+        "order": 40},
+    MEDIA_CATEGORY_EXTENDED_WAITING: {
+        "label": "Extended Waiting", "icon": "◷",
+        "group": CATEGORY_GROUP_INTERACTION, "order": 50},
+    MEDIA_CATEGORY_SPEAKING: {
+        "label": "Speaking", "icon": "▶", "group": CATEGORY_GROUP_INTERACTION,
+        "order": 60},
+    MEDIA_CATEGORY_REACTION: {
+        "label": "Reaction", "icon": "⚡", "group": CATEGORY_GROUP_INTERACTION,
+        "order": 70},
+    MEDIA_CATEGORY_CLARIFICATION: {
+        "label": "Clarification", "icon": "◈",
+        "group": CATEGORY_GROUP_INTERACTION, "order": 80},
+    MEDIA_CATEGORY_SPECIAL_EFFECT: {
+        "label": "Special Effect", "icon": "✦", "group": CATEGORY_GROUP_SPECIAL,
+        "order": 10},
+    MEDIA_CATEGORY_ERROR: {
+        "label": "Error Fallback", "icon": "⚠", "group": CATEGORY_GROUP_SPECIAL,
+        "order": 20},
+    MEDIA_CATEGORY_FAREWELL: {
+        "label": "Farewell", "icon": "◑", "group": CATEGORY_GROUP_FAREWELL,
+        "order": 10},
+    MEDIA_CATEGORY_DEPARTURE: {
+        "label": "Departure", "icon": "◕", "group": CATEGORY_GROUP_FAREWELL,
+        "order": 20},
+}
+
+
+def category_presentation(category):
+    """Presentation metadata for a canonical media category. Unknown/new
+    categories get sensible defaults so they automatically appear in the
+    Character Control Center under the 'other' group."""
+    meta = MEDIA_CATEGORY_PRESENTATION.get(category)
+    if meta:
+        return {"id": category, **meta}
+    return {
+        "id": category,
+        "label": category.replace("_", " ").title(),
+        "icon": "◌",
+        "group": CATEGORY_GROUP_OTHER,
+        "order": 50,
+    }
+
+
+def control_center_sections():
+    """Ordered groups → ordered categories, generated from the canonical
+    MEDIA_CATEGORIES list. Groups with no categories are omitted."""
+    groups = []
+    for g in MEDIA_CATEGORY_GROUPS:
+        cats = [category_presentation(c) for c in MEDIA_CATEGORIES
+                if category_presentation(c)["group"] == g["id"]]
+        if cats:
+            cats.sort(key=lambda c: c["order"])
+            groups.append({**g, "categories": cats})
+    return groups
+
 ALLOWED_UPLOAD_EXTENSIONS = {
     "video": {".mp4", ".m4v", ".webm", ".mov"},
     "audio": {".mp3", ".wav", ".ogg", ".m4a", ".flac"},

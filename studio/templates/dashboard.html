@@ -40,38 +40,88 @@
     <div class="stat-label">when available</div></div>
 </div>
 
+<div class="card mt" id="ccCard">
+  <h3>Character Control Center</h3>
+  <div class="cc-top">
+    <div class="cc-char">
+      <div class="char-portrait" id="ccPortrait">◈</div>
+      <div class="cc-char-info">
+        <div class="cc-char-line">
+          <span class="char-name" id="ccCharName">—</span>
+          <span class="badge cyan" id="ccCharState">—</span>
+          <span class="badge" id="ccCharConn">—</span>
+        </div>
+        <div class="char-title" id="ccCharTitle"></div>
+        <div class="dim cc-desc" id="ccCharDesc"></div>
+        <div class="cc-counts dim">
+          <span id="ccAssoc">—</span> associated ·
+          <span id="ccDeployed">—</span> deployed
+        </div>
+        <select id="charSelect" class="cc-char-select"
+                onchange="changeCharacter(this.value)">
+          {% for c in characters %}
+          <option value="{{ c.id }}"
+            {{ 'selected' if device.active_character_id == c.id }}>
+            {{ c.name }}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <div class="cc-opts">
+      <div class="cc-opt-label">Selection</div>
+      <div class="seg" id="selSeg">
+        <button class="seg-btn active" data-mode="auto"
+                onclick="setSelMode('auto')">Auto</button>
+        <button class="seg-btn" data-mode="random"
+                onclick="setSelMode('random')">Random</button>
+        <button class="seg-btn" data-mode="manual"
+                onclick="setSelMode('manual')">Manual</button>
+      </div>
+      <div class="cc-opt-label">Playback</div>
+      <label class="cc-check"><input type="checkbox" id="ccLoop"> Loop</label>
+      <label class="cc-check" title="Hold final frame — requires backend
+        support (MPV evaluation pending)">
+        <input type="checkbox" id="ccHold" disabled> Hold final frame
+        <span class="badge warn" id="ccHoldBadge">unsupported</span></label>
+    </div>
+  </div>
+  <div id="ccGroups"></div>
+  <div class="cc-picker" id="ccPicker" style="display:none"></div>
+</div>
+
 <div class="grid cols-2 mt">
   <div class="card">
-    <h3>Controls</h3>
+    <h3>Runtime Operations</h3>
     <div class="btn-row">
-      <button class="btn primary" onclick="ctl('awaken')">Awaken</button>
+      <button class="btn primary" onclick="ctl('awaken')"
+        title="Presence + lifecycle awaken sequence">Awaken</button>
       <button class="btn" onclick="ctl('greeting')">Play Greeting</button>
       <button class="btn" onclick="ctl('presence')">Simulate Presence</button>
       <button class="btn" onclick="ctl('stop')">Stop Playback</button>
       <button class="btn danger" onclick="ctl('black')">Return to Black</button>
       <button class="btn" onclick="ctl('restart')">Restart Runtime</button>
+      <button class="btn warn-b" onclick="maint(true)" id="btnMaint">
+        Maintenance</button>
+      <button class="btn" onclick="maint(false)" id="btnResume" disabled>
+        Resume</button>
     </div>
     <label>Volume <span id="volVal" class="dim"></span></label>
     <input type="range" class="vol-slider" min="0" max="100" value="60"
       oninput="document.getElementById('volVal').textContent=this.value"
       onchange="ctl('volume',{volume:parseInt(this.value)})">
-    <label>Active Character</label>
-    <select id="charSelect" onchange="ctl('character',{character_id:this.value})">
-      {% for c in characters %}
-      <option value="{{ c.id }}"
-        {{ 'selected' if device.active_character_id == c.id }}>{{ c.name }}</option>
-      {% endfor %}
-    </select>
   </div>
   <div class="card">
     <h3>Playback</h3>
     <div class="stat-row"><span class="k">Status</span><span id="pb_status">—</span></div>
+    <div class="stat-row"><span class="k">Category</span><span id="pb_cat">—</span></div>
     <div class="stat-row"><span class="k">Asset</span><span id="pb_asset">—</span></div>
     <div class="stat-row"><span class="k">Position</span><span id="pb_pos">—</span></div>
     <div class="progress" id="pb_barwrap" style="display:block;margin:8px 0">
       <div class="bar" id="pb_bar" style="width:0"></div></div>
     <div class="stat-row"><span class="k">Loop</span><span id="pb_loop">—</span></div>
+    <div class="stat-row"><span class="k">On completion</span><span id="pb_oc">—</span></div>
     <div class="stat-row"><span class="k">Backend</span><span id="pb_backend">—</span></div>
+    <div class="stat-row"><span class="k">Last command</span><span id="pb_ack" class="dim">—</span></div>
     <div class="stat-row"><span class="k">Last error</span><span id="pb_err" class="dim">none</span></div>
     <div class="stat-row"><span class="k">Maintenance</span><span id="pb_maint">—</span></div>
   </div>
@@ -94,8 +144,34 @@
 {% block scripts %}
 <script>
 let DEVICE_ID = {{ (device.id if device else null) | tojson }};
+let CHAR_ID = {{ (device.active_character_id if device else null) | tojson }};
+let SEL_MODE = 'auto';
+let OPEN_CAT = null;
+const PORTRAITS = {{ portraits | tojson }};
 
-function setDevice(id) { DEVICE_ID = id; poll(); }
+function setDevice(id) { DEVICE_ID = id; poll(); ccLoad(); }
+
+function setSelMode(mode) {
+  SEL_MODE = mode;
+  document.querySelectorAll('#selSeg .seg-btn').forEach(b =>
+    b.classList.toggle('active', b.dataset.mode === mode));
+  if (mode !== 'manual') { OPEN_CAT = null; hidePicker(); }
+}
+
+async function changeCharacter(cid) {
+  CHAR_ID = cid;
+  await ctl('character', {character_id: cid});
+  OPEN_CAT = null; hidePicker();
+  ccLoad();
+}
+
+async function maint(on) {
+  try {
+    await post('/devices/api/' + DEVICE_ID + (on ? '/maintenance' : '/resume'), {});
+    toast(on ? 'maintenance on — desktop accessible' : 'resumed');
+    poll();
+  } catch (e) { toast('maintenance failed: ' + e.message, 'err'); }
+}
 
 async function poll() {
   if (!DEVICE_ID) return;
@@ -119,6 +195,7 @@ async function poll() {
       g.storage_free_mb != null ? g.storage_free_mb + ' MB' : '—';
     const pb = s.playback || {};
     document.getElementById('pb_status').textContent = pb.status || '—';
+    document.getElementById('pb_cat').textContent = pb.category || '—';
     document.getElementById('pb_asset').textContent = pb.asset_name || '—';
     document.getElementById('pb_pos').textContent =
       pb.position_ms != null
@@ -127,12 +204,169 @@ async function poll() {
     document.getElementById('pb_bar').style.width =
       (pb.percent_complete || 0) + '%';
     document.getElementById('pb_loop').textContent = pb.loop ? 'yes' : 'no';
+    document.getElementById('pb_oc').textContent = pb.on_complete || '—';
     document.getElementById('pb_backend').textContent =
       (pb.backend || '—') + (pb.hw_accel ? ' (hw)' : '');
+    const lc = g.last_command;
+    document.getElementById('pb_ack').textContent = lc
+      ? lc.method + ' ' + lc.path.replace('/api/v1','') +
+        ' · ' + Math.max(0, Math.round(Date.now()/1000 - lc.time)) + 's ago'
+      : '—';
     document.getElementById('pb_err').textContent = pb.last_error || 'none';
     document.getElementById('pb_maint').textContent =
       s.maintenance ? 'ON — desktop accessible' : 'off';
+    document.getElementById('btnMaint').disabled = !!s.maintenance;
+    document.getElementById('btnResume').disabled = !s.maintenance;
   } catch (e) { /* transient */ }
+}
+
+/* ---------- Character Control Center ---------- */
+
+const CAT_STATE_TIP = {
+  ready: 'Ready — deployed assets available',
+  playing: 'Currently playing',
+  undeployed: 'Assets associated but not deployed to this runtime',
+  empty: 'No assets associated with this character',
+  unavailable: 'Runtime unavailable',
+};
+
+async function ccLoad() {
+  if (!DEVICE_ID) return;
+  try {
+    const url = '/api/control/categories?device_id=' + DEVICE_ID +
+      (CHAR_ID ? '&character_id=' + CHAR_ID : '');
+    const d = await api(url);
+    renderCCChar(d.character, d.runtime || {}, d.totals || {});
+    renderCCGroups(d.groups || []);
+  } catch (e) { /* transient */ }
+}
+
+function renderCCChar(ch, rt, totals) {
+  document.getElementById('ccCharName').textContent = ch ? ch.name : '—';
+  document.getElementById('ccCharTitle').textContent =
+    ch ? (ch.title || ch.character_type || '') : '';
+  document.getElementById('ccCharDesc').textContent =
+    ch ? (ch.description || '') : '';
+  document.getElementById('ccAssoc').textContent = totals.associated ?? '—';
+  document.getElementById('ccDeployed').textContent = totals.deployed ?? '—';
+  const st = document.getElementById('ccCharState');
+  st.textContent = rt.state || '—';
+  const conn = document.getElementById('ccCharConn');
+  conn.textContent = rt.reachable ? 'connected' : 'unreachable';
+  conn.className = 'badge ' + (rt.reachable ? 'ok' : 'err');
+  const p = document.getElementById('ccPortrait');
+  const url = ch && PORTRAITS[ch.id];
+  p.style.backgroundImage = url ? 'url(' + url + ')' : 'none';
+  p.textContent = url ? '' : (ch ? ch.name[0] : '◈');
+  const caps = rt.capabilities || {};
+  const hold = (caps.playback_options || {}).hold_frame;
+  document.getElementById('ccHold').disabled = !hold;
+  document.getElementById('ccHoldBadge').style.display = hold ? 'none' : '';
+}
+
+function renderCCGroups(groups) {
+  const root = document.getElementById('ccGroups');
+  root.innerHTML = '';
+  for (const g of groups) {
+    const sec = document.createElement('div');
+    sec.className = 'cc-group';
+    const h = document.createElement('div');
+    h.className = 'cc-group-label';
+    h.textContent = g.label;
+    sec.appendChild(h);
+    const row = document.createElement('div');
+    row.className = 'cc-cat-row';
+    for (const c of g.categories) {
+      const b = document.createElement('button');
+      b.className = 'cc-cat ' + catClass(c.state);
+      b.dataset.cat = c.id;
+      const playable = c.state === 'ready' || c.state === 'playing';
+      b.disabled = !playable && SEL_MODE !== 'manual';
+      b.title = CAT_STATE_TIP[c.state] || c.state;
+      b.innerHTML =
+        '<span class="cc-icon">' + c.icon + '</span>' +
+        '<span class="cc-label">' + c.label + '</span>' +
+        '<span class="cc-count">' + c.deployed + '/' + c.associated + '</span>';
+      b.onclick = () => catClick(c);
+      row.appendChild(b);
+    }
+    sec.appendChild(row);
+    root.appendChild(sec);
+  }
+}
+
+function catClass(state) {
+  return {playing: 'playing', ready: 'ready',
+          undeployed: 'undeployed', empty: 'empty'}[state] || 'empty';
+}
+
+function catClick(c) {
+  if (SEL_MODE === 'manual') { togglePicker(c); return; }
+  if (c.state !== 'ready' && c.state !== 'playing') return;
+  ccPlay(c.id, {selection: SEL_MODE});
+}
+
+async function ccPlay(cat, extra) {
+  const body = {device_id: DEVICE_ID, character_id: CHAR_ID,
+                category: cat, loop: document.getElementById('ccLoop').checked,
+                ...extra};
+  try {
+    const r = await post('/api/control/category', body);
+    toast((r.asset_name || cat) + ' playing' + (r.loop ? ' (loop)' : ''));
+    hidePicker(); OPEN_CAT = null;
+    poll(); ccLoad();
+  } catch (e) { toast(cat + ' failed: ' + e.message, 'err'); }
+}
+
+function togglePicker(c) {
+  const el = document.getElementById('ccPicker');
+  if (OPEN_CAT === c.id) { OPEN_CAT = null; hidePicker(); return; }
+  OPEN_CAT = c.id;
+  el.style.display = '';
+  el.innerHTML = '<div class="dim">loading ' + c.label + ' assets…</div>';
+  loadPicker(c);
+}
+
+function hidePicker() { document.getElementById('ccPicker').style.display = 'none'; }
+
+async function loadPicker(c) {
+  try {
+    const d = await api('/api/control/categories/' + c.id +
+      '/assets?device_id=' + DEVICE_ID +
+      (CHAR_ID ? '&character_id=' + CHAR_ID : ''));
+    if (OPEN_CAT !== c.id) return;
+    const el = document.getElementById('ccPicker');
+    if (!d.assets.length) {
+      el.innerHTML = '<div class="dim">No ' + c.label +
+        ' assets for this character.</div>';
+      return;
+    }
+    el.innerHTML = '<div class="cc-picker-title">' + c.label +
+      ' — pick an asset</div>';
+    for (const a of d.assets) {
+      const row = document.createElement('div');
+      row.className = 'cc-asset' + (a.deployed ? '' : ' dim');
+      row.innerHTML =
+        '<span class="cc-asset-name">' + a.name + '</span>' +
+        '<span class="dim">' + (a.duration_sec ? a.duration_sec.toFixed(1) + 's' : '—') + '</span>' +
+        '<span class="dim">' + (a.width && a.height ? a.width + '×' + a.height : a.asset_type) + '</span>' +
+        '<span class="badge ' + (a.deployed ? 'ok' : 'warn') + '">' +
+          (a.deployed ? 'deployed' : 'not deployed') + '</span>' +
+        (a.loop_eligible ? '<span class="badge">loop</span>' : '') +
+        '<button class="btn sm primary">Play</button>';
+      const btn = row.querySelector('button');
+      if (!a.deployed) {
+        btn.disabled = true;
+        btn.title = 'Transfer this asset to the device first (Media Library)';
+      } else {
+        btn.onclick = () => ccPlay(c.id, {selection: 'manual', asset_id: a.id});
+      }
+      el.appendChild(row);
+    }
+  } catch (e) {
+    document.getElementById('ccPicker').innerHTML =
+      '<div class="dim">failed to load assets: ' + e.message + '</div>';
+  }
 }
 
 async function ctl(action, data) {
@@ -145,6 +379,8 @@ async function ctl(action, data) {
   } catch (e) { toast(action + ' failed: ' + e.message, 'err'); }
 }
 
-poll(); setInterval(poll, 4000);
+poll(); ccLoad();
+setInterval(() => { poll(); }, 4000);
+setInterval(() => { if (OPEN_CAT === null) ccLoad(); }, 8000);
 </script>
 {% endblock %}

@@ -189,6 +189,17 @@ class RuntimeClient:
             payload["character_id"] = character_id
         return self._request("POST", "/animation/state", json=payload)
 
+    def play_category(self, category, character_id=None, asset_id=None,
+                      loop=False, selection=None):
+        payload = {"category": category, "loop": bool(loop)}
+        if character_id:
+            payload["character_id"] = character_id
+        if asset_id:
+            payload["asset_id"] = asset_id
+        if selection:
+            payload["selection"] = selection
+        return self._request("POST", "/animation/category", json=payload)
+
     def esp32_status(self):
         return self._request("GET", "/esp32/status")
 

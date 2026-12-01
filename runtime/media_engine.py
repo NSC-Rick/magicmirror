@@ -67,10 +67,12 @@ class PlaybackTracker:
         self.generation = 0
         self.asset_id = None
         self.asset_name = None
+        self.category = None   # media category for Control Center displays
         self.status = None  # PLAYBACK_STATUSES value or None
         self.position_ms = None
         self.duration_ms = None
         self.loop = False
+        self.on_complete = None  # "black" | "hold" | "loop"
         self.started_at = None
         self.last_error = None
         self.hw_accel = None  # None=unknown, True/False when detectable
@@ -82,11 +84,13 @@ class PlaybackTracker:
         return {
             "asset_id": self.asset_id,
             "asset_name": self.asset_name,
+            "category": self.category,
             "status": self.status,
             "position_ms": self.position_ms,
             "duration_ms": self.duration_ms,
             "percent_complete": pct,
             "loop": self.loop,
+            "on_complete": self.on_complete,
             "started_at": self.started_at,
             "last_error": self.last_error,
             "backend": self.backend,
@@ -124,6 +128,7 @@ class PlayerBackend(ABC):
     name = "abstract"
     supports_offsets = False
     reports_position = False
+    supports_hold_frame = False  # retains last frame after clip end
 
     def __init__(self, config):
         self.config = config
@@ -549,6 +554,7 @@ class NullBackend(PlayerBackend):
     name = "null"
     reports_position = True
     supports_offsets = True
+    supports_hold_frame = True  # simulated — nothing real to retain
 
     def __init__(self, config, tracker, display_cfg, display_size, on_event):
         super().__init__(config)
@@ -818,7 +824,7 @@ class MediaEngine:
     # -- playback ----------------------------------------------------------------
 
     def play(self, path, loop=False, media_type=None, asset_id=None,
-             asset_name=None, meta=None, end_black=True):
+             asset_name=None, meta=None, end_black=True, category=None):
         """Serialized playback entry — a playlock + generation counter keeps
         rapid successive commands from interleaving tracker updates."""
         with self._play_lock:
@@ -829,9 +835,12 @@ class MediaEngine:
             t = self.tracker
             t.asset_id = asset_id
             t.asset_name = asset_name or os.path.basename(str(path))
+            t.category = category or (meta or {}).get("category")
             t.status = C.PB_RECEIVED
             t.last_error = None
             t.loop = bool(loop)
+            t.on_complete = ("loop" if loop else
+                             "black" if self._end_black else "hold")
             t.started_at = time.time()
             t.status = C.PB_VALIDATED
             self._current = str(path)
