@@ -353,7 +353,8 @@ class LibVlcBackend(PlayerBackend):
 
     # -- surface --------------------------------------------------------------
 
-    def _media_with_options(self, path, loop, meta, start_ms=None):
+    def _media_with_options(self, path, loop, meta, start_ms=None,
+                            media_type=None):
         media = self._inst.media_new(str(path))
         if loop:
             media.add_option("input-repeat=-1")
@@ -399,7 +400,8 @@ class LibVlcBackend(PlayerBackend):
         t.position_ms = None
         t.duration_ms = None
         handle = PlaybackHandle()
-        media = self._media_with_options(path, loop, meta, start_ms)
+        media = self._media_with_options(path, loop, meta, start_ms,
+                                         media_type=media_type)
         player.set_media(media)
         self._handle = handle
         self._geometry_pending = True

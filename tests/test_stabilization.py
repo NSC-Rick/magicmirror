@@ -9,6 +9,8 @@ of physical correctness.
 
 import base64
 import struct
+import sys
+import types
 import zlib
 from unittest.mock import patch
 
@@ -489,6 +491,240 @@ def test_play_meta_media_type_used(runtime_ctx, tmp_path):
     eng.backend.play = spy
     eng.play(f, meta={"media_type": "image"})
     assert captured["media_type"] == "image"
+
+
+# --------------------------------------------------------------------------
+# MM-011 regression — real LibVlcBackend with a mocked vlc module
+#
+# Commit 9b9a112 added infer_media_type() but _media_with_options() was
+# still missing media_type from its signature — the reference on its
+# image-duration line raised NameError on the very first play() (the
+# startup black frame), crashing the Runtime on device. These tests run
+# the ACTUAL LibVlcBackend code against a stub `vlc` module so that class
+# of defect (undefined name inside backend methods) is caught here.
+# --------------------------------------------------------------------------
+
+class _FakeVlcMedia:
+    """Records add_option() calls — that's where media_type handling lives."""
+    def __init__(self, path):
+        self.path = path
+        self.options = []
+
+    def add_option(self, opt):
+        self.options.append(opt)
+
+
+class _FakeVlcEventManager:
+    def event_attach(self, *args, **kwargs):
+        pass
+
+
+class _FakeVlcPlayer:
+    def __init__(self):
+        self.media = None
+        self.played = False
+        self.stopped = False
+        self.released = False
+        self.volume = None
+        self.fullscreen = []
+        self.aspect_ratio = "unset"
+        self.scale = None
+
+    def event_manager(self):
+        return _FakeVlcEventManager()
+
+    def audio_set_volume(self, v):
+        self.volume = v
+
+    def set_media(self, m):
+        self.media = m
+
+    def play(self):
+        self.played = True
+
+    def stop(self):
+        self.stopped = True
+
+    def set_fullscreen(self, flag):
+        self.fullscreen.append(flag)
+
+    def release(self):
+        self.released = True
+
+    def video_get_size(self, num=0):
+        return (0, 0)  # no real vout in tests
+
+    def video_set_aspect_ratio(self, ar):
+        self.aspect_ratio = ar
+
+    def video_set_scale(self, s):
+        self.scale = s
+
+    def get_time(self):
+        return 0
+
+    def get_length(self):
+        return 0
+
+
+class _FakeVlcInstance:
+    def __init__(self, *args):
+        self.args = args
+        self.medias = []
+        self.player = _FakeVlcPlayer()
+
+    def media_new(self, path):
+        m = _FakeVlcMedia(path)
+        self.medias.append(m)
+        return m
+
+    def media_player_new(self):
+        return self.player
+
+
+def _fake_vlc_module():
+    return types.SimpleNamespace(
+        Instance=_FakeVlcInstance,
+        EventType=types.SimpleNamespace(
+            MediaPlayerPlaying=1, MediaPlayerPaused=2, MediaPlayerStopped=3,
+            MediaPlayerEndReached=4, MediaPlayerEncounteredError=5,
+            MediaPlayerLengthChanged=6, MediaPlayerTimeChanged=7,
+            MediaPlayerVout=8),
+    )
+
+
+def _libvlc_backend(monkeypatch, display_cfg=None, display_size=None):
+    """Real LibVlcBackend against the stub vlc module."""
+    monkeypatch.setitem(sys.modules, "vlc", _fake_vlc_module())
+    from runtime.media_engine import LibVlcBackend, PlaybackTracker
+
+    class _Cfg:
+        volume = 60
+        display_env = {}
+
+    cfg = {"hide_cursor": False, "fullscreen": True}
+    cfg.update(display_cfg or {})
+    tracker = PlaybackTracker("libvlc")
+    backend = LibVlcBackend(_Cfg(), tracker, cfg,
+                            display_size or {"w": 600, "h": 1024},
+                            lambda *a: None)
+    return backend, tracker
+
+
+def test_libvlc_backend_play_no_nameerror(monkeypatch, tmp_path):
+    """MM-011: play() must not raise NameError — the missing media_type
+    parameter crashed the first play (startup black frame) on device."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00")
+    handle = backend.play(clip, media_type="video")
+    assert handle is not None
+    assert backend._player.played is True
+
+
+def test_libvlc_image_gets_image_duration(monkeypatch, tmp_path):
+    """media_type='image' must produce image-duration=-1 in media options."""
+    backend, _ = _libvlc_backend(monkeypatch)
+    img = tmp_path / "still.png"
+    img.write_bytes(b"\x00")
+    backend.play(img, media_type="image")
+    opts = backend._inst.medias[-1].options
+    assert "image-duration=-1" in opts
+
+
+def test_libvlc_video_no_image_duration(monkeypatch, tmp_path):
+    """Videos must NOT get image-duration — reserved for the image demux."""
+    backend, _ = _libvlc_backend(monkeypatch)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video")
+    opts = backend._inst.medias[-1].options
+    assert not any(o.startswith("image-duration") for o in opts)
+
+
+def test_libvlc_omitted_media_type_no_image_duration(monkeypatch, tmp_path):
+    """No media_type (backend called directly) → video path, no crash."""
+    backend, _ = _libvlc_backend(monkeypatch)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip)
+    opts = backend._inst.medias[-1].options
+    assert not any(o.startswith("image-duration") for o in opts)
+
+
+def test_libvlc_loop_option(monkeypatch, tmp_path):
+    backend, _ = _libvlc_backend(monkeypatch)
+    clip = tmp_path / "idle.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip, loop=True, media_type="video")
+    opts = backend._inst.medias[-1].options
+    assert "input-repeat=-1" in opts
+
+
+def test_libvlc_engine_startup_black(monkeypatch, tmp_path):
+    """The actual crash path: MediaEngine.black() → _play_internal →
+    backend.play(loop=True, media_type='image'). Previously NameError."""
+    monkeypatch.setitem(sys.modules, "vlc", _fake_vlc_module())
+    from runtime.media_engine import MediaEngine
+    from runtime.config import Config as RuntimeConfig
+
+    cfg = RuntimeConfig({
+        "device_id": "t", "api_token": "t",
+        "media_dir": str(tmp_path / "m"),
+        "log_file": str(tmp_path / "l" / "r.log"),
+        "player": "libvlc", "state_timeouts": {},
+        "display": {"resolution": "600x1024"},
+    })
+    eng = MediaEngine(cfg)
+    assert eng.backend.name == "libvlc"
+    result = eng.black()
+    assert result["black"] is True
+    opts = eng.backend._inst.medias[-1].options
+    assert "image-duration=-1" in opts
+    assert "input-repeat=-1" in opts  # internal surfaces loop
+
+
+def test_libvlc_engine_return_to_black(monkeypatch, tmp_path):
+    """Return to Black after a clip ends — end_black path replays the
+    internal black image; must not crash and must re-set image options."""
+    monkeypatch.setitem(sys.modules, "vlc", _fake_vlc_module())
+    from runtime.media_engine import MediaEngine
+    from runtime.config import Config as RuntimeConfig
+
+    cfg = RuntimeConfig({
+        "device_id": "t", "api_token": "t",
+        "media_dir": str(tmp_path / "m"),
+        "log_file": str(tmp_path / "l" / "r.log"),
+        "player": "libvlc", "state_timeouts": {},
+        "display": {"resolution": "600x1024"},
+    })
+    eng = MediaEngine(cfg)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00")
+    eng.play(clip, media_type="video")
+    assert not any(o.startswith("image-duration")
+                   for o in eng.backend._inst.medias[-1].options)
+    result = eng.black()
+    assert result["black"] is True
+    assert "image-duration=-1" in eng.backend._inst.medias[-1].options
+
+
+def test_libvlc_geometry_options_still_applied(monkeypatch, tmp_path):
+    """Calibration intact: offsets still produce croppadd and the
+    aspect/scale calls reach the player."""
+    backend, _ = _libvlc_backend(
+        monkeypatch, display_cfg={"offset_x": 10, "offset_y": 0,
+                                  "scaling_mode": "fit"})
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video",
+                 meta={"width": 720, "height": 1280})
+    opts = backend._inst.medias[-1].options
+    vf = [o for o in opts if o.startswith("video-filter=croppadd")]
+    assert vf, f"expected croppadd option, got {opts}"
+    backend._apply_geometry_now()
+    assert backend.last_geometry is not None
+    assert backend._player.scale is not None
 
 
 # --------------------------------------------------------------------------
