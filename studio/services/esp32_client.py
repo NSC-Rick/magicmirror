@@ -378,7 +378,6 @@ class LeaseManager:
         return cur["owner"] if cur else None
 
     def _loop(self):
-        import time
         while not self._stop.wait(10):   # renew well under the 30 s lease
             with self._lock:
                 owners = list(self._owners.values())

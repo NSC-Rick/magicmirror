@@ -1,0 +1,29 @@
+name: firmware-build
+
+on:
+  push:
+    paths:
+      - 'firmware/**'
+      - '.github/workflows/firmware.yml'
+  pull_request:
+    paths:
+      - 'firmware/**'
+      - '.github/workflows/firmware.yml'
+
+jobs:
+  esp32dev:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install PlatformIO
+        run: pip install platformio
+      - name: Prepare non-sensitive build config
+        run: |
+          cp firmware/effects_controller/src/config_secrets.example.h \
+             firmware/effects_controller/src/config_secrets.h
+      - name: Build esp32dev
+        run: pio run -e esp32dev
+        working-directory: firmware/effects_controller

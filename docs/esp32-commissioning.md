@@ -6,8 +6,13 @@
    **CP210x/CH340 USB-serial driver** for your board.
 2. `cd firmware\effects_controller`
 3. `copy src\config_secrets.example.h src\config_secrets.h` — edit:
-   `WIFI_SSID`, `WIFI_PASS`, `DEVICE_NAME`, `API_TOKEN` (long random string —
-   reuse it when registering the device in Studio).
+   `WIFI_SSID`, `WIFI_PASS`, `API_TOKEN` (long random string —
+   reuse it when registering the device in Studio). Since v0.3.2 the file
+   carries **credentials only**; device name/pins and the optional
+   `DIAG_LED_PIN` live in committed `src/config_defaults.h` (any can be
+   overridden inside `config_secrets.h`). All three credentials are
+   required — the build stops with a clear `#error` naming the missing
+   macro if the file is absent or incomplete.
 4. Plug the ESP32 in. `pio device list` → note the COM port (e.g. `COM5`).
 5. `pio run` — must finish `SUCCESS`. If it fails on board detection, check
    the driver and cable (must be a data cable, not charge-only).
@@ -23,8 +28,10 @@
     device becomes `commissioned`. `GET /esp32/api/<id>/capabilities`
     lists the firmware effect set; `GET .../diagnostics` reports heap,
     uptime, reset reason (simulated devices are labeled `simulated:true`).
-11. `POST /esp32/api/<id>/test` `{"pattern":"gpio","gpio":2}` — flashes the
-    onboard LED (GPIO2 on most dev boards; absent on some — documented).
+11. Onboard diagnostic LED is opt-in: define `DIAG_LED_PIN` in
+    `config_secrets.h` (e.g. `2`) before building, and `/capabilities`
+    reports `diag_led:true`. Without it, `{"pattern":"gpio"}` returns an
+    explicit `unsupported` — Stage A completes either way.
 
 ## Stage B — Physical lighting
 

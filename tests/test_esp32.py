@@ -128,8 +128,6 @@ def test_restart_safe_state(client):
     did = _esp32(client)
     r = client.post(f"/esp32/api/{did}/restart")
     assert r.status_code == 200
-    sim = get_esp32(studio_db.session.get(Device, did)) \
-        if False else None  # singleton check via state instead
     st = client.get(f"/esp32/api/{did}/state").get_json()["data"]
     assert st["all_off"] is True
 

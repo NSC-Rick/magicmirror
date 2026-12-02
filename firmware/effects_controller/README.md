@@ -13,6 +13,16 @@ pio run -t upload          # flash (ESP32 connected via USB)
 pio device monitor         # serial diagnostics @115200 — prints IP
 ```
 
+Config layout (since v0.3.2): `config_secrets.h` carries **credentials
+only** (`WIFI_SSID`, `WIFI_PASS`, `API_TOKEN` — all three required, build
+fails with `#error` if any is missing). Hardware defaults live in the
+committed `src/config_defaults.h` (`DEVICE_ID`, `DEVICE_NAME`,
+`OUTPUT_PINS_INIT`, opt-in `DIAG_LED_PIN`); any of those may also be
+overridden inside `config_secrets.h`. Dependencies are pinned
+(`FastLED 3.10.10`, `ArduinoJson 7.4.3`, platform `espressif32@6.5.0`)
+and CI compiles every firmware change (`.github/workflows/firmware.yml`)
+using the example secrets — no real credentials are needed or committed.
+
 ## Contract endpoints (`/api/v1/...`)
 
 `identity`, `capabilities`, `status`, `diagnostics`, `config` (GET/POST),
@@ -38,18 +48,25 @@ error, never substituted. Remaining 16 effects: fast-follow.
 
 Validated output config is persisted to NVS (`Preferences`) on every
 `apply_config` and restored at boot — the revision counter survives and
-`/config` reports the last valid configuration. Outputs always boot OFF;
-restoring the record never relights strips (strip re-binding happens on
-the next apply; see pin-plumbing note).
+`/config` reports the last valid configuration. Because controllers are
+registered once at setup, a restored configuration binds strips
+immediately; outputs still always boot **OFF** (allOff latched).
+
+## FastLED controller lifecycle
+
+FastLED 3.10 has no controller-release API, so controllers are **never**
+registered dynamically: each output slot is bound once in `setup()` to
+its fixed pin (18/19/23/27) and owns a dedicated 128-px region of the
+shared `leds` buffer. `apply_config` therefore only validates and swaps
+the output table — no re-registration, no dangling buffers, no leaks —
+and always blacks out first. Per-slot pixel cap: 128 (total 512).
 
 ## Known limitations (documented deviations)
 
-- FastLED output pins are compile-time; `apply_config` accepts only the
-  fixed pin table (`OUTPUT_PINS_INIT`: 18/19/23/27), advertised via
+- FastLED output pins are compile-time; `apply_config` requires slot *i*
+  to use `OUTPUT_PINS_INIT[i]` (default 18/19/23/27), advertised via
   `/capabilities.pins`. Studio validates against the same table.
   Arbitrary runtime GPIO needs a pin-plumbing refactor — future work.
-- Restored config re-populates the output table but strips are re-bound
-  on the next `apply_config` (same limitation family).
 - Color order applied is GRB (WS2812B default); advertised as the only
   order until per-order plumbing lands.
 - `test` patterns implemented: `all_off`, `all_on`, `red`, `green`,

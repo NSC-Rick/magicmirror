@@ -8,10 +8,30 @@
 #include <FastLED.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
-#include "config_secrets.h"   // gitignored — copy config_secrets.example.h
+
+// --- configuration: credentials (gitignored) + hardware defaults --------
+#if !defined(__has_include)
+#  error "compiler lacks __has_include"
+#endif
+#if !__has_include("config_secrets.h")
+#  error "config_secrets.h missing — copy src/config_secrets.example.h " \
+         "to src/config_secrets.h and enter credentials (see README)"
+#endif
+#include "config_secrets.h"
+#ifndef WIFI_SSID
+#  error "config_secrets.h must define WIFI_SSID"
+#endif
+#ifndef WIFI_PASS
+#  error "config_secrets.h must define WIFI_PASS"
+#endif
+#ifndef API_TOKEN
+#  error "config_secrets.h must define API_TOKEN"
+#endif
+#include "config_defaults.h"
 
 #define MAX_PIXELS  512
 #define MAX_OUTPUTS 4
+#define SLOT_PIXELS (MAX_PIXELS / MAX_OUTPUTS)   // 128 px per output slot
 
 struct Output { String id; uint8_t gpio; String chipset; uint16_t pixels;
                 String colorOrder; bool reversed; uint8_t maxBri; };
@@ -36,7 +56,7 @@ static const char* RESET = "unknown";
 
 // ---------------------------------------------------------------- utils
 static bool authed() {
-  if (strlen(API_TOKEN) == 0) return true;
+  if (strlen(API_TOKEN) == 0) return false;   // never silently open
   return server.hasHeader("Authorization") &&
          server.header("Authorization") == String("Bearer ") + API_TOKEN;
 }
@@ -53,10 +73,24 @@ static int outputIdx(const String& id) {
   for (int i = 0; i < outCount; i++) if (outputs[i].id == id) return i;
   return -1;
 }
-static uint16_t outOffset(int oi) {          // strips are packed into leds[]
-  uint16_t off = 0;
-  for (int i = 0; i < oi; i++) off += outputs[i].pixels;
-  return off;
+static const uint8_t OUTPUT_PINS_ARR[MAX_OUTPUTS] = {OUTPUT_PINS_INIT};
+static uint16_t outOffset(int oi) {          // fixed slot regions in leds[]
+  return (uint16_t)oi * SLOT_PIXELS;
+}
+// Register-once FastLED controllers — 3.10 has no controller-release; each
+// slot is bound at setup to a fixed pin + its own 128-px region and is
+// never re-registered, so reconfig can't dangle buffers or leak.
+static void bindControllers() {
+  for (int i = 0; i < MAX_OUTPUTS; i++) {
+    switch (OUTPUT_PINS_ARR[i]) {
+      case 18: FastLED.addLeds<WS2812B,18,GRB>(leds + outOffset(i), SLOT_PIXELS); break;
+      case 19: FastLED.addLeds<WS2812B,19,GRB>(leds + outOffset(i), SLOT_PIXELS); break;
+      case 23: FastLED.addLeds<WS2812B,23,GRB>(leds + outOffset(i), SLOT_PIXELS); break;
+      case 27: FastLED.addLeds<WS2812B,27,GRB>(leds + outOffset(i), SLOT_PIXELS); break;
+      default: Serial.printf("slot %d: GPIO%d not in fixed FastLED table\n",
+                             i, OUTPUT_PINS_ARR[i]);
+    }
+  }
 }
 static void allOff() {
   fill_solid(leds, MAX_PIXELS, CRGB::Black);
@@ -136,11 +170,16 @@ static void apiCapabilities() {
                  "restart"}) ops.add(s);
   // honestly advertised hardware surface — FastLED pins are compile-time
   JsonArray pins = d["pins"].to<JsonArray>();
-  for (auto p : {18, 19, 23, 27}) pins.add(p);
+  for (auto p : OUTPUT_PINS_ARR) pins.add(p);
   JsonArray chips = d["chipsets"].to<JsonArray>();
   for (auto s : {"ws2812b", "ws2811", "ws2815"}) chips.add(s);
   JsonArray orders = d["color_orders"].to<JsonArray>();
   orders.add("GRB");          // baseline build applies GRB only
+#ifdef DIAG_LED_PIN
+  d["diag_led"] = true; d["diag_led_pin"] = DIAG_LED_PIN;
+#else
+  d["diag_led"] = false;
+#endif
   JsonArray tests = d["test_patterns"].to<JsonArray>();
   for (auto s : {"all_off","all_on","red","green","blue","first_last"})
     tests.add(s);
@@ -185,41 +224,29 @@ static void apiApplyConfig() {
   JsonArray arr = body["outputs"].as<JsonArray>();
   if (arr.isNull() || arr.size() > MAX_OUTPUTS) {
     sendErr("validation_error", "outputs array required (<=4)"); return; }
-  Output next[MAX_OUTPUTS]; int n = 0; uint16_t total = 0;
+  Output next[MAX_OUTPUTS]; int n = 0;
   for (JsonObject o : arr) {
     Output& t = next[n];
-    t.id = o["id"] | String("out") + n; t.gpio = o["gpio"] | 255;
+    String defId = String("out") + String(n);   // materialized — not SumHelper
+    t.id = o["id"] | defId;
+    t.gpio = o["gpio"] | 255;
     t.chipset = o["chipset"] | "ws2812b";
     t.pixels = o["pixels"] | 0; t.colorOrder = o["color_order"] | "GRB";
     t.reversed = o["reversed"] | false;
     t.maxBri = o["max_brightness"] | 40;
-    if (t.gpio == 255 || t.pixels == 0 || t.pixels > MAX_PIXELS) {
-      sendErr("validation_error", "bad gpio/pixels"); return; }
-    total += t.pixels; n++;
-  }
-  if (total > MAX_PIXELS) {
-    sendErr("validation_error", "total pixels exceed MAX_PIXELS"); return; }
-  allOff();
-  for (int i = 0; i < outCount; i++) FastLED[i].releaseLeds();
-  outCount = 0; FastLED.clear();
-  for (int i = 0; i < n; i++) outputs[i] = next[i];
-  // FastLED pins are compile-time; runtime pin switching requires a
-  // pin-plumbing layer (see README §known limitations). Baseline maps
-  // outputs[i] onto the fixed pin table, rejecting unmapped slots:
-  static const uint8_t PINS[MAX_OUTPUTS] = {OUTPUT_PINS_INIT};
-  for (int i = 0; i < n; i++) {
-    if (outputs[i].gpio != PINS[i]) {
+    if (t.gpio == 255 || t.pixels == 0 || t.pixels > SLOT_PIXELS) {
+      sendErr("validation_error", "bad gpio/pixels (max " + String(SLOT_PIXELS)
+                                  + " px per output slot)"); return; }
+    if (t.gpio != OUTPUT_PINS_ARR[n]) {          // fixed pin table per slot
       sendErr("validation_error",
-              String("output ") + i + " must use GPIO" + PINS[i]);
+              "output " + String(n) + " must use GPIO" +
+              String(OUTPUT_PINS_ARR[n]) + " (fixed FastLED pins)");
       return;
     }
-    switch (PINS[i]) {
-      case 18: FastLED.addLeds<WS2812B,18,GRB>(leds+outOffset(i), outputs[i].pixels); break;
-      case 19: FastLED.addLeds<WS2812B,19,GRB>(leds+outOffset(i), outputs[i].pixels); break;
-      case 23: FastLED.addLeds<WS2812B,23,GRB>(leds+outOffset(i), outputs[i].pixels); break;
-      case 27: FastLED.addLeds<WS2812B,27,GRB>(leds+outOffset(i), outputs[i].pixels); break;
-    }
+    n++;
   }
+  allOff();                                     // dark before reconfigure
+  for (int i = 0; i < n; i++) outputs[i] = next[i];
   outCount = n; configRev++;
   prefs.begin("mmfx", false);
   prefs.putUInt("rev", configRev);
@@ -332,17 +359,24 @@ void setup() {
       for (JsonObject o : arr) {
         if (i >= MAX_OUTPUTS) break;
         Output& t = outputs[i];
-        t.id = o["id"] | String("out") + i; t.gpio = o["gpio"] | 255;
+        String defId = String("out") + String(i);
+        t.id = o["id"] | defId;
+        t.gpio = o["gpio"] | 255;
         t.chipset = o["chipset"] | "ws2812b";
         t.pixels = o["pixels"] | 0; t.colorOrder = o["color_order"] | "GRB";
         t.reversed = o["reversed"] | false;
         t.maxBri = o["max_brightness"] | 40;
+        if (t.pixels > SLOT_PIXELS) break;     // don't restore oversize
+        if (t.gpio != OUTPUT_PINS_ARR[i]) break; // incompatible -> stay dark
         total += t.pixels; i++;
       }
       if (total <= MAX_PIXELS) outCount = i;
     }
   }
-  pinMode(LED_BUILTIN, OUTPUT); digitalWrite(LED_BUILTIN, LOW);
+  bindControllers();            // slots exist from boot — restore binds now
+#ifdef DIAG_LED_PIN
+  pinMode(DIAG_LED_PIN, OUTPUT); digitalWrite(DIAG_LED_PIN, LOW);
+#endif
   WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID, WIFI_PASS);
   Serial.printf("connecting %s", WIFI_SSID);
   uint32_t t0 = millis();

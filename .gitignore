@@ -67,3 +67,6 @@ desktop.ini
 *.part
 node_modules/
 config_secrets.h
+
+# PlatformIO build output
+.pio/

@@ -5,6 +5,51 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-12-27
+
+### Fixed — ESP32 firmware compilation (Sprint 3.1.1)
+
+- **Config split**: `config_secrets.h` now carries credentials only
+  (`WIFI_SSID`/`WIFI_PASS`/`API_TOKEN`); non-sensitive hardware defaults
+  moved to committed `src/config_defaults.h`. Missing file or macro →
+  explicit `#error` naming the fix; empty token denies auth rather than
+  silently opening.
+- **FastLED lifecycle**: `releaseLeds()` is not a FastLED 3.10 API —
+  controllers are now registered once at `setup()` on fixed pins
+  (18/19/23/27), each owning a 128-px region of the shared buffer.
+  `apply_config` validates only; restored NVS configs bind strips at boot.
+- **`LED_BUILTIN`**: replaced with opt-in `DIAG_LED_PIN`; `/capabilities`
+  reports `diag_led` honestly, `gpio` test pattern → explicit
+  `unsupported` when absent.
+- **ArduinoJson**: `String("out") + n` inside `|` defaults materialized
+  to `String` first (StringSumHelper conversion error).
+- Pinned `FastLED@3.10.10`, `ArduinoJson@7.4.3` to the verified bench set.
+- Added `.github/workflows/firmware.yml` — CI compiles esp32dev with the
+  example secrets on every firmware change.
+
+### Verified
+
+- `pio run -e esp32dev` **SUCCESS** locally (RAM 15.1%, Flash 67.2%).
+
+## [0.3.1] — 2026-12-26
+
+### Added — Sprint 3.1
+
+- Device Manager: multi-type cards, FX registration workflow,
+  commissioning badges, `/devices/<id>/fx` detail page with checklist.
+- Lighting Lab live-hardware mode (sim|live|both), capability-aware
+  effect enablement, Studio-side lease management.
+- Firmware: NVS config persistence, honest capability advertising,
+  explicit `unsupported` for stub test patterns.
+
+## [0.3.0] — 2026-12-25
+
+### Added — Sprint 3
+
+- Multi-type device registry (`runtime`|`esp32`), ESP32 contract client
+  + `SimulatedEsp32`, `/esp32/api` routes, firmware skeleton
+  (`firmware/effects_controller`), commissioning guide.
+
 ### Fixed
 
 - **MM-011 — media_type silently dropped**: `MediaEngine.play()` only

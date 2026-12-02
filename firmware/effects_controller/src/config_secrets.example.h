@@ -1,13 +1,13 @@
-// Copy this file to config_secrets.h (gitignored) and fill in values.
-// NEVER commit config_secrets.h — credentials must not enter the repo.
+// Copy to config_secrets.h (gitignored) and fill in — credentials ONLY.
+// Hardware defaults live in config_defaults.h (committed); override there.
+// REQUIRED: the build fails with #error if any of these is missing.
 #pragma once
 
-#define WIFI_SSID      "YourWiFiSSID"
+#define WIFI_SSID      "YourWiFiSSID"      // 2.4 GHz network only
 #define WIFI_PASS      "YourWiFiPassword"
-#define DEVICE_NAME    "magicmirror-fx-01"
-#define DEVICE_ID      "esp32-fx-01"
 #define API_TOKEN      "choose-a-long-random-token"
 
-// Up to 4 outputs; fixed pin table used by apply_config (see README).
-// Default bench wiring: data on GPIO18, GPIO19, GPIO23, GPIO27.
-#define OUTPUT_PINS_INIT 18, 19, 23, 27
+// Optional overrides (otherwise config_defaults.h values are used):
+// #define DEVICE_ID      "esp32-fx-01"
+// #define DEVICE_NAME    "magicmirror-fx-01"
+// #define DIAG_LED_PIN   2                  // onboard diag LED, if present
