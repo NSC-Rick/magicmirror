@@ -253,3 +253,25 @@ Initial development release establishing the end-to-end Magic Mirror platform.
   autostart must be validated on real Raspberry Pi hardware.
 - AI provider integrations are interface stubs only.
 - Polling-based status updates; WebSocket transport deferred.
+
+## v0.3.0 — Sprint 3: ESP32 Physical Effects Controller (foundation)
+
+- Multi-type Device registry (runtime | esp32): platform/firmware/API
+  version, commissioning status, config revision, outputs, zone map,
+  notes — additive migration; existing devices default to `runtime`.
+- `studio/services/esp32_client.py`: REST contract client v1.0 (identity,
+  capabilities, status, diagnostics, config, state, effects, alloff,
+  test, restart) + `SimulatedEsp32` implementing the same contract;
+  shared between Studio and the future Pi integration.
+- `/esp32/api/...`: register, test-connection (commissions on API-major
+  match), proxies, validated atomic config apply (GPIO + zone-map
+  validation; config_state local|pending|synced|failed), zone-map
+  endpoint with overlap/shared rules, live play/stop/alloff, hardware
+  test patterns, restart.
+- Firmware skeleton `firmware/effects_controller/` (PlatformIO,
+  Arduino-ESP32, FastLED): contract endpoints, local effect engine
+  (off/solid/fade/breathing/chase/comet/twinkle), command-lease
+  fail-safe, blackout-latched safe startup, config validation, watchdog
+  yield. See README for documented deviations (compile-time FastLED
+  pins, GRB baseline).
+- `docs/esp32-commissioning.md`: Stage A/B guide + troubleshooting.

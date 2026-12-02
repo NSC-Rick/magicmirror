@@ -21,6 +21,17 @@ ADDITIVE_COLUMNS = [
     ("media_assets", "frame_rate", "FLOAT"),
     ("media_assets", "aspect_ratio", "VARCHAR(16)"),
     ("media_assets", "sync_state", "VARCHAR(20)"),
+    # Sprint 3 — generalized device registry + ESP32 outputs
+    ("devices", "device_type", "VARCHAR(20)"),
+    ("devices", "hardware_platform", "VARCHAR(40)"),
+    ("devices", "firmware_version", "VARCHAR(40)"),
+    ("devices", "api_version", "VARCHAR(16)"),
+    ("devices", "commissioning_status", "VARCHAR(20)"),
+    ("devices", "config_state", "VARCHAR(20)"),
+    ("devices", "config_revision", "INTEGER"),
+    ("devices", "outputs", "TEXT"),
+    ("devices", "zone_map", "TEXT"),
+    ("devices", "notes", "TEXT"),
 ]
 
 

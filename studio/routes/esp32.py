@@ -1,0 +1,250 @@
+"""ESP32 Physical Effects Controller routes — registration, connection
+test, identity/capabilities/diagnostics proxying, output + zone-map
+configuration (validated before apply), live effect execution and the
+hardware commissioning test surface."""
+from flask import Blueprint, jsonify, request
+
+from ..extensions import db
+from ..models import Device, LightingZone
+from ..services.esp32_client import (Esp32Error, get_esp32,
+                                     validate_outputs, validate_zone_map)
+from shared import constants as C
+from shared.schemas import ok, err
+
+
+bp = Blueprint("esp32", __name__)
+
+
+def _device(did):
+    d = db.session.get(Device, did)
+    if not d or d.device_type != "esp32":
+        return None
+    return d
+
+
+def _call(fn):
+    """Adapter-call wrapper: maps Esp32Error to the shared envelope."""
+    try:
+        return jsonify(fn()), None
+    except Esp32Error as e:
+        return jsonify(err(e.code, str(e))), \
+            502 if e.code == "unreachable" else 400
+
+
+# -- registration ---------------------------------------------------------------
+
+@bp.route("/api/register", methods=["POST"])
+def api_register():
+    """Guided Add-Device: create an ESP32 record; commissioning_status
+    starts 'uncommissioned' until test+identity succeed."""
+    p = request.get_json(force=True, silent=True) or {}
+    if not p.get("name") or (not p.get("host") and not p.get("simulated")):
+        return jsonify(err(C.ERR_VALIDATION,
+                           "name and host required")), 400
+    d = Device(name=p["name"], host=p["host"],
+               port=int(p.get("port", 80)),
+               api_token=p.get("api_token", ""),
+               mode="simulated" if p.get("simulated") else "live",
+               device_type="esp32",
+               hardware_platform=p.get("hardware_platform", "esp32-wroom-32"),
+               commissioning_status="uncommissioned",
+               notes=p.get("notes", ""))
+    db.session.add(d)
+    db.session.commit()
+    return jsonify(ok({"device": d.to_dict()})), 201
+
+
+@bp.route("/api/<did>/test-connection", methods=["POST"])
+def api_test(did):
+    d = _device(did)
+    if not d:
+        return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
+    resp, code = _call(lambda: get_esp32(d).identity())
+    if code is None:
+        ident = resp.get_json()["data"]
+        d.firmware_version = ident.get("firmware", "")
+        d.api_version = ident.get("api_version", "")
+        d.status = "online"
+        # API compat: major version must match
+        compat = str(ident.get("api_version", "")).split(".")[0] == \
+            C.LIGHTING_API_VERSION.split(".")[0]
+        d.commissioning_status = ("commissioned" if compat
+                                  else "incompatible")
+        if not compat:
+            d.status = "incompatible"
+        from ..models.device import utcnow
+        d.last_seen_at = utcnow()
+        db.session.commit()
+        data = resp.get_json()["data"]
+        data["compatible"] = compat
+        return jsonify(ok(data)), 200
+    else:
+        d.status = "offline"
+        db.session.commit()
+    return resp, code or 200
+
+
+def _proxy(did, op):
+    d = _device(did)
+    if not d:
+        return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
+    resp, code = _call(lambda: getattr(get_esp32(d), op)())
+    if code is None:
+        from ..models.device import utcnow
+        d.status = "online"
+        d.last_seen_at = utcnow()
+        db.session.commit()
+    return resp, code or 200
+
+
+@bp.route("/api/<did>/identity")
+def api_identity(did):
+    return _proxy(did, "identity")
+
+
+@bp.route("/api/<did>/capabilities")
+def api_caps(did):
+    return _proxy(did, "capabilities")
+
+
+@bp.route("/api/<did>/status")
+def api_status(did):
+    return _proxy(did, "status")
+
+
+@bp.route("/api/<did>/diagnostics")
+def api_diag(did):
+    return _proxy(did, "diagnostics")
+
+
+@bp.route("/api/<did>/state")
+def api_state(did):
+    return _proxy(did, "state")
+
+
+# -- configuration (desired -> validated -> applied; revisioned) -----------------
+
+@bp.route("/api/<did>/config", methods=["GET", "POST"])
+def api_config(did):
+    d = _device(did)
+    if not d:
+        return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
+    if request.method == "GET":
+        resp, code = _call(lambda: get_esp32(d).get_config())
+        return resp, code or 200
+    p = request.get_json(force=True, silent=True) or {}
+    outputs = p.get("outputs", d.outputs_list)
+    zone_map = p.get("zone_map", d.zone_map_list)
+    # validate locally first — never push an invalid desired config
+    errors = validate_outputs(outputs) + \
+        validate_zone_map(zone_map, outputs)
+    if errors:
+        d.config_state = "failed"
+        db.session.commit()
+        return jsonify(err(C.ERR_VALIDATION, "; ".join(errors))), 400
+    d.outputs_list = outputs
+    d.zone_map_list = zone_map
+    d.config_state = "pending"
+    db.session.commit()
+    resp, code = _call(lambda: get_esp32(d).apply_config(
+        {"outputs": outputs, "zone_map": zone_map}))
+    if code is None:
+        d.config_revision = resp.get_json()["data"].get(
+            "revision", d.config_revision)
+        d.config_state = "synced"
+    else:
+        d.config_state = "failed"
+    db.session.commit()
+    return resp, code or 200
+
+
+@bp.route("/api/<did>/zone-map", methods=["POST"])
+def api_zone_map(did):
+    """Convenience: map a Lighting Lab zone to an output pixel range."""
+    d = _device(did)
+    if not d:
+        return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
+    p = request.get_json(force=True, silent=True) or {}
+    if not db.session.get(LightingZone, p.get("zone_id", "")):
+        return jsonify(err(C.ERR_NOT_FOUND, "unknown lighting zone")), 404
+    zm = d.zone_map_list
+    zm = [m for m in zm if m.get("zone_id") != p["zone_id"]]
+    zm.append({"zone_id": p["zone_id"],
+               "output_id": p.get("output_id", ""),
+               "start": int(p.get("start", 0)),
+               "end": int(p.get("end", 0)),
+               "reversed": bool(p.get("reversed")),
+               "shared": bool(p.get("shared"))})
+    errors = validate_zone_map(zm, d.outputs_list)
+    if errors:
+        return jsonify(err(C.ERR_VALIDATION, "; ".join(errors))), 400
+    d.zone_map_list = zm
+    if d.config_state == "synced":
+        d.config_state = "pending"
+    db.session.commit()
+    return jsonify(ok({"zone_map": zm, "config_state": d.config_state}))
+
+
+# -- live execution + safety ------------------------------------------------------
+
+@bp.route("/api/<did>/play", methods=["POST"])
+def api_play(did):
+    d = _device(did)
+    if not d:
+        return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
+    p = request.get_json(force=True, silent=True) or {}
+    if not p.get("effect_type"):
+        return jsonify(err(C.ERR_VALIDATION, "effect_type required")), 400
+    resp, code = _call(lambda: get_esp32(d).play_effect(
+        p["effect_type"], p.get("target", {}), p.get("params"),
+        p.get("lease_ms", 30000)))
+    return resp, code or 200
+
+
+@bp.route("/api/<did>/stop", methods=["POST"])
+def api_stop(did):
+    d = _device(did)
+    if not d:
+        return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
+    p = request.get_json(force=True, silent=True) or {}
+    resp, code = _call(lambda: get_esp32(d).stop_effect(p.get("target")))
+    return resp, code or 200
+
+
+@bp.route("/api/<did>/alloff", methods=["POST"])
+def api_alloff(did):
+    d = _device(did)
+    if not d:
+        return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
+    resp, code = _call(lambda: get_esp32(d).all_off())
+    return resp, code or 200
+
+
+@bp.route("/api/<did>/test", methods=["POST"])
+def api_hwtest(did):
+    d = _device(did)
+    if not d:
+        return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
+    p = request.get_json(force=True, silent=True) or {}
+    pattern = p.get("pattern", "all_off")
+    valid = ["all_off", "all_on", "red", "green", "blue", "pixel",
+             "chase", "first_last", "zone_id", "gpio"]
+    if pattern not in valid:
+        return jsonify(err(C.ERR_VALIDATION,
+                           f"pattern must be one of {valid}")), 400
+    resp, code = _call(lambda: get_esp32(d).test_output(
+        pattern, output_id=p.get("output_id"), pixel=p.get("pixel"),
+        gpio=p.get("gpio"), brightness=p.get("brightness", 10)))
+    return resp, code or 200
+
+
+@bp.route("/api/<did>/restart", methods=["POST"])
+def api_restart(did):
+    d = _device(did)
+    if not d:
+        return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
+    resp, code = _call(lambda: get_esp32(d).restart())
+    if code is None:
+        d.status = "offline"
+        db.session.commit()
+    return resp, code or 200
