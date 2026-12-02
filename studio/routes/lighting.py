@@ -1,6 +1,5 @@
 """Lighting Lab routes — zones, segments, presets, scenes, character
 profiles, playback control and diagnostics over the simulated controller."""
-import json
 import uuid
 
 from flask import Blueprint, jsonify, render_template, request

@@ -1,6 +1,5 @@
 """Lighting Lab Phase 1 — zones, segments, presets, scenes, profiles,
 simulated controller ops, safety guardrails and persistence."""
-import uuid
 
 from studio.extensions import db as studio_db
 from studio.models import LightingSegment, LightingZone
