@@ -22,6 +22,34 @@ def _frame_rate(rate_str):
         return None
 
 
+def _mp4_duration(path):
+    """Duration from the MP4 'mvhd' atom — fallback when ffprobe is absent
+    (typical on Windows Studio). Works for .mp4/.m4v/.mov files."""
+    import mmap
+    import struct
+    if not str(path).lower().endswith((".mp4", ".m4v", ".mov")):
+        return None
+    try:
+        with open(path, "rb") as f, mmap.mmap(
+                f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            i = m.find(b"mvhd")
+            if i < 0:
+                return None
+            # mvhd payload: version(1)+flags(3); v0 fields are 4-byte
+            # ctime/mtime/timescale/duration; v1 uses 8-byte ctime/mtime
+            # and an 8-byte duration.
+            ver = m[i + 4]
+            if ver == 1:
+                ts = struct.unpack(">I", m[i + 20:i + 24])[0]
+                dur = struct.unpack(">Q", m[i + 24:i + 32])[0]
+            else:
+                ts = struct.unpack(">I", m[i + 16:i + 20])[0]
+                dur = struct.unpack(">I", m[i + 20:i + 24])[0]
+            return round(dur / ts, 3) if ts else None
+    except (OSError, ValueError, IndexError, struct.error):
+        return None
+
+
 def inspect(path):
     """Return dict: duration_sec, width, height, orientation, has_audio,
     codec, audio_codec, frame_rate, aspect_ratio."""
@@ -37,6 +65,7 @@ def inspect(path):
         "aspect_ratio": "",
     }
     if not ffprobe_available():
+        meta["duration_sec"] = _mp4_duration(path)
         return meta
     try:
         out = subprocess.run(
@@ -76,4 +105,6 @@ def inspect(path):
         elif codec == "audio":
             meta["has_audio"] = True
             meta["audio_codec"] = stream.get("codec_name", "")
+    if meta["duration_sec"] is None:
+        meta["duration_sec"] = _mp4_duration(path)
     return meta

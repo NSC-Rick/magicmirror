@@ -135,6 +135,16 @@ class SimulatedRuntime:
                   data={"asset_id": asset_id})
         return ok({"asset_id": asset_id, "checksum_verified": True})
 
+    def update_asset_meta(self, asset_id, meta):
+        if asset_id not in self._assets:
+            return err(C.ERR_ASSET_MISSING, "asset not on device")
+        self._assets[asset_id].update(meta or {})
+        self._log("asset_transfer",
+                  f"simulated meta update {asset_id}",
+                  data={"asset_id": asset_id, "meta": meta})
+        return ok({"asset_id": asset_id,
+                   "meta": dict(self._assets[asset_id])})
+
     def play(self, asset_id=None, path=None, loop=False, media_type=None,
              category=None):
         if self.state in (C.STATE_DORMANT,):
@@ -175,6 +185,7 @@ class SimulatedRuntime:
         else:
             cands = [aid for aid, m in self._assets.items()
                      if m.get("category") == category
+                     and m.get("enabled", True) not in (False, "false", "0", 0)
                      and (not m.get("character_id")
                           or m.get("character_id") == self.character_id)]
             if not cands:

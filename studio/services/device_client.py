@@ -108,6 +108,10 @@ class RuntimeClient:
     def volume(self, level):
         return self._request("POST", "/playback/volume", json={"volume": level})
 
+    def update_asset_meta(self, asset_id, meta):
+        return self._request("POST", f"/assets/{asset_id}/meta",
+                             json={"meta": meta})
+
     def select_character(self, character_id):
         return self._request(
             "POST", "/character/select", json={"character_id": character_id}

@@ -53,6 +53,42 @@
     <div id="prevBody"></div>
   </div>
 </div>
+
+<div class="modal-back" id="editModal">
+  <div class="modal">
+    <div class="flex-between"><h3>Edit Asset</h3>
+      <button class="btn sm" onclick="editModal.classList.remove('open')">Cancel</button></div>
+    <div id="editWarn" class="badge warn" style="display:none"></div>
+    <div class="form-row">
+      <div><label>Display name</label><input id="e_name" type="text"></div>
+      <div><label>Original file</label><div class="dim mono" id="e_orig" style="padding-top:8px"></div></div>
+    </div>
+    <div class="form-row">
+      <div><label>Animation category</label>
+        <select id="e_cat"><option value="">—</option>
+          {% for c in categories %}<option value="{{ c }}">{{ c.replace('_',' ') }}</option>{% endfor %}
+        </select></div>
+      <div><label>Assigned character</label>
+        <select id="e_char"><option value="">—</option>
+          {% for c in characters %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
+        </select></div>
+    </div>
+    <div class="form-row">
+      <div><label><input id="e_loop" type="checkbox"> Loop by default</label></div>
+      <div><label><input id="e_enabled" type="checkbox"> Enabled</label></div>
+    </div>
+    <div><label>Description / development notes</label>
+      <textarea id="e_desc" rows="2" style="width:100%"></textarea></div>
+    <div class="dim" id="e_tech" style="margin:8px 0"></div>
+    <div class="flex-between mt">
+      <button class="btn sm" onclick="refreshMeta()">⟳ Refresh media metadata</button>
+      <div class="btn-row">
+        <button class="btn" onclick="editModal.classList.remove('open')">Cancel</button>
+        <button class="btn cyan" onclick="saveEdit()">Save</button>
+      </div>
+    </div>
+  </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
@@ -115,11 +151,17 @@ async function load() {
       <td>${a.character_id || '—'}</td>
       <td>${fmtBytes(a.file_size)}</td>
       <td>${fmtDuration(a.duration_sec)}</td>
-      <td><span class="badge ${a.enabled ? 'ok' : ''}">${a.enabled ? 'enabled' : 'disabled'}</span></td>
+      <td><span class="badge ${a.enabled ? 'ok' : ''}">${a.enabled ? 'enabled' : 'disabled'}</span>
+        ${a.sync_state === 'pending'
+          ? '<br><span class="badge warn">sync pending</span>'
+          : (a.sync_state === 'synced' ? '<br><span class="badge cyan">synced</span>' : '')}</td>
       <td><div class="btn-row">
+        <button class="btn sm" title="Edit" onclick="editAsset('${a.id}')">✎</button>
         <button class="btn sm" onclick='preview(${JSON.stringify(a.id)},${JSON.stringify(a.asset_type)},${JSON.stringify(a.name)})'>▶</button>
         <button class="btn sm" onclick="transfer('${a.id}')">⇪ Pi</button>
         <button class="btn sm cyan" onclick="play('${a.id}')">Play</button>
+        ${a.sync_state === 'pending'
+          ? `<button class="btn sm" title="Retry sync" onclick="retrySync('${a.id}')">↻</button>` : ''}
         <button class="btn sm danger" onclick="del('${a.id}')">×</button>
       </div></td>
     </tr>`).join('');
@@ -154,6 +196,90 @@ async function del(id) {
   if (!confirm('Delete this asset?')) return;
   try { await api('/media/api/' + id, {method: 'DELETE'}); load(); }
   catch (e) { toast('Delete blocked: ' + e.message, 'err'); }
+}
+
+// -- edit asset (metadata only — no file rename or re-upload) ---------------
+let editing = null;
+async function editAsset(id) {
+  try {
+    const d = await api('/media/api/' + id);
+    const a = d.asset, r = d.references || {};
+    editing = a;
+    e_name.value = a.name || '';
+    e_orig.textContent = a.original_filename || '—';
+    e_cat.value = a.category || '';
+    e_char.value = a.character_id || '';
+    e_loop.checked = !!a.loop_eligible;
+    e_enabled.checked = a.enabled !== false;
+    e_desc.value = a.description || '';
+    renderTech();
+    const w = document.getElementById('editWarn');
+    if (r.total) {
+      w.style.display = 'inline-block';
+      w.textContent = 'Referenced by ' + r.responses + ' response(s) and ' +
+        r.experience_steps + ' experience step(s) — reassigning category or ' +
+        'character may affect existing experiences.';
+    } else w.style.display = 'none';
+    editModal.classList.add('open');
+  } catch (e) { toast('Load failed: ' + e.message, 'err'); }
+}
+
+function renderTech() {
+  const a = editing;
+  e_tech.textContent = 'Technical (read-only): ' + (a.asset_type || '?') +
+    ' · ' + fmtDuration(a.duration_sec) +
+    (a.width && a.height ? ' · ' + a.width + '×' + a.height : ' · resolution unknown') +
+    (a.frame_rate ? ' · ' + a.frame_rate + ' fps' : '') +
+    (a.codec ? ' · ' + a.codec : '') +
+    (a.has_audio ? ' · audio' : '') +
+    ' · ' + fmtBytes(a.file_size);
+}
+
+async function saveEdit() {
+  if (!editing) return;
+  if (!e_name.value.trim()) { toast('Display name required', 'err'); return; }
+  try {
+    const d = await api('/media/api/' + editing.id, {
+      method: 'PUT',
+      json: {
+        name: e_name.value.trim(),
+        category: e_cat.value,
+        character_id: e_char.value || null,
+        loop_eligible: e_loop.checked,
+        enabled: e_enabled.checked,
+        description: e_desc.value,
+      },
+    });
+    editing = d.asset;
+    editModal.classList.remove('open');
+    const s = (d.sync || {}).state;
+    if (d.warnings && d.warnings.length) toast(d.warnings[0], 'err');
+    toast(s === 'synced' ? 'Saved — runtime metadata synchronized'
+        : s === 'pending' ? 'Saved — runtime offline, sync pending'
+        : 'Saved');
+    load();
+  } catch (e) { toast('Save failed: ' + e.message, 'err'); }
+}
+
+async function refreshMeta() {
+  if (!editing) return;
+  try {
+    const d = await post('/media/api/' + editing.id + '/refresh-meta');
+    editing = d.asset;
+    renderTech();
+    toast(d.inspectable ? 'Media metadata refreshed'
+        : 'Duration recovered — install ffprobe for full metadata');
+    load();
+  } catch (e) { toast('Refresh failed: ' + e.message, 'err'); }
+}
+
+async function retrySync(id) {
+  try {
+    const d = await post('/media/api/' + id + '/sync');
+    toast(d.sync.state === 'synced' ? 'Runtime sync acknowledged'
+        : 'Sync ' + d.sync.state);
+    load();
+  } catch (e) { toast('Sync failed: ' + e.message, 'err'); }
 }
 load();
 </script>

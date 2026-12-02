@@ -74,9 +74,20 @@ class AnimationEngine:
             return None
         return self._pick_entries(profile, category, entries)
 
+    def _is_enabled(self, asset_id):
+        """Deployed meta carries 'enabled' — disabled assets are excluded
+        from automatic/random selection (they may still be played
+        explicitly by asset_id)."""
+        entry = self.assets.get(asset_id) or {}
+        return (entry.get("meta") or {}).get("enabled", True) not in (
+            False, "false", "0", 0)
+
     def _pick_entries(self, profile, category, entries, mode=None):
         mode = mode or profile["selection"].get(category, "sequential")
         key = (profile["character_id"], category)
+        entries = [e for e in entries if self._is_enabled(e["asset_id"])]
+        if not entries:
+            return None
         if len(entries) > 1:
             last = self._last_asset.get(key)
             pool = [e for e in entries if e["asset_id"] != last] or entries
@@ -107,6 +118,38 @@ class AnimationEngine:
                 return pick, alt
         return None, None
 
+    def reconcile_asset_meta(self, asset_id, meta):
+        """After a deployed asset's metadata changes, move or drop stale
+        profile-library entries so the next pick can't select it under the
+        wrong category/character. Entries preserved under the new category
+        keep their weight/repeat."""
+        new_cat = (meta or {}).get("category") or ""
+        new_char = (meta or {}).get("character_id") or None
+        changes = []
+        for cid, profile in self.profiles.items():
+            lib = profile.get("library") or {}
+            carry = []
+            for cat, entries in lib.items():
+                for e in list(entries):
+                    if e.get("asset_id") != asset_id:
+                        continue
+                    if new_char and cid != new_char:
+                        entries.remove(e)
+                        changes.append(f"removed from {cid}/{cat} "
+                                       "(character changed)")
+                    elif cat != new_cat:
+                        entries.remove(e)
+                        carry.append(e)
+                        changes.append(f"moved {cid}/{cat} -> "
+                                       f"{cid}/{new_cat or '(none)'}")
+            if carry and new_cat and (not new_char or cid == new_char):
+                lib.setdefault(new_cat, []).extend(carry)
+        if changes:
+            self.log.log("animation_step",
+                         f"profile reconcile for {asset_id}: "
+                         + "; ".join(changes))
+        return {"reconciled": changes}
+
     # -- manual category trigger (Character Control Center) -------------------
     #
     # Trigger a single animation category on demand, outside the lifecycle.
@@ -125,6 +168,8 @@ class AnimationEngine:
             if meta.get("category") != category:
                 continue
             if a["asset_id"] in seen:
+                continue
+            if meta.get("enabled", True) in (False, "false", "0", 0):
                 continue
             cid = meta.get("character_id")
             if character_id and cid and cid != character_id:

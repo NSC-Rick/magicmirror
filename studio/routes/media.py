@@ -161,20 +161,166 @@ def api_upload():
     return jsonify(ok({"asset": _serialize(asset)})), 201
 
 
+# -- editing + runtime metadata sync ------------------------------------------
+
+# Fields that live in the on-device asset index meta — a change to any of
+# these on a deployed asset requires a metadata sync (no file retransfer).
+SYNC_FIELDS = ("name", "category", "character_id", "enabled",
+               "loop_eligible", "asset_type")
+
+
+def _meta_payload(asset):
+    return {
+        "name": asset.name,
+        "category": asset.category or "",
+        "character_id": asset.character_id or "",
+        "enabled": bool(asset.enabled),
+        "loop_eligible": bool(asset.loop_eligible),
+        "asset_type": asset.asset_type,
+    }
+
+
+def _references(asset_id):
+    """Local references (responses + experience steps) — surfaced to the
+    operator as a warning when reassigning the asset."""
+    responses = CharacterResponse.query.filter_by(
+        media_asset_id=asset_id).count()
+    steps = sum(1 for s in ExperienceStep.query.all()
+                if s.params_dict.get("asset_id") == asset_id)
+    return {"responses": responses, "experience_steps": steps,
+            "total": responses + steps}
+
+
+def _sync_to_runtime(asset, device):
+    """Push meta to the device if the asset is deployed. Returns
+    (state, detail): 'synced' acked | 'pending' needs retry | 'local'."""
+    try:
+        adapter = get_adapter(device)
+        deployed = {e.get("asset_id") for e in
+                    adapter.assets().get("data", {}).get("assets", [])}
+        if asset.id not in deployed:
+            return "local", {"device": device.name, "deployed": False}
+        result = adapter.update_asset_meta(asset.id, _meta_payload(asset))
+        if result.get("ok") is False:
+            return "pending", {
+                "device": device.name,
+                "error": (result.get("error") or {}).get(
+                    "message", "sync rejected")}
+        return "synced", {
+            "device": device.name,
+            "reconciled": (result.get("data") or {}).get("reconciled", [])}
+    except DeviceError as e:
+        return "pending", {"device": device.name, "error": str(e)}
+
+
+@bp.route("/api/<asset_id>")
+def api_get(asset_id):
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset:
+        return jsonify(err(C.ERR_NOT_FOUND, "asset not found")), 404
+    return jsonify(ok({"asset": _serialize(asset),
+                       "references": _references(asset.id)}))
+
+
 @bp.route("/api/<asset_id>", methods=["PUT", "PATCH"])
 def api_update(asset_id):
     asset = db.session.get(MediaAsset, asset_id)
     if not asset:
         return jsonify(err(C.ERR_NOT_FOUND, "asset not found")), 404
     p = request.get_json(force=True, silent=True) or {}
-    for f in ("name", "description", "category", "asset_type", "enabled",
-              "loop_eligible", "character_id"):
+
+    # -- validation ----------------------------------------------------------
+    if "name" in p and not str(p["name"]).strip():
+        return jsonify(err(C.ERR_VALIDATION, "name required")), 400
+    if "category" in p:
+        cat = (p["category"] or "").strip()
+        if cat and cat not in C.MEDIA_CATEGORIES:
+            return jsonify(err(C.ERR_VALIDATION,
+                               f"unknown category '{cat}'")), 400
+        p["category"] = cat
+    if "character_id" in p:
+        cid = p["character_id"] or None
+        if cid and not db.session.get(Character, cid):
+            return jsonify(err(C.ERR_VALIDATION, "unknown character")), 400
+        p["character_id"] = cid
+    if "asset_type" in p and p["asset_type"] not in C.ASSET_TYPES:
+        return jsonify(err(C.ERR_VALIDATION,
+                           f"unknown asset_type '{p['asset_type']}'")), 400
+
+    changed = {f for f in SYNC_FIELDS if f in p
+               and getattr(asset, f) != p[f]}
+    for f in SYNC_FIELDS:
         if f in p:
             setattr(asset, f, p[f])
+    if "description" in p:
+        asset.description = p["description"]
     if "tags" in p:
         asset.tags_list = p["tags"] or []
+
+    refs = _references(asset.id)
+    warnings = []
+    if refs["total"] and changed & {"category", "character_id"}:
+        warnings.append(
+            f"asset is referenced by {refs['responses']} response(s) and "
+            f"{refs['experience_steps']} experience step(s) — reassignment "
+            "may affect existing experiences")
+
+    sync_state, sync_detail = asset.sync_state or "local", {}
+    if changed:
+        device = default_device()
+        if device:
+            sync_state, sync_detail = _sync_to_runtime(asset, device)
+        else:
+            sync_state = "local"
+        asset.sync_state = sync_state
     db.session.commit()
-    return jsonify(ok({"asset": _serialize(asset)}))
+    return jsonify(ok({
+        "asset": _serialize(asset),
+        "sync": {"state": sync_state, **sync_detail},
+        "references": refs,
+        "warnings": warnings,
+    }))
+
+
+@bp.route("/api/<asset_id>/sync", methods=["POST"])
+def api_sync(asset_id):
+    """Retry metadata sync for an asset marked pending (or re-push after a
+    device comes back online). Never reports success without device ack."""
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset:
+        return jsonify(err(C.ERR_NOT_FOUND, "asset not found")), 404
+    device = default_device()
+    if not device:
+        return jsonify(err(C.ERR_NOT_FOUND, "no target device")), 404
+    state, detail = _sync_to_runtime(asset, device)
+    asset.sync_state = state
+    db.session.commit()
+    return jsonify(ok({"asset": _serialize(asset),
+                       "sync": {"state": state, **detail}}))
+
+
+@bp.route("/api/<asset_id>/refresh-meta", methods=["POST"])
+def api_refresh_meta(asset_id):
+    """Re-run technical inspection on the stored file — recovers duration /
+    resolution for assets uploaded while ffprobe was unavailable."""
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset:
+        return jsonify(err(C.ERR_NOT_FOUND, "asset not found")), 404
+    path = get_storage().path_for(asset.storage_path)
+    if not os.path.exists(path):
+        return jsonify(err(C.ERR_ASSET_MISSING, "local file missing")), 410
+    meta = media_inspect.inspect(path)
+    for f in ("duration_sec", "width", "height", "orientation", "has_audio",
+              "codec", "audio_codec", "frame_rate", "aspect_ratio"):
+        if meta.get(f) is not None:
+            setattr(asset, f, meta[f])
+    try:
+        asset.file_size = os.path.getsize(path)
+    except OSError:
+        pass
+    db.session.commit()
+    return jsonify(ok({"asset": _serialize(asset),
+                       "inspectable": media_inspect.ffprobe_available()}))
 
 
 @bp.route("/api/<asset_id>", methods=["DELETE"])

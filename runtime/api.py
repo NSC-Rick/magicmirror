@@ -141,6 +141,15 @@ def create_api(runtime):
             return fail(C.ERR_NOT_FOUND, "asset not found", 404)
         return respond(entry)
 
+    @bp.route("/assets/<asset_id>/meta", methods=["PATCH", "POST"])
+    def asset_meta_update(asset_id):
+        p = request.get_json(force=True, silent=True) or {}
+        meta = p.get("meta") or p
+        result = runtime.update_asset_meta(asset_id, meta, _correlation())
+        if result is None:
+            return fail(C.ERR_NOT_FOUND, "asset not found", 404)
+        return respond(result)
+
     @bp.route("/assets/upload", methods=["POST"])
     def asset_upload():
         f = request.files.get("file")

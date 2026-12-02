@@ -34,6 +34,7 @@ class MediaAsset(db.Model):
     has_audio = db.Column(db.Boolean, default=False)
     loop_eligible = db.Column(db.Boolean, default=True)
     enabled = db.Column(db.Boolean, default=True)
+    sync_state = db.Column(db.String(20), default="local")
     version = db.Column(db.Integer, default=1)
     uploaded_at = db.Column(db.DateTime, default=utcnow)
     storage_path = db.Column(db.String(512), default="")
@@ -74,6 +75,7 @@ class MediaAsset(db.Model):
             "has_audio": self.has_audio,
             "loop_eligible": self.loop_eligible,
             "enabled": self.enabled,
+            "sync_state": self.sync_state or "local",
             "version": self.version,
             "uploaded_at": self.uploaded_at.isoformat() if self.uploaded_at else None,
             "checksum_sha256": self.checksum_sha256,

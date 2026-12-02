@@ -72,6 +72,18 @@ class AssetManager:
         self._save()
         return dest, digest, size
 
+    def update_meta(self, asset_id, meta):
+        """Merge metadata into an index entry without touching the file —
+        used by Studio's metadata sync (category/character/enabled changes
+        must not require re-transferring media)."""
+        entry = self.get(asset_id)
+        if not entry:
+            return None
+        entry["meta"] = {**(entry.get("meta") or {}),
+                         **(meta or {})}
+        self._save()
+        return entry
+
     def get(self, asset_id):
         return self._index.get(safe_name(asset_id))
 

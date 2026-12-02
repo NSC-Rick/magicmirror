@@ -144,6 +144,24 @@ class RuntimeContext:
                                   "loop": result["loop"]})
         return result
 
+    def update_asset_meta(self, asset_id, meta, corr=None):
+        """Metadata-only sync from Studio — updates the asset index and
+        reconciles deployed profile libraries so a category/character
+        reassignment can't leave stale references."""
+        entry = self.assets.update_meta(asset_id, meta)
+        if not entry:
+            return None
+        result = self.animations.reconcile_asset_meta(
+            asset_id, entry.get("meta") or {})
+        self.save_profiles()
+        self.events.log("asset_transfer",
+                        f"asset {asset_id} metadata updated",
+                        device_id=self.config.device_id, correlation_id=corr,
+                        data={"meta": meta,
+                              "reconciled": result["reconciled"]})
+        return {"asset_id": asset_id, "meta": entry["meta"],
+                "reconciled": result["reconciled"]}
+
     def stop_playback(self, corr=None):
         self.media.stop()
         self.sm.context["current_asset"] = None

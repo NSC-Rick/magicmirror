@@ -20,6 +20,7 @@ ADDITIVE_COLUMNS = [
     ("media_assets", "audio_codec", "VARCHAR(40)"),
     ("media_assets", "frame_rate", "FLOAT"),
     ("media_assets", "aspect_ratio", "VARCHAR(16)"),
+    ("media_assets", "sync_state", "VARCHAR(20)"),
 ]
 
 
