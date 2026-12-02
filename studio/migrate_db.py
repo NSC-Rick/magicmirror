@@ -32,6 +32,7 @@ ADDITIVE_COLUMNS = [
     ("devices", "outputs", "TEXT"),
     ("devices", "zone_map", "TEXT"),
     ("devices", "notes", "TEXT"),
+    ("devices", "checklist", "TEXT"),
 ]
 
 

@@ -35,6 +35,7 @@ class Device(db.Model):
     outputs = db.Column(db.Text, default="[]")   # JSON output configs
     zone_map = db.Column(db.Text, default="[]")  # JSON zone->output mappings
     notes = db.Column(db.Text, default="")
+    checklist = db.Column(db.Text, default="{}")  # commissioning results
     last_seen_at = db.Column(db.DateTime, nullable=True)
     capabilities = db.Column(db.Text, default="{}")  # JSON object
     display_config = db.Column(db.Text, default="{}")  # JSON object (Sprint 2)
@@ -50,6 +51,17 @@ class Device(db.Model):
     @display_config_dict.setter
     def display_config_dict(self, value):
         self.display_config = json.dumps(value or {})
+
+    @property
+    def checklist_dict(self):
+        try:
+            return json.loads(self.checklist or "{}")
+        except (ValueError, TypeError):
+            return {}
+
+    @checklist_dict.setter
+    def checklist_dict(self, v):
+        self.checklist = json.dumps(v or {})
 
     @property
     def outputs_list(self):
@@ -115,6 +127,7 @@ class Device(db.Model):
             "outputs": self.outputs_list,
             "zone_map": self.zone_map_list,
             "notes": self.notes,
+            "checklist": self.checklist_dict,
         }
         if include_token:
             d["api_token"] = self.api_token

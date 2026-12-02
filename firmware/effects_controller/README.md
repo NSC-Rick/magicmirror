@@ -34,15 +34,34 @@ Bearer auth via `API_TOKEN`. `accepted` ≠ executed — poll `/state`.
 — the §18 priority list. Unsupported contract effects → `unsupported`
 error, never substituted. Remaining 16 effects: fast-follow.
 
+## Configuration persistence
+
+Validated output config is persisted to NVS (`Preferences`) on every
+`apply_config` and restored at boot — the revision counter survives and
+`/config` reports the last valid configuration. Outputs always boot OFF;
+restoring the record never relights strips (strip re-binding happens on
+the next apply; see pin-plumbing note).
+
 ## Known limitations (documented deviations)
 
-- FastLED output pins are compile-time; `apply_config` maps outputs onto
-  a fixed 4-pin table (`OUTPUT_PINS_INIT`: 18/19/23/27). Arbitrary runtime
-  GPIO assignment needs a pin-plumbing refactor — future work.
-- `config` persists the revision counter only (Preferences); full output
-  persistence is a fast-follow.
-- Color order applied is GRB (WS2812B default); order variants deferred.
-- `test` patterns: `all_off`, `all_on`, `red/green/blue`, `first_last`
-  implemented; `pixel`/`chase`/`zone_id`/`gpio` are accepted stubs.
-- No HTTPS — LAN-scoped Bearer token only (documented; TLS on ESP32 is
-  possible but heavy — decision deferred to owner).
+- FastLED output pins are compile-time; `apply_config` accepts only the
+  fixed pin table (`OUTPUT_PINS_INIT`: 18/19/23/27), advertised via
+  `/capabilities.pins`. Studio validates against the same table.
+  Arbitrary runtime GPIO needs a pin-plumbing refactor — future work.
+- Restored config re-populates the output table but strips are re-bound
+  on the next `apply_config` (same limitation family).
+- Color order applied is GRB (WS2812B default); advertised as the only
+  order until per-order plumbing lands.
+- `test` patterns implemented: `all_off`, `all_on`, `red`, `green`,
+  `blue`, `first_last`, `pixel`. Everything else → explicit
+  `unsupported` error (never a fake ack).
+- Firmware effect set (advertised honestly via `/capabilities.effects`):
+  `off, solid, fade_in, fade_out, breathing, chase, comet, twinkle`.
+  `rainbow` is not a contract effect id — the contract uses
+  `palette_cycle`; firmware may add it under that id in a fast-follow.
+- No HTTPS — LAN-scoped Bearer token only; do not expose the controller
+  off the trusted local network.
+- Command lease: `lease_ms` renews on ANY contract command (last-command
+  timestamp). Studio's LeaseManager re-plays active effects every ~10 s
+  during claimed sessions; session loss → lease expiry → safe stop.
+

@@ -1,0 +1,135 @@
+{% extends "base.html" %}
+{% block title %}{{ d.name }} — FX Controller{% endblock %}
+{% block content %}
+<div class="page-head"><h2>{{ d.name }}
+  <span class="badge {{ 'warn' if d.mode == 'simulated' else 'cyan' }}">{{ d.mode }}{{ ' — SIMULATED' if d.mode == 'simulated' }}</span></h2>
+  <div class="desc">ESP32 Physical Effects Controller · {{ d.hardware_platform or 'esp32' }} ·
+    fw {{ d.firmware_version or '?' }} · api {{ d.api_version or '?' }} ·
+    {{ d.commissioning_status }} · config <span class="badge {{ 'ok' if d.config_state == 'synced' else ('warn' if d.config_state == 'pending' else 'err') }}">{{ d.config_state }}</span></div>
+</div>
+
+<div class="grid">
+  <div class="card"><h4>Overview</h4>
+    <div id="ident" class="dim mono" style="font-size:12px">loading…</div>
+    <div class="btn-row mt">
+      <button class="btn sm cyan" onclick="testConn()">Test Connection</button>
+      <button class="btn sm" onclick="loadDiag()">Refresh Diagnostics</button>
+      <button class="btn sm danger" onclick="allOff()">⏻ All Off</button>
+    </div>
+    <div id="caps" class="dim mt" style="font-size:12px"></div>
+  </div>
+
+  <div class="card"><h4>Lighting Outputs</h4>
+    <div id="outs"></div>
+    <div class="form-row mt">
+      <div><label>Name</label><input id="o_name" type="text" placeholder="out1"></div>
+      <div><label>GPIO <span class="dim">(fixed set: 18/19/23/27)</span></label>
+        <select id="o_gpio"><option>18</option><option>19</option><option>23</option><option>27</option></select></div>
+    </div>
+    <div class="form-row">
+      <div><label>Chipset</label><select id="o_chip"><option>ws2812b</option><option>ws2811</option><option>ws2815</option><option>sk6812</option></select></div>
+      <div><label>Pixels</label><input id="o_px" type="number" value="60" min="1" max="2048"></div>
+    </div>
+    <div class="form-row">
+      <div><label>Color order</label><select id="o_co"><option>GRB</option><option>RGB</option><option>GRBW</option><option>RGBW</option></select></div>
+      <div><label>Max brightness %</label><input id="o_mb" type="number" value="40" min="1" max="100"></div>
+    </div>
+    <button class="btn sm cyan" onclick="applyConfig()">Apply Config</button>
+  </div>
+
+  <div class="card"><h4>Zone Mapping</h4>
+    <div id="zmaps" class="dim">—</div>
+    <div class="form-row mt">
+      <div><label>Zone</label><select id="zm_zone">
+        {% for z in zones %}<option value="{{ z.id }}">{{ z.name }}</option>{% endfor %}
+      </select></div>
+      <div><label>Output</label><select id="zm_out"></select></div>
+    </div>
+    <div class="form-row">
+      <div><label>Start px</label><input id="zm_s" type="number" value="0"></div>
+      <div><label>End px</label><input id="zm_e" type="number" value="59"></div>
+    </div>
+    <div class="form-row">
+      <div><label><input id="zm_rev" type="checkbox"> Reversed</label></div>
+      <div><label><input id="zm_shared" type="checkbox"> Intentionally shared pixels</label></div>
+    </div>
+    <button class="btn sm cyan" onclick="mapZone()">Map Zone</button>
+  </div>
+
+  <div class="card"><h4>Diagnostics</h4>
+    <pre id="diag" class="mono dim" style="white-space:pre-wrap;font-size:11px">—</pre>
+  </div>
+
+  <div class="card"><h4>Commissioning</h4>
+    <div class="btn-row">
+      <button class="btn sm" onclick="hwtest('all_off')">All Off</button>
+      <button class="btn sm" onclick="hwtest('all_on')">All On (dim)</button>
+      <button class="btn sm" onclick="hwtest('red')">R</button>
+      <button class="btn sm" onclick="hwtest('green')">G</button>
+      <button class="btn sm" onclick="hwtest('blue')">B</button>
+      <button class="btn sm" onclick="hwtest('first_last')">First/Last px</button>
+    </div>
+    <div id="checklist" class="mt"></div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const DID = {{ device_id | tojson }};
+let outputs = {{ d.outputs | tojson }}, zmap = {{ d.zone_map | tojson }}, caps = null;
+
+async function loadIdent(){ try{ const d=await api('/esp32/api/'+DID+'/identity');
+  ident.textContent = JSON.stringify(d,null,2); }catch(e){ ident.textContent='unreachable: '+e.message; } }
+async function loadCaps(){ try{ caps=await api('/esp32/api/'+DID+'/capabilities');
+  capsEl = document.getElementById('caps');
+  caps.innerHTML = 'effects: '+caps.effects.join(', ')+'<br>fixed output pins: '+
+    (caps.pins||['18','19','23','27']).join(', ')+' · chipsets: '+caps.chipsets.join(', ');
+  }catch(e){ caps.textContent='capabilities unavailable'; } }
+async function loadDiag(){ try{ diag.textContent = JSON.stringify(await api('/esp32/api/'+DID+'/diagnostics'),null,2); }
+  catch(e){ diag.textContent=e.message; } }
+async function testConn(){ try{ const d=await post('/esp32/api/'+DID+'/test-connection');
+  toast(d.compatible?'Connected — commissioned':'INCOMPATIBLE api version');
+  loadIdent(); loadCaps(); loadDiag(); }catch(e){ toast(e.message,'err'); } }
+async function allOff(){ try{ await post('/esp32/api/'+DID+'/alloff'); toast('All Off acknowledged'); }
+  catch(e){ toast(e.message,'err'); } }
+async function hwtest(pat){ try{ await post('/esp32/api/'+DID+'/test',{pattern:pat,output_id:outputs[0]&&outputs[0].id});
+  toast('Test '+pat+' accepted'); }catch(e){ toast('Test failed: '+e.message,'err'); } }
+
+function renderOuts(){
+  outs_el = document.getElementById('outs');
+  outs_el.innerHTML = outputs.map((o,i)=>`<div class="dim mono" style="font-size:12px">
+    ${o.id} — GPIO${o.gpio} ${o.chipset||'?'} ×${o.pixels} ${o.color_order||'GRB'} ≤${o.max_brightness||'?'}%
+    <button class="btn sm danger" onclick="outputs.splice(${i},1);renderOuts()">×</button></div>`).join('') || '—';
+  zm_out.innerHTML = outputs.map(o=>`<option>${o.id}</option>`).join('');
+  document.getElementById('zmaps').innerHTML = zmap.map(m=>`<div class="dim mono" style="font-size:12px">
+    ${m.zone_id} → ${m.output_id}[${m.start}-${m.end}]${m.reversed?' rev':''}${m.shared?' <span class="badge warn">shared</span>':''}</div>`).join('')||'—';
+}
+async function applyConfig(){
+  if (o_name.value) outputs.push({id:o_name.value, gpio:parseInt(o_gpio.value),
+    type:'addressable', chipset:o_chip.value, pixels:parseInt(o_px.value),
+    color_order:o_co.value, max_brightness:parseInt(o_mb.value)});
+  o_name.value='';
+  try{ const d=await post('/esp32/api/'+DID+'/config',{outputs,zone_map:zmap});
+    renderOuts(); toast('Config applied — rev '+d.revision); }
+  catch(e){ toast('Rejected: '+e.message,'err'); renderOuts(); } }
+async function mapZone(){
+  try{ const d=await post('/esp32/api/'+DID+'/zone-map',{zone_id:zm_zone.value,
+    output_id:zm_out.value, start:parseInt(zm_s.value), end:parseInt(zm_e.value),
+    reversed:zm_rev.checked, shared:zm_shared.checked});
+    zmap=d.zone_map; renderOuts(); toast('Mapped — '+d.config_state); }
+  catch(e){ toast('Mapping rejected: '+e.message,'err'); } }
+
+async function loadChecklist(){
+  const d=await api('/esp32/api/'+DID+'/checklist'), cl=d.checklist;
+  document.getElementById('checklist').innerHTML =
+    ['stage_a','stage_b'].map(st=>`<h5>${st==='stage_a'?'Stage A — Controller Only':'Stage B — Physical Lighting'}</h5>`+
+    d.steps[st].map(k=>`<div><label style="font-size:12px">
+      <input type="checkbox" ${cl[k]==='pass'?'checked':''} onchange="mark('${k}',this.checked?'pass':'pending')">
+      ${k.replace(/_/g,' ')} <span class="badge ${cl[k]==='pass'?'ok':cl[k]==='fail'?'err':''}">${cl[k]||'pending'}</span></label></div>`).join('')
+    ).join(''); }
+async function mark(k,v){ await api('/esp32/api/'+DID+'/checklist',{method:'PUT',json:{results:{[k]:v}}}); loadChecklist(); }
+
+loadIdent(); loadCaps(); loadDiag(); renderOuts(); loadChecklist();
+</script>
+{% endblock %}

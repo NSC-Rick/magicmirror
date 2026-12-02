@@ -25,8 +25,18 @@
         <button class="btn sm" id="pauseBtn" onclick="simPause()">⏸ Pause</button>
         <button class="btn sm" onclick="simReset()">↺ Reset</button>
       </div>
+      <div class="btn-row">
+        <select id="execTarget" onchange="execTargetChange()">
+          <option value="sim">Simulation only</option>
+          <option value="live">Live hardware</option>
+          <option value="both">Sim + live</option>
+        </select>
+        <select id="fxDevice" class="hidden"></select>
+        <button class="btn sm hidden" id="claimBtn" onclick="claimOwner()">Claim control</button>
+      </div>
       <div class="dim" id="simStatus">idle</div>
     </div>
+    <div class="dim" id="liveStatus" style="font-size:11px"></div>
     <canvas id="simCanvas" width="440" height="560"></canvas>
     <div class="dim" style="font-size:11px">Portrait mirror · perimeter ring + behind-glass scatter · wall glow · click an LED/segment chip to inspect</div>
     <div class="btn-row mt" id="segChips"></div>
@@ -231,9 +241,14 @@ async function playFx(){
   const p={effect_type:fx_sel.value, target_kind:fx_target.value.startsWith('seg')?'segment':'zone',
     target_id:fx_target.value.replace(/^seg:/,''),
     params:Object.fromEntries([...document.querySelectorAll('#fx_params [data-k]')].map(el=>[el.dataset.k, el.type==='number'?parseFloat(el.value):el.type==='color'?el.value:(el.dataset.k==='palette'?el.value.split(',').map(s=>s.trim()):el.value)]))};
-  try{ const d=await post('/lighting/api/play',p); activate([d.active||d.data?.active||{}].filter(x=>x.effect_type)); }
+  try{ if(execTarget.value!=='live'){ const d=await post('/lighting/api/play',p);
+        activate([d.active||d.data?.active||{}].filter(x=>x.effect_type)); }
+       if(execTarget.value!=='sim') await livePlay(p); }
   catch(e){ toast('Play failed: '+e.message,'err'); } }
-async function simBlackout(){ playing=[]; try{await post('/lighting/api/blackout');}catch(e){} 
+async function simBlackout(){ playing=[];
+  try{ await post('/lighting/api/blackout');
+       if(execTarget.value!=='sim'&&fxDevice.value)
+         await post('/esp32/api/'+fxDevice.value+'/alloff'); }catch(e){}
   simStatus.textContent='BLACKOUT (latched)'; }
 async function simStop(){ playing=[]; try{await post('/lighting/api/stop');}catch(e){}
   simStatus.textContent='stopped'; }
@@ -248,6 +263,7 @@ async function init(){
       .map(([k,v])=>`<option value="${k}">${v.label}</option>`).join('')+'</optgroup>').join('');
   rebuildTargets(); fxParams();
   rebuildZones(); loadPresets(); loadScenes(); loadProfiles(); loadDiag();
+  loadFxDevices();
   requestAnimationFrame(draw);
 }
 function rebuildTargets(){
@@ -367,6 +383,45 @@ async function loadDiag(){ try{ const d=await api('/lighting/api/diagnostics');
   diagOut.textContent=JSON.stringify(d,null,2); }catch(e){ diagOut.textContent=e.message; } }
 
 // -- tabs -----------------------------------------------------------------------------------
+// -- live hardware mode --------------------------------------------------------------
+let fxDevices=[], fxCaps={}, ownerId='studio-'+Math.random().toString(36).slice(2,8);
+async function loadFxDevices(){
+  try{ const d=await api('/devices/api');
+    fxDevices=d.devices.filter(x=>x.device_type==='esp32');
+    fxDevice.innerHTML=fxDevices.map(x=>`<option value="${x.id}">${x.name}${x.mode==='simulated'?' (sim)':''}</option>`).join('');
+  }catch(e){} }
+async function execTargetChange(){
+  const live = execTarget.value!=='sim';
+  fxDevice.classList.toggle('hidden',!live);
+  claimBtn.classList.toggle('hidden',!live);
+  if(!live){ liveStatus.textContent=''; return; }
+  if(!fxDevices.length){ liveStatus.textContent='no ESP32 controllers registered — add one in Device Manager'; return; }
+  try{ const c=await api('/esp32/api/'+fxDevice.value+'/capabilities');
+    fxCaps=c;
+    liveStatus.innerHTML=`controller: fw ${c.firmware} · api ${c.api_version} · effects: ${c.effects.join(', ')}`+
+      (c.simulated?' · <b>SIMULATED</b>':'');
+    // disable unsupported effects in the designer — never substitute
+    const un=Object.keys(EFFECTS).filter(k=>!c.effects.includes(k)&&k!=='off');
+    [...fx_sel.options].forEach(o=>{o.disabled=un.includes(o.value);});
+  }catch(e){ liveStatus.textContent='controller unreachable: '+e.message; } }
+async function claimOwner(){
+  try{ const d=await post('/esp32/api/'+fxDevice.value+'/lease/claim',{owner:ownerId});
+    toast('Controller claimed — lease renews every '+d.renew_interval_s+'s'); }
+  catch(e){ toast('Claim failed: '+e.message,'err'); } }
+async function livePlay(payload){
+  // maps a Lighting Lab effect onto the controller's first mapped output
+  try{ const cfg=await api('/esp32/api/'+fxDevice.value+'/config');
+    const zm=(cfg.zone_map||[])[0]; if(!zm){ toast('no zone mapped to an output','err'); return; }
+    await post('/esp32/api/'+fxDevice.value+'/play',{owner:ownerId,
+      effect_type:payload.effect_type, lease_ms:30000,
+      target:{output_id:zm.output_id,start:zm.start,end:zm.end},params:payload.params});
+    liveStatus.textContent+=' · cmd accepted';
+  }catch(e){ toast('Live play failed: '+e.message,'err'); } }
+window.addEventListener('beforeunload',()=>{
+  if(execTarget.value!=='sim'&&fxDevice.value)
+    navigator.sendBeacon('/esp32/api/'+fxDevice.value+'/lease/release',
+      JSON.stringify({owner:ownerId})); });
+
 document.querySelectorAll('#ltabs .tab').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#ltabs .tab').forEach(t=>t.classList.toggle('active',t===b));
   document.querySelectorAll('.tabpage').forEach(p=>p.classList.add('hidden'));

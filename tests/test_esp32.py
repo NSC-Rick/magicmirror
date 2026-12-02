@@ -1,6 +1,5 @@
 """Sprint 3 — ESP32 device registry, contract, config validation,
 safety and simulator parity."""
-import uuid
 
 from studio.extensions import db as studio_db
 from studio.models import Device
@@ -133,3 +132,59 @@ def test_restart_safe_state(client):
         if False else None  # singleton check via state instead
     st = client.get(f"/esp32/api/{did}/state").get_json()["data"]
     assert st["all_off"] is True
+
+
+def test_fx_detail_page(client):
+    did = _esp32(client)
+    r = client.get(f"/devices/{did}/fx")
+    assert r.status_code == 200
+    sim = client.get("/devices/api").get_json()["data"]["devices"]
+    rt = [d for d in sim if d["device_type"] == "runtime"][0]
+    assert client.get(f"/devices/{rt['id']}/fx").status_code == 404
+
+
+def test_checklist_persistence(client):
+    did = _esp32(client)
+    d = client.get(f"/esp32/api/{did}/checklist").get_json()["data"]
+    assert "stage_a" in d["steps"] and "firmware_built" in d["steps"]["stage_a"]
+    r = client.put(f"/esp32/api/{did}/checklist",
+                   json={"results": {"firmware_built": "pass",
+                                     "all_off_verified": "pending"}})
+    assert r.status_code == 200
+    d = client.get(f"/esp32/api/{did}/checklist").get_json()["data"]
+    assert d["checklist"]["firmware_built"] == "pass"
+    r = client.put(f"/esp32/api/{did}/checklist",
+                   json={"results": {"bogus_step": "pass"}})
+    assert r.status_code == 400
+
+
+def test_lease_claim_release_conflict(client):
+    did = _esp32(client)
+    r = client.post(f"/esp32/api/{did}/lease/claim",
+                    json={"owner": "sess-A"})
+    assert r.status_code == 200
+    r = client.post(f"/esp32/api/{did}/lease/claim",
+                    json={"owner": "sess-B"})
+    assert r.status_code == 409     # competing session rejected
+    r = client.post(f"/esp32/api/{did}/lease/release",
+                    json={"owner": "sess-B"})
+    assert r.get_json()["data"]["released"] is False
+    r = client.post(f"/esp32/api/{did}/lease/release",
+                    json={"owner": "sess-A"})
+    assert r.get_json()["data"]["released"] is True
+    st = client.get(f"/esp32/api/{did}/lease/status").get_json()["data"]
+    assert st["owner"] is None
+
+
+def test_alloff_clears_lease_tracking(client):
+    did = _esp32(client)
+    client.post(f"/esp32/api/{did}/lease/claim", json={"owner": "s"})
+    client.post(f"/esp32/api/{did}/config", json={
+        "outputs": [{"id": "o", "gpio": 18, "pixels": 10}], "zone_map": []})
+    client.post(f"/esp32/api/{did}/play",
+                json={"effect_type": "solid", "target": {"output_id": "o"},
+                      "params": {"color": "#FFF"}})
+    client.post(f"/esp32/api/{did}/alloff")
+    from studio.services.esp32_client import lease_manager
+    assert lease_manager._owners[did]["effects"] == {}
+    client.post(f"/esp32/api/{did}/lease/release", json={"owner": "s"})

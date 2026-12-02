@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from flask import Blueprint, jsonify, render_template, request
 
 from ..extensions import db
-from ..models import Device
+from ..models import Device, LightingZone
 from ..services.adapter import get_adapter, drop_simulator
 from ..services.device_client import DeviceError
 from ..services.events import log_event
@@ -20,6 +20,17 @@ bp = Blueprint("devices", __name__)
 def list_page():
     devices = Device.query.order_by(Device.name).all()
     return render_template("devices.html", devices=devices)
+
+
+@bp.route("/<device_id>/fx")
+def fx_detail(device_id):
+    device = db.session.get(Device, device_id)
+    if not device or device.device_type != "esp32":
+        return "not an ESP32 device", 404
+    zones = LightingZone.query.filter_by(enabled=True).all()
+    return render_template("esp32_detail.html", d=device,
+                           zones=[z.to_dict() for z in zones],
+                           device_id=device_id)
 
 
 @bp.route("/<device_id>/display")

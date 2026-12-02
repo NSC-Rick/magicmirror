@@ -20,8 +20,9 @@ Responses are the shared ok/err envelope; ack != physical execution —
 `accepted` is distinct from effect state reported by /state."""
 import requests
 
+
 from shared import constants as C
-from shared.schemas import ok, err
+from shared.schemas import ok
 
 
 class Esp32Error(Exception):
@@ -318,6 +319,85 @@ class SimulatedEsp32:
         self.boot_count += 1
         self._ack("restart")
         return ok({"restarting": True, "simulated": True})
+
+
+class LeaseManager:
+    """Studio-side command ownership + lease renewal.
+
+    The firmware/sim lease is keyed on last-command time: ANY contract
+    command renews every active effect's lease. So renewal = a periodic
+    lightweight re-play of the session's active effects (which also
+    re-asserts ownership). Rules:
+    - one Studio owner session per device (409 on competing claim)
+    - renewals never fire while blackout/all_off is latched and never
+      restart an effect — they only re-assert already-active entries
+    - release() stops renewal; the controller's own lease then expires
+      naturally => safe shutdown on session loss.
+    A future Pi Runtime owner uses the same class — Studio is not
+    required for autonomous operation.
+    """
+    def __init__(self):
+        self._owners = {}          # device_id -> {"owner","effects","until"}
+        import threading
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def claim(self, device, owner_id):
+        with self._lock:
+            cur = self._owners.get(device.id)
+            if cur and cur["owner"] != owner_id:
+                return False
+            self._owners[device.id] = {"owner": owner_id, "effects": {},
+                                       "device": device}
+            return True
+
+    def release(self, device_id, owner_id):
+        with self._lock:
+            cur = self._owners.get(device_id)
+            if cur and cur["owner"] == owner_id:
+                del self._owners[device_id]
+                return True
+            return False
+
+    def track(self, device_id, owner_id, effect_entry):
+        with self._lock:
+            cur = self._owners.get(device_id)
+            if cur and cur["owner"] == owner_id:
+                cur["effects"][effect_entry.get("uid")] = effect_entry
+
+    def untrack(self, device_id):
+        with self._lock:
+            cur = self._owners.get(device_id)
+            if cur:
+                cur["effects"] = {}
+
+    def owner_of(self, device_id):
+        cur = self._owners.get(device_id)
+        return cur["owner"] if cur else None
+
+    def _loop(self):
+        import time
+        while not self._stop.wait(10):   # renew well under the 30 s lease
+            with self._lock:
+                owners = list(self._owners.values())
+            for o in owners:
+                try:
+                    ctrl = get_esp32(o["device"])
+                    st = ctrl.state().get("data", {})
+                    if st.get("all_off"):      # blackout latched: stop
+                        with self._lock:       # renewing; never re-light
+                            o["effects"] = {}
+                        continue
+                    for fx in list(o["effects"].values()):
+                        ctrl.play_effect(fx["effect_type"], fx["target"],
+                                         fx["params"], fx["lease_ms"])
+                except Exception:
+                    pass                        # next tick retries
+
+
+lease_manager = LeaseManager()
 
 
 _sim_esp32 = {}

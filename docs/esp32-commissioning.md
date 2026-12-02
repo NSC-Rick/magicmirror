@@ -72,3 +72,29 @@ PSU +5V/12V ──────────────────────�
 | Reversed strip | `zone_map.reversed` or re-map start/end |
 | Flicker/brownouts | undersized PSU, missing common ground/level shifter |
 | Config `failed` | controller rejected it — last good config untouched |
+
+## Studio UI flow (v0.3.1)
+
+- **Device Manager → + Add Device → FX Controller (ESP32)** — physical or
+  simulated; port defaults to 80. Row shows `esp32` type + commissioning
+  status.
+- **Test** column runs `/esp32/api/<id>/test-connection` → commissioned
+  on API-major match (`incompatible` on mismatch — update firmware).
+- **Manage** opens the FX detail page: Overview (identity/diagnostics/
+  All Off), Lighting Outputs (fixed pin set 18/19/23/27), Zone Mapping
+  (with shared-pixel flags), Diagnostics, Commissioning checklist
+  (Stage A/B, pass/fail/pending — persisted, never auto-passed).
+- **Lighting Lab → execution target** — Simulation only (default) |
+  Live hardware | Sim + live. Pick the controller, **Claim control**
+  (lease: Studio re-asserts every ~10 s; release on tab close or
+  `lease/release`; contested claims return 409). Unsupported effects
+  are disabled in the designer from advertised caps — never substituted.
+
+## Lease & ownership
+
+`lease_ms` (default 30 s) is the controller's fail-safe: if no contract
+command arrives within it, active effects self-terminate. Studio renews
+by re-asserting active effects while you hold a claim — losing the
+session (tab close, Studio stop, network failure) lets the lease expire
+naturally → safe stop. `All Off` clears tracking and always takes
+precedence. The same LeaseManager serves a future Pi Runtime owner.

@@ -9,27 +9,34 @@
 
 <div class="card">
   <table class="tbl"><thead><tr>
-    <th>Name</th><th>Mode</th><th>Address</th><th>Hardware</th>
-    <th>Runtime</th><th>Status</th><th>Last seen</th><th>Actions</th>
+    <th>Name</th><th>Type</th><th>Mode</th><th>Address</th><th>Hardware</th>
+    <th>Firmware/Runtime</th><th>Status</th><th>Last seen</th><th>Actions</th>
   </tr></thead><tbody>
     {% for d in devices %}
     <tr>
-      <td>{{ d.name }}</td>
+      <td>{{ d.name }}
+        {% if d.device_type == 'esp32' %}<br><span class="dim">{{ d.commissioning_status }}</span>{% endif %}</td>
+      <td><span class="badge {{ 'violet' if d.device_type == 'esp32' else '' }}">{{ d.device_type or 'runtime' }}</span></td>
       <td><span class="badge {{ 'warn' if d.mode == 'simulated' else 'cyan' }}">{{ d.mode }}</span></td>
       <td class="mono">{{ (d.host ~ ':' ~ d.port) if d.host else '—' }}</td>
-      <td class="dim">{{ d.hardware_description or '—' }}</td>
-      <td class="mono">{{ d.runtime_version or '—' }}</td>
-      <td><span class="badge {{ 'ok' if d.status == 'online' else ('err' if d.status == 'offline' else '') }}">{{ d.status }}</span></td>
+      <td class="dim">{{ d.hardware_platform or d.hardware_description or '—' }}</td>
+      <td class="mono">{{ d.firmware_version or d.runtime_version or '—' }}</td>
+      <td><span class="badge {{ 'ok' if d.status == 'online' else ('err' if d.status in ('offline','incompatible') else '') }}">{{ d.status }}</span></td>
       <td class="dim">{{ d.last_seen_at or '—' }}</td>
       <td><div class="btn-row">
+        {% if d.device_type == 'esp32' %}
+        <button class="btn sm" onclick="testFx('{{ d.id }}')">Test</button>
+        <a class="btn sm cyan" href="/devices/{{ d.id }}/fx">Manage</a>
+        {% else %}
         <button class="btn sm" onclick="test('{{ d.id }}')">Test</button>
         <a class="btn sm cyan" href="/devices/{{ d.id }}/display">Display</a>
+        {% endif %}
         <button class="btn sm" onclick="diag('{{ d.id }}')">Diag</button>
         <button class="btn sm danger" onclick="del('{{ d.id }}')">×</button>
       </div></td>
     </tr>
     {% else %}
-    <tr><td colspan="8"><div class="empty">No devices registered.</div></td></tr>
+    <tr><td colspan="9"><div class="empty">No devices registered.</div></td></tr>
     {% endfor %}
   </tbody></table>
 </div>
@@ -39,13 +46,21 @@
     <h3>Add Device</h3>
     <label>Name</label><input type="text" id="nd_name" placeholder="Living Room Mirror">
     <div class="form-row">
+      <div><label>Device type</label>
+        <select id="nd_type" onchange="ndTypeChange()">
+          <option value="runtime">Mirror Runtime (Raspberry Pi)</option>
+          <option value="esp32">FX Controller (ESP32)</option>
+        </select></div>
       <div><label>Mode</label>
         <select id="nd_mode" onchange="nd_host.disabled = this.value !== 'live'">
-          <option value="live">Live (Raspberry Pi)</option>
+          <option value="live">Physical hardware</option>
           <option value="simulated">Simulated</option>
         </select></div>
+    </div>
+    <div class="form-row" id="nd_orient_row">
       <div><label>Orientation</label>
         <select id="nd_orient"><option>landscape</option><option>portrait</option></select></div>
+      <div></div>
     </div>
     <div class="form-row">
       <div><label>Host / IP</label><input type="text" id="nd_host" placeholder="192.168.1.50"></div>
@@ -65,16 +80,36 @@
 
 {% block scripts %}
 <script>
+function ndTypeChange() {
+  const fx = nd_type.value === 'esp32';
+  nd_orient_row.style.display = fx ? 'none' : '';
+  nd_port.value = fx ? 80 : 8080;
+}
 async function create() {
   try {
-    const r = await post('/devices/api', {
-      name: nd_name.value, mode: nd_mode.value, host: nd_host.value,
-      port: parseInt(nd_port.value) || 8080, api_token: nd_token.value,
-      hardware_description: nd_hw.value, orientation: nd_orient.value,
-    });
-    toast('Device added' + (r.device.api_token ? ' — token: ' + r.device.api_token : ''));
+    if (nd_type.value === 'esp32') {
+      const r = await post('/esp32/api/register', {
+        name: nd_name.value, host: nd_host.value,
+        port: parseInt(nd_port.value) || 80, api_token: nd_token.value,
+        simulated: nd_mode.value === 'simulated',
+        hardware_platform: 'esp32-wroom-32', notes: nd_hw.value});
+      toast('ESP32 registered — run Test Connection to commission');
+    } else {
+      const r = await post('/devices/api', {
+        name: nd_name.value, mode: nd_mode.value, host: nd_host.value,
+        port: parseInt(nd_port.value) || 8080, api_token: nd_token.value,
+        hardware_description: nd_hw.value, orientation: nd_orient.value});
+      toast('Device added' + (r.device.api_token ? ' — token: ' + r.device.api_token : ''));
+    }
     setTimeout(() => location.reload(), 1500);
   } catch (e) { toast(e.message, 'err'); }
+}
+async function testFx(id) {
+  try { const r = await post('/esp32/api/' + id + '/test-connection');
+    toast(r.data.compatible ? 'Connected — compatible, commissioned'
+                            : 'Connected but API INCOMPATIBLE'); }
+  catch (e) { toast('Connection failed: ' + e.message, 'err'); }
+  setTimeout(() => location.reload(), 900);
 }
 async function test(id) {
   try { await post('/devices/api/' + id + '/test'); toast('Connection OK'); }

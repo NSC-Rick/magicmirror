@@ -198,6 +198,13 @@ def api_play(did):
     resp, code = _call(lambda: get_esp32(d).play_effect(
         p["effect_type"], p.get("target", {}), p.get("params"),
         p.get("lease_ms", 30000)))
+    if code is None:
+        from ..services.esp32_client import lease_manager
+        owner = lease_manager.owner_of(did)
+        if owner:
+            lease_manager.track(
+                did, owner, {**resp.get_json()["data"]["effect"],
+                             "target": p.get("target", {})})
     return resp, code or 200
 
 
@@ -217,6 +224,9 @@ def api_alloff(did):
     if not d:
         return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
     resp, code = _call(lambda: get_esp32(d).all_off())
+    if code is None:
+        from ..services.esp32_client import lease_manager
+        lease_manager.untrack(did)   # All Off clears renewal state too
     return resp, code or 200
 
 
@@ -236,6 +246,85 @@ def api_hwtest(did):
         pattern, output_id=p.get("output_id"), pixel=p.get("pixel"),
         gpio=p.get("gpio"), brightness=p.get("brightness", 10)))
     return resp, code or 200
+
+
+# -- commissioning checklist (owner-recorded; never auto-passed) ---------------
+
+COMMISSIONING_STEPS = {
+    "stage_a": [
+        "firmware_built", "firmware_flashed", "wifi_connected",
+        "device_registered", "auth_verified", "identity_retrieved",
+        "capabilities_retrieved", "diagnostics_verified",
+        "indicator_tested", "reboot_recovery_verified",
+    ],
+    "stage_b": [
+        "power_wiring_verified", "output_configured",
+        "rgb_channels_verified", "pixel_count_verified",
+        "strip_direction_verified", "zone_mapping_verified",
+        "first_effect_executed", "all_off_verified",
+        "failsafe_verified", "config_persistence_verified",
+    ],
+}
+
+
+@bp.route("/api/<did>/checklist", methods=["GET", "PUT"])
+def api_checklist(did):
+    d = _device(did)
+    if not d:
+        return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
+    if request.method == "GET":
+        return jsonify(ok({"checklist": d.checklist_dict,
+                           "steps": COMMISSIONING_STEPS}))
+    p = request.get_json(force=True, silent=True) or {}
+    state = d.checklist_dict
+    for key, result in (p.get("results") or {}).items():
+        all_steps = COMMISSIONING_STEPS["stage_a"] + \
+            COMMISSIONING_STEPS["stage_b"]
+        if key not in all_steps:
+            return jsonify(err(C.ERR_VALIDATION,
+                               f"unknown step '{key}'")), 400
+        if result not in ("pass", "fail", "pending"):
+            return jsonify(err(C.ERR_VALIDATION,
+                               "result must be pass|fail|pending")), 400
+        state[key] = result
+    d.checklist_dict = state
+    db.session.commit()
+    return jsonify(ok({"checklist": state}))
+
+
+# -- lease + ownership ------------------------------------------------------------
+
+@bp.route("/api/<did>/lease/claim", methods=["POST"])
+def api_lease_claim(did):
+    d = _device(did)
+    if not d:
+        return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
+    p = request.get_json(force=True, silent=True) or {}
+    owner = p.get("owner") or "studio-session"
+    from ..services.esp32_client import lease_manager
+    if not lease_manager.claim(d, owner):
+        return jsonify(err(
+            C.ERR_CONFLICT,
+            f"controller owned by '{lease_manager.owner_of(did)}'")), 409
+    return jsonify(ok({"owner": owner, "renew_interval_s": 10,
+                       "lease_ms": 30000}))
+
+
+@bp.route("/api/<did>/lease/release", methods=["POST"])
+def api_lease_release(did):
+    d = _device(did)
+    if not d:
+        return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
+    p = request.get_json(force=True, silent=True) or {}
+    from ..services.esp32_client import lease_manager
+    released = lease_manager.release(did, p.get("owner") or "studio-session")
+    return jsonify(ok({"released": released}))
+
+
+@bp.route("/api/<did>/lease/status")
+def api_lease_status(did):
+    from ..services.esp32_client import lease_manager
+    return jsonify(ok({"owner": lease_manager.owner_of(did)}))
 
 
 @bp.route("/api/<did>/restart", methods=["POST"])

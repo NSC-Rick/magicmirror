@@ -134,6 +134,16 @@ static void apiCapabilities() {
   for (auto s : {"identity","capabilities","status","diagnostics","config",
                  "state","effects/play","effects/stop","alloff","test",
                  "restart"}) ops.add(s);
+  // honestly advertised hardware surface — FastLED pins are compile-time
+  JsonArray pins = d["pins"].to<JsonArray>();
+  for (auto p : {18, 19, 23, 27}) pins.add(p);
+  JsonArray chips = d["chipsets"].to<JsonArray>();
+  for (auto s : {"ws2812b", "ws2811", "ws2815"}) chips.add(s);
+  JsonArray orders = d["color_orders"].to<JsonArray>();
+  orders.add("GRB");          // baseline build applies GRB only
+  JsonArray tests = d["test_patterns"].to<JsonArray>();
+  for (auto s : {"all_off","all_on","red","green","blue","first_last"})
+    tests.add(s);
   sendOk(d);
 }
 static void apiStatus() {
@@ -192,16 +202,17 @@ static void apiApplyConfig() {
   allOff();
   for (int i = 0; i < outCount; i++) FastLED[i].releaseLeds();
   outCount = 0; FastLED.clear();
-  for (int i = 0; i < n; i++) {
-    outputs[i] = next[i];
-    // FastLED runtime addLeds — GRB assumed for baseline (order in map)
-    FastLED.addLeds<WS2812B, /*dynamic pin set below*/ 0>(nullptr, 0);
-  }
-  // NOTE: FastLED pins are compile-time; runtime pin switching requires a
+  for (int i = 0; i < n; i++) outputs[i] = next[i];
+  // FastLED pins are compile-time; runtime pin switching requires a
   // pin-plumbing layer (see README §known limitations). Baseline maps
-  // outputs[i].gpio through a small fixed pin table:
+  // outputs[i] onto the fixed pin table, rejecting unmapped slots:
   static const uint8_t PINS[MAX_OUTPUTS] = {OUTPUT_PINS_INIT};
   for (int i = 0; i < n; i++) {
+    if (outputs[i].gpio != PINS[i]) {
+      sendErr("validation_error",
+              String("output ") + i + " must use GPIO" + PINS[i]);
+      return;
+    }
     switch (PINS[i]) {
       case 18: FastLED.addLeds<WS2812B,18,GRB>(leds+outOffset(i), outputs[i].pixels); break;
       case 19: FastLED.addLeds<WS2812B,19,GRB>(leds+outOffset(i), outputs[i].pixels); break;
@@ -211,7 +222,10 @@ static void apiApplyConfig() {
   }
   outCount = n; configRev++;
   prefs.begin("mmfx", false);
-  prefs.putUInt("rev", configRev); prefs.end();
+  prefs.putUInt("rev", configRev);
+  String blob; serializeJson(body, blob);
+  prefs.putString("cfg", blob);          // persist full desired config
+  prefs.end();
   lastCommand = "apply_config";
   JsonDocument d; d["applied"] = true; d["revision"] = configRev; sendOk(d);
 }
@@ -278,12 +292,20 @@ static void apiTest() {
     CRGB c = pat == "red" ? CRGB(25,0,0) : pat == "green" ? CRGB(0,25,0)
                                                         : CRGB(0,0,25);
     fill_solid(leds, MAX_PIXELS, c); allOffLatched = false; FastLED.show(); }
-  else if (pat == "chase") { /* transient diagnostic sweep */ }
   else if (pat == "first_last") {
     if (outCount) { int o = outputIdx(outputs[0].id);
       leds[outOffset(o)] = CRGB(0,25,0);
       leds[outOffset(o)+outputs[o].pixels-1] = CRGB(25,0,0);
       allOffLatched = false; FastLED.show(); } }
+  else if (pat == "pixel") {
+    int o = outputIdx(body["output_id"] | "");
+    int px = body["pixel"] | 0;
+    if (o < 0 || px >= outputs[o].pixels) {
+      sendErr("validation_error", "bad output/pixel"); return; }
+    leds[outOffset(o)+px] = CRGB(0,25,25); allOffLatched=false; FastLED.show(); }
+  else {   // honest stubs — never ack what isn't implemented
+    sendErr("unsupported", "test pattern not implemented: " + pat);
+    return; }
   JsonDocument d; d["accepted"] = true; d["pattern"] = pat; sendOk(d);
 }
 static void apiRestart() {
@@ -300,7 +322,26 @@ void setup() {
   Serial.begin(115200);
   RESET = "power_on";
   fill_solid(leds, MAX_PIXELS, CRGB::Black);
-  prefs.begin("mmfx", true); configRev = prefs.getUInt("rev", 0); prefs.end();
+  prefs.begin("mmfx", true); configRev = prefs.getUInt("rev", 0);
+  String saved = prefs.getString("cfg", ""); prefs.end();
+  if (saved.length()) {                 // restore last valid config
+    JsonDocument cfg;
+    if (!deserializeJson(cfg, saved)) {  // corrupt -> ignore, stay dark
+      JsonArray arr = cfg["outputs"].as<JsonArray>();
+      int i = 0; uint16_t total = 0;
+      for (JsonObject o : arr) {
+        if (i >= MAX_OUTPUTS) break;
+        Output& t = outputs[i];
+        t.id = o["id"] | String("out") + i; t.gpio = o["gpio"] | 255;
+        t.chipset = o["chipset"] | "ws2812b";
+        t.pixels = o["pixels"] | 0; t.colorOrder = o["color_order"] | "GRB";
+        t.reversed = o["reversed"] | false;
+        t.maxBri = o["max_brightness"] | 40;
+        total += t.pixels; i++;
+      }
+      if (total <= MAX_PIXELS) outCount = i;
+    }
+  }
   pinMode(LED_BUILTIN, OUTPUT); digitalWrite(LED_BUILTIN, LOW);
   WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID, WIFI_PASS);
   Serial.printf("connecting %s", WIFI_SSID);
