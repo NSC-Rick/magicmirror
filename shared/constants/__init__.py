@@ -512,3 +512,187 @@ APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
 VERSION = "0.2.1"
+
+
+# ---------------------------------------------------------------------------
+# Lighting Lab — shared contract (Studio <-> future controller/firmware)
+#
+# Effect definitions are declarative so an ESP32 build can execute the same
+# parameter schema without browser-specific code. Units/ranges are fixed:
+#   brightness  0-100 (percent; global/per-zone caps still apply)
+#   speed       0.1-10 (multiplier; 1.0 = nominal effect rate)
+#   density     0-100 (percent of pixels active for scatter effects)
+#   duration_ms, transition_ms  milliseconds (0 = use effect default)
+#   trail_length  integer pixels
+#   color       #RRGGBB hex; palette = list of hex strings
+#   direction   cw | ccw | in | out | up | down | forward | reverse
+#   seed        int; same seed reproduces the same scatter pattern
+# ---------------------------------------------------------------------------
+
+LIGHTING_API_VERSION = "1.0"
+
+LIGHTING_ZONE_LAYOUTS = ["perimeter", "scatter", "linear", "grid"]
+LIGHTING_COLOR_MODES = ["rgb", "rgbw", "mono"]
+LIGHTING_DIRECTIONS = ["cw", "ccw", "in", "out", "up", "down",
+                       "forward", "reverse"]
+LIGHTING_COMPLETION = ["hold", "blackout", "stop"]
+
+_LIGHT_PARAM_DEFS = {
+    "color":        {"type": "color", "default": "#FFFFFF", "label": "Color"},
+    "color2":       {"type": "color", "default": "#000000", "label": "Color 2"},
+    "brightness":   {"type": "number", "min": 0, "max": 100, "default": 80,
+                     "unit": "%", "label": "Brightness"},
+    "speed":        {"type": "number", "min": 0.1, "max": 10, "default": 1.0,
+                     "unit": "x", "step": 0.1, "label": "Speed"},
+    "density":      {"type": "number", "min": 0, "max": 100, "default": 40,
+                     "unit": "%", "label": "Density"},
+    "duration_ms":  {"type": "number", "min": 0, "max": 600000, "default": 0,
+                     "unit": "ms", "step": 100, "label": "Duration"},
+    "transition_ms": {"type": "number", "min": 0, "max": 30000, "default": 0,
+                      "unit": "ms", "step": 50, "label": "Transition"},
+    "trail_length": {"type": "number", "min": 1, "max": 512, "default": 6,
+                     "unit": "px", "label": "Trail length"},
+    "direction":    {"type": "select", "options": LIGHTING_DIRECTIONS,
+                     "default": "cw", "label": "Direction"},
+    "palette":      {"type": "palette", "default": ["#FFFFFF"],
+                     "label": "Palette"},
+    "seed":         {"type": "number", "min": 0, "max": 999999, "default": 0,
+                     "unit": "", "label": "Random seed"},
+    "period_ms":    {"type": "number", "min": 50, "max": 60000, "default": 2000,
+                     "unit": "ms", "step": 50, "label": "Period"},
+}
+
+
+def _ep(*keys):
+    return [{"key": k, **_LIGHT_PARAM_DEFS[k]} for k in keys]
+
+
+# needs_pixels: True requires an individually addressable zone; effects
+# marked False degrade gracefully to a group-controlled zone (e.g.
+# brightness-only twinkle). Studio validation refuses needs_pixels
+# effects on non-addressable zones rather than silently substituting.
+LIGHTING_EFFECTS = {
+    # -- basic -------------------------------------------------------------
+    "off":              {"label": "Off", "group": "basic",
+                         "needs_pixels": False, "params": []},
+    "solid":            {"label": "Solid", "group": "basic",
+                         "needs_pixels": False,
+                         "params": _ep("color", "brightness")},
+    "fade_in":          {"label": "Fade In", "group": "basic",
+                         "needs_pixels": False,
+                         "params": _ep("color", "brightness", "duration_ms")},
+    "fade_out":         {"label": "Fade Out", "group": "basic",
+                         "needs_pixels": False,
+                         "params": _ep("brightness", "duration_ms")},
+    "color_transition": {"label": "Color Transition", "group": "basic",
+                         "needs_pixels": False,
+                         "params": _ep("color", "color2", "brightness",
+                                       "duration_ms")},
+    "breathing":        {"label": "Breathing", "group": "basic",
+                         "needs_pixels": False,
+                         "params": _ep("color", "brightness", "period_ms")},
+    "pulse":            {"label": "Pulse", "group": "basic",
+                         "needs_pixels": False,
+                         "params": _ep("color", "color2", "brightness",
+                                       "period_ms")},
+    # -- magical -----------------------------------------------------------
+    "twinkle":          {"label": "Random Twinkle", "group": "magical",
+                         "needs_pixels": False,
+                         "params": _ep("color", "brightness", "density",
+                                       "speed", "seed")},
+    "sparkle":          {"label": "Gentle Sparkle", "group": "magical",
+                         "needs_pixels": False,
+                         "params": _ep("color", "brightness", "density",
+                                       "speed", "seed")},
+    "sparkle_burst":    {"label": "Sparkle Burst", "group": "magical",
+                         "needs_pixels": False,
+                         "params": _ep("color", "brightness", "density",
+                                       "duration_ms", "seed")},
+    "shimmer":          {"label": "Magical Shimmer", "group": "magical",
+                         "needs_pixels": True,
+                         "params": _ep("color", "brightness", "speed", "seed")},
+    "energy_buildup":   {"label": "Energy Buildup", "group": "magical",
+                         "needs_pixels": True,
+                         "params": _ep("color", "brightness", "duration_ms")},
+    "energy_release":   {"label": "Energy Release", "group": "magical",
+                         "needs_pixels": True,
+                         "params": _ep("color", "brightness", "duration_ms")},
+    # -- directional ---------------------------------------------------------
+    "chase":            {"label": "Traveling Chase", "group": "directional",
+                         "needs_pixels": True,
+                         "params": _ep("color", "color2", "brightness", "speed",
+                                       "direction", "trail_length")},
+    "comet":            {"label": "Comet Trail", "group": "directional",
+                         "needs_pixels": True,
+                         "params": _ep("color", "brightness", "speed",
+                                       "direction", "trail_length")},
+    "sequential":       {"label": "Sequential Illumination",
+                         "group": "directional", "needs_pixels": True,
+                         "params": _ep("color", "brightness", "speed",
+                                       "direction")},
+    "converge":         {"label": "Bidirectional Converge",
+                         "group": "directional", "needs_pixels": True,
+                         "params": _ep("color", "brightness", "speed")},
+    "diverge":          {"label": "Bidirectional Diverge",
+                         "group": "directional", "needs_pixels": True,
+                         "params": _ep("color", "brightness", "speed")},
+    "vertical_scan":    {"label": "Vertical Scan", "group": "directional",
+                         "needs_pixels": True,
+                         "params": _ep("color", "brightness", "speed",
+                                       "direction")},
+    "rotate":           {"label": "Rotating Perimeter", "group": "directional",
+                         "needs_pixels": True,
+                         "params": _ep("color", "color2", "brightness",
+                                       "speed")},
+    # -- color -----------------------------------------------------------------
+    "gradient":         {"label": "Color Gradient", "group": "color",
+                         "needs_pixels": True,
+                         "params": _ep("color", "color2", "brightness",
+                                       "direction")},
+    "alternating":      {"label": "Alternating Colors", "group": "color",
+                         "needs_pixels": True,
+                         "params": _ep("color", "color2", "brightness",
+                                       "speed")},
+    "palette_cycle":    {"label": "Palette Cycling", "group": "color",
+                         "needs_pixels": False,
+                         "params": _ep("palette", "brightness", "speed",
+                                       "transition_ms")},
+    "multicolor_sparkle": {"label": "Multicolor Sparkle", "group": "color",
+                           "needs_pixels": True,
+                           "params": _ep("palette", "brightness", "density",
+                                         "speed", "seed")},
+}
+
+LIGHTING_EFFECT_GROUPS = [
+    {"id": "basic", "label": "Basic"},
+    {"id": "magical", "label": "Magical"},
+    {"id": "directional", "label": "Directional"},
+    {"id": "color", "label": "Color"},
+]
+
+# High-level controller operations (typed contract v1.0 — the same ops a
+# future ESP32 bridge executes; Lighting Lab never sends raw pixel frames
+# over the wire in steady state).
+LIGHTING_CONTROLLER_OPS = [
+    "status", "capabilities", "configure_zones", "load_preset", "load_scene",
+    "play_preset", "play_scene", "stop_effect", "stop_scene",
+    "set_brightness", "set_color", "blackout_zone", "blackout_all",
+    "active_state",
+]
+
+# Safety defaults — hard ceilings the controller enforces regardless of
+# effect params.
+LIGHTING_GLOBAL_MAX_BRIGHTNESS = 100
+LIGHTING_MAX_FLASH_HZ = 10.0
+
+
+def lighting_effect(effect_id):
+    """Effect definition dict or None."""
+    return LIGHTING_EFFECTS.get(effect_id)
+
+
+def lighting_effect_param_defaults(effect_id):
+    eff = LIGHTING_EFFECTS.get(effect_id)
+    if not eff:
+        return {}
+    return {p["key"]: p["default"] for p in eff["params"]}

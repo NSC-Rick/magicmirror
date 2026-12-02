@@ -4,6 +4,8 @@ from .device import Device
 from .experience import Experience, ExperienceStep
 from .character_response import CharacterResponse
 from .event_log import EventLog
+from .lighting import (LightingZone, LightingSegment, LightingPreset,
+                       LightingScene, CharacterLightingProfile)
 
 __all__ = [
     "Character",
@@ -13,4 +15,9 @@ __all__ = [
     "ExperienceStep",
     "CharacterResponse",
     "EventLog",
+    "LightingZone",
+    "LightingSegment",
+    "LightingPreset",
+    "LightingScene",
+    "CharacterLightingProfile",
 ]

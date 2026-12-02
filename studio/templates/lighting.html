@@ -1,0 +1,378 @@
+{% extends "base.html" %}
+{% block title %}Lighting Lab — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h2>Lighting Lab <span class="badge warn" style="font-size:11px">SIMULATED — no hardware required</span></h2>
+  <div class="desc">Design, simulate and manage lighting effects — Phase 1 software environment</div>
+</div>
+
+<div class="tabs" id="ltabs">
+  <button class="tab active" data-tab="preview">Live Preview</button>
+  <button class="tab" data-tab="zones">Zone Configuration</button>
+  <button class="tab" data-tab="effects">Effect Designer</button>
+  <button class="tab" data-tab="presets">Preset Library</button>
+  <button class="tab" data-tab="scenes">Scene Builder</button>
+  <button class="tab" data-tab="profiles">Character Profiles</button>
+  <button class="tab" data-tab="diag">Diagnostics</button>
+</div>
+
+<div class="tabpage" id="tab-preview">
+  <div class="card sim-card">
+    <div class="flex-between">
+      <div class="btn-row">
+        <button class="btn sm danger" onclick="simBlackout()">⏻ Blackout</button>
+        <button class="btn sm" onclick="simStop()">■ Stop</button>
+        <button class="btn sm" id="pauseBtn" onclick="simPause()">⏸ Pause</button>
+        <button class="btn sm" onclick="simReset()">↺ Reset</button>
+      </div>
+      <div class="dim" id="simStatus">idle</div>
+    </div>
+    <canvas id="simCanvas" width="440" height="560"></canvas>
+    <div class="dim" style="font-size:11px">Portrait mirror · perimeter ring + behind-glass scatter · wall glow · click an LED/segment chip to inspect</div>
+    <div class="btn-row mt" id="segChips"></div>
+  </div>
+</div>
+
+<div class="tabpage hidden" id="tab-zones"><div class="card" id="zoneCards">Loading…</div>
+  <div class="card mt"><h4>Virtual segments</h4><div id="segList" class="dim">—</div>
+    <div class="form-row mt">
+      <div><label>Name</label><input id="ns_name" type="text" placeholder="e.g. Crown"></div>
+      <div><label>Zone</label><select id="ns_zone"></select></div>
+    </div>
+    <div class="form-row">
+      <div><label>Start px</label><input id="ns_start" type="number" min="0"></div>
+      <div><label>End px</label><input id="ns_end" type="number" min="0"></div>
+    </div>
+    <button class="btn sm cyan" onclick="addSegment()">+ Add segment</button>
+  </div>
+</div>
+
+<div class="tabpage hidden" id="tab-effects">
+  <div class="card">
+    <div class="form-row">
+      <div><label>Effect</label><select id="fx_sel" onchange="fxParams()"></select></div>
+      <div><label>Target</label><select id="fx_target"></select></div>
+    </div>
+    <div id="fx_params" class="fx-params"></div>
+    <div class="btn-row mt">
+      <button class="btn cyan" onclick="playFx()">▶ Play</button>
+      <button class="btn" onclick="saveAsPreset()">Save as preset</button>
+    </div>
+  </div>
+</div>
+
+<div class="tabpage hidden" id="tab-presets">
+  <div class="card">
+    <div class="flex-between">
+      <input type="text" id="p_q" placeholder="Search presets…" oninput="loadPresets()" style="max-width:240px">
+      <div class="btn-row">
+        <button class="btn sm" onclick="exportAll()">⇩ Export</button>
+        <button class="btn sm" onclick="importFile()">⇧ Import</button>
+        <input type="file" id="impFile" accept=".json" hidden onchange="doImport(this)">
+      </div>
+    </div>
+    <table class="tbl"><thead><tr><th>Name</th><th>Effect</th><th>Target</th><th>Character</th><th></th></tr></thead>
+    <tbody id="presetBody"></tbody></table>
+  </div>
+</div>
+
+<div class="tabpage hidden" id="tab-scenes">
+  <div class="card" id="sceneList">Loading…</div>
+  <div class="card mt"><h4>Timing — selected scene</h4><div id="sceneTl" class="dim">Select a scene.</div></div>
+</div>
+
+<div class="tabpage hidden" id="tab-profiles"><div class="card" id="profCards">Loading…</div></div>
+
+<div class="tabpage hidden" id="tab-diag"><div class="card"><pre id="diagOut" class="mono dim" style="white-space:pre-wrap">Loading…</pre></div></div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+// ============ Lighting Lab simulator + workspace ==========================
+const ZONES = {{ zones | tojson }}, SEGMENTS0 = {{ segments | tojson }};
+let EFFECTS = {}, zones = ZONES, segments = SEGMENTS0, playing = [], paused = false;
+const cv = document.getElementById('simCanvas'), cx = cv.getContext('2d');
+
+// -- deterministic rng for scatter/twinkle --------------------------------
+function rng(seed){ let s = (seed>>>0) || 1; return () => (s = (s*1664525+1013904223)>>>0) / 4294967296; }
+function hex(c){ c = (c||'#000').replace('#',''); return [parseInt(c.substr(0,2),16),parseInt(c.substr(2,2),16),parseInt(c.substr(4,2),16)]; }
+const mix = (a,b,t) => a.map((v,i)=>Math.round(v+(b[i]-v)*t));
+const scale = (c,b) => c.map(v=>Math.round(v*Math.max(0,Math.min(100,b))/100));
+
+// -- LED geometry -------------------------------------------------------------
+// perimeter: N LEDs split evenly over 4 edges, top-left clockwise.
+function ledPositions(z){
+  const W = 300, H = 420, ox = 70, oy = 60, n = z.led_count, pts = [];
+  if (z.layout === 'scatter') {
+    if (z.positions && z.positions.length === n)
+      return z.positions.map(p => ({x: ox+40+p[0]*(W-80), y: oy+40+p[1]*(H-80)}));
+    const r = rng(42 + n);
+    for (let i=0;i<n;i++) pts.push({x: ox+55+r()*(W-110), y: oy+55+r()*(H-110)});
+    return pts;
+  }
+  const per = Math.floor(n/4), extra = n - per*4;
+  const edges = [per+(extra>0?1:0), per+(extra>1?1:0), per+(extra>2?1:0), per];
+  const corners = [[ox,oy],[ox+W,oy],[ox+W,oy+H],[ox,oy+H]];
+  let k = 0;
+  for (let e=0;e<4 && k<n;e++){
+    const a = corners[e], b = corners[(e+1)%4], m = edges[e];
+    for (let j=0;j<m && k<n;j++,k++){
+      const t = m>1 ? j/(m-1) : 0;
+      pts.push({x: a[0]+(b[0]-a[0])*t, y: a[1]+(b[1]-a[1])*t});
+    }
+  }
+  return pts;
+}
+function segPixels(s){
+  if (s.is_group){ let out=[]; for (const o of segments) if ((s.members||[]).includes(o.id)) out=out.concat(segPixels(o)); return out; }
+  if (s.pixels && s.pixels.length) return s.pixels;
+  const lo=Math.min(s.start,s.end), hi=Math.max(s.start,s.end), out=[];
+  for(let i=lo;i<=hi;i++) out.push(i); return out;
+}
+
+// -- effect engine (translates shared param schema -> per-pixel color) ---------
+function effColor(e, i, n, t){  // t = ms since start; returns [r,g,b]
+  const p=e.params||{}, col=hex(p.color), col2=hex(p.color2), b=p.brightness??80,
+        spd=p.speed??1, den=(p.density??40)/100, per=p.period_ms||2000,
+        dur=p.duration_ms||2000, tr=p.trail_length||6, seed=p.seed||0;
+  const phase=(t/per*2*Math.PI), u=t/1000*spd, pal=(p.palette||[p.color||'#fff']).map(hex);
+  const R=rng(seed);
+  switch(e.effect_type){
+    case 'off': return [0,0,0];
+    case 'solid': return scale(col,b);
+    case 'fade_in': return scale(col,b*Math.min(1,t/dur));
+    case 'fade_out': return scale(col,b*Math.max(0,1-t/dur));
+    case 'color_transition': return scale(mix(col,col2,Math.min(1,t/dur)),b);
+    case 'breathing': return scale(col,b*(0.35+0.65*(0.5+0.5*Math.sin(phase))));
+    case 'pulse': return scale(Math.sin(phase)>0?col:col2,b);
+    case 'twinkle': { const on=Math.sin(u*7+i*2.39+seed)>1-2*den; return on?scale(col,b):[0,0,0]; }
+    case 'sparkle': { const h=Math.sin(u*13+i*5.1+seed*1.7); return h>1-2*den?scale(col,b*(0.5+0.5*h)):[0,0,0]; }
+    case 'sparkle_burst': { const f=Math.max(0,1-t/dur), h=Math.sin(i*7.3+seed*3.1+t/60);
+      return h>0.4?scale(col,b*f):[0,0,0]; }
+    case 'shimmer': return scale(col,b*(0.4+0.6*(0.5+0.5*Math.sin(u*9+i*1.37))));
+    case 'energy_buildup': { const k=Math.min(1,t/dur); return i<n*k?scale(col,b*k):[0,0,0]; }
+    case 'energy_release': { const k=Math.min(1,t/dur); return scale(col,b*Math.max(0,1-k)*((i%3===0)?1:0.2)); }
+    case 'chase': case 'rotate': { const pos=((Math.floor(u*8)%n)+n)%n, d=(i-pos+n)%n;
+      return d<tr?scale(col,b*(1-d/tr)):scale(col2,(e.effect_type==='rotate'?b*0.15:0)); }
+    case 'comet': { const pos=((Math.floor(u*10)%n)+n)%n, d=(i-pos+n)%n;
+      return d<tr?scale(col,b*Math.pow(1-d/tr,2)):[0,0,0]; }
+    case 'sequential': { const k=Math.floor(u*8)% (n+tr); return i<k?scale(col,b):(i<k+tr?scale(col,b*0.4):[0,0,0]); }
+    case 'converge': { const w=Math.floor(u*6), d=Math.min(i,n-1-i); return d<w?scale(col,b):(d===w?scale(col,b*0.4):[0,0,0]); }
+    case 'diverge': { const c=n/2, w=Math.floor(u*6); return Math.abs(i-c)<w?scale(col,b):[0,0,0]; }
+    case 'vertical_scan': { const y=scanY(i), band=0.5+0.5*Math.sin(u*4-Math.PI/2);
+      return Math.abs(y-band)<0.08?scale(col,b):scale(col,b*0.08); }
+    case 'gradient': return scale(mix(col,col2,i/Math.max(1,n-1)),b);
+    case 'alternating': return scale((Math.floor(u*4)+i)%2?col:col2,b);
+    case 'palette_cycle': { const k=Math.floor(u)%pal.length, j=(k+1)%pal.length;
+      return scale(mix(pal[k],pal[j],u%1),b); }
+    case 'multicolor_sparkle': { const h=Math.sin(u*11+i*4.7+seed); 
+      return h>1-2*den?scale(pal[i%pal.length],b*(0.4+0.6*h)):[0,0,0]; }
+  }
+  return [0,0,0];
+}
+let scanYMap=null;
+function scanY(i){ return scanYMap?scanYMap[i]:0.5; }  // built per-zone in draw
+
+// -- render loop ------------------------------------------------------------------
+function draw(now){
+  requestAnimationFrame(draw);
+  if (paused) return;
+  cx.clearRect(0,0,cv.width,cv.height);
+  // wall glow — average perimeter color bleeds outward
+  const perZ = zones.find(z=>z.layout==='perimeter');
+  cx.fillStyle='#0b0d12'; cx.fillRect(0,0,cv.width,cv.height);
+  // mirror glass
+  cx.fillStyle='#141a26'; rr(cx,70,60,300,420,26); cx.fill();
+  cx.strokeStyle='#2a3140'; rr(cx,70,60,300,420,26); cx.stroke();
+  // mirror magic zone surface
+  cx.fillStyle='rgba(255,255,255,.03)'; rr(cx,95,85,250,370,18); cx.fill();
+  let glow=[0,0,0], gc=0;
+  for (const z of zones){
+    const pts = ledPositions(z), acts = playing.filter(e=>e.zone_id===z.id);
+    if (z.layout==='perimeter' && !scanYMap) {} // built below
+    const ys = pts.map(p=>(p.y-95)/370);
+    for (let i=0;i<pts.length;i++){
+      let c=[0,0,0];
+      for (const e of acts){
+        if (e.target_kind==='segment' && !(e._px||[]).includes(i)) continue;
+        scanYMap=ys;
+        const k=effColor(e,i,pts.length,now-e.t0); 
+        c=[c[0]+k[0],c[1]+k[1],c[2]+k[2]]; // additive layer
+      }
+      c=c.map(v=>Math.min(255,v));
+      const r = z.layout==='perimeter'?5:3.4;
+      const pt=pts[i];
+      cx.beginPath(); cx.arc(pt.x,pt.y,r,0,7);
+      if (c[0]+c[1]+c[2]===0){ cx.fillStyle='rgba(255,255,255,.07)'; }
+      else { cx.fillStyle=`rgb(${c[0]},${c[1]},${c[2]})`;
+        cx.shadowColor=`rgb(${c[0]},${c[1]},${c[2]})`; cx.shadowBlur=9; }
+      cx.fill(); cx.shadowBlur=0;
+      if (z.layout==='perimeter' && c[0]+c[1]+c[2]>0){ glow=[glow[0]+c[0],glow[1]+c[1],glow[2]+c[2]]; gc++; }
+    }
+  }
+  if (gc){ const g=glow.map(v=>Math.min(255,v/gc*0.4));
+    cx.fillStyle=`rgba(${g[0]|0},${g[1]|0},${g[2]|0},.25)`;
+    rr(cx,40,30,360,480,40); cx.fill(); }
+  // segment overlay for highlight
+  if (hlSeg){ const z=zones.find(z=>z.id===hlSeg.zone_id); if(z){
+    const pts=ledPositions(z);
+    for (const i of segPixels(hlSeg)){ cx.beginPath();
+      cx.arc(pts[i].x,pts[i].y,8,0,7);
+      cx.strokeStyle='#34d3ee'; cx.stroke(); } } }
+}
+function rr(c,x,y,w,h,r){ c.beginPath(); c.roundRect(x,y,w,h,r); }
+
+// -- transport -----------------------------------------------------------------------
+let hlSeg=null;
+function activate(entries){ for(const e of entries) playing.push({...e,t0:performance.now(),
+  _px: e.target_kind==='segment' ? segPixels(segments.find(s=>s.id===e.target_id)||{}) : null});
+  simStatus.textContent = playing.length + ' effect(s) active'; }
+async function playFx(){
+  const p={effect_type:fx_sel.value, target_kind:fx_target.value.startsWith('seg')?'segment':'zone',
+    target_id:fx_target.value.replace(/^seg:/,''),
+    params:Object.fromEntries([...document.querySelectorAll('#fx_params [data-k]')].map(el=>[el.dataset.k, el.type==='number'?parseFloat(el.value):el.type==='color'?el.value:(el.dataset.k==='palette'?el.value.split(',').map(s=>s.trim()):el.value)]))};
+  try{ const d=await post('/lighting/api/play',p); activate([d.active||d.data?.active||{}].filter(x=>x.effect_type)); }
+  catch(e){ toast('Play failed: '+e.message,'err'); } }
+async function simBlackout(){ playing=[]; try{await post('/lighting/api/blackout');}catch(e){} 
+  simStatus.textContent='BLACKOUT (latched)'; }
+async function simStop(){ playing=[]; try{await post('/lighting/api/stop');}catch(e){}
+  simStatus.textContent='stopped'; }
+function simPause(){ paused=!paused; pauseBtn.textContent=paused?'▶ Resume':'⏸ Pause'; }
+function simReset(){ simStop(); simStatus.textContent='idle'; }
+
+// -- Effect Designer -------------------------------------------------------------------
+async function init(){
+  const d=await api('/lighting/api/effects'); EFFECTS=d.effects;
+  fx_sel.innerHTML=d.groups.map(g=>`<optgroup label="${g.label}">`+
+    Object.entries(d.effects).filter(([k,v])=>v.group===g.id)
+      .map(([k,v])=>`<option value="${k}">${v.label}</option>`).join('')+'</optgroup>').join('');
+  rebuildTargets(); fxParams();
+  rebuildZones(); loadPresets(); loadScenes(); loadProfiles(); loadDiag();
+  requestAnimationFrame(draw);
+}
+function rebuildTargets(){
+  fx_target.innerHTML=zones.map(z=>`<option value="${z.id}">Zone: ${z.name}</option>`).join('')
+    +segments.map(s=>`<option value="seg:${s.id}">Segment: ${s.name}</option>`).join('');
+  ns_zone.innerHTML=zones.filter(z=>z.addressable).map(z=>`<option value="${z.id}">${z.name}</option>`).join('');
+}
+function fxParams(){
+  const eff=EFFECTS[fx_sel.value]||{params:[]}, box=fx_params;
+  box.innerHTML=eff.params.map(p=>{
+    if(p.type==='color') return `<div><label>${p.label}</label><input type="color" data-k="${p.key}" value="${p.default}"></div>`;
+    if(p.type==='select') return `<div><label>${p.label}</label><select data-k="${p.key}">${p.options.map(o=>`<option ${o===p.default?'selected':''}>${o}</option>`).join('')}</select></div>`;
+    if(p.type==='palette') return `<div><label>${p.label} (comma-sep hex)</label><input type="text" data-k="${p.key}" value="${(p.default||[]).join(', ')}"></div>`;
+    return `<div><label>${p.label}${p.unit?' ('+p.unit+')':''}</label><input type="number" data-k="${p.key}" min="${p.min??''}" max="${p.max??''}" step="${p.step||1}" value="${p.default}"></div>`;
+  }).join('');
+}
+async function saveAsPreset(){
+  const name=prompt('Preset name'); if(!name) return;
+  const params=Object.fromEntries([...document.querySelectorAll('#fx_params [data-k]')].map(el=>[el.dataset.k, el.type==='number'?parseFloat(el.value):el.dataset.k==='palette'?el.value.split(',').map(s=>s.trim()):el.value]));
+  try{ await post('/lighting/api/presets',{name,effect_type:fx_sel.value,
+    target_kind:fx_target.value.startsWith('seg')?'segment':'zone',
+    target_id:fx_target.value.replace(/^seg:/,''),params});
+    toast('Preset saved'); loadPresets(); } catch(e){ toast(e.message,'err'); } }
+
+// -- Zones + segments ---------------------------------------------------------------------
+function rebuildZones(){
+  zoneCards.innerHTML=zones.map(z=>`<div class="card" style="margin:10px 0"><div class="flex-between">
+    <div><strong>${z.name}</strong> <span class="dim">${z.layout} · ${z.led_count} LEDs · ${z.color_mode}${z.addressable?' · addressable':''}</span></div>
+    <span class="badge ${z.enabled?'ok':''}">${z.enabled?'enabled':'disabled'}</span></div>
+    <div class="form-row mt">
+      <div><label>LED count</label><input type="number" id="zc_${z.id}_n" value="${z.led_count}" min="1" max="2048"></div>
+      <div><label>Max brightness %</label><input type="number" id="zc_${z.id}_mb" value="${z.max_brightness}" min="1" max="100"></div>
+    </div>
+    <div class="btn-row mt">
+      <button class="btn sm" onclick="saveZone('${z.id}')">Save</button>
+      <button class="btn sm" onclick="blackoutZone('${z.id}')">Blackout</button>
+    </div></div>`).join('')||'<div class="empty">No zones.</div>';
+  segList.innerHTML=segments.map(s=>`<span class="chip" onclick="hlSeg=window.SEGMENTS?null:null;hlSeg=${JSON.stringify(s.id)};highlight('${s.id}')">${s.name}</span> `).join('')||'—';
+}
+function highlight(id){ hlSeg=segments.find(s=>s.id===id); }
+async function saveZone(id){
+  const n=parseInt(document.getElementById('zc_'+id+'_n').value),
+        mb=parseInt(document.getElementById('zc_'+id+'_mb').value);
+  try{ const d=await api('/lighting/api/zones/'+id,{method:'PUT',json:{led_count:n,max_brightness:mb}});
+    Object.assign(zones.find(z=>z.id===id),d.zone); rebuildZones(); toast('Zone saved'); }
+  catch(e){ toast('Save failed: '+e.message,'err'); } }
+async function addSegment(){
+  try{ const d=await post('/lighting/api/segments',{zone_id:ns_zone.value,name:ns_name.value,
+    start:parseInt(ns_start.value),end:parseInt(ns_end.value)});
+    segments.push(d.segment); rebuildZones(); toast('Segment added'); }
+  catch(e){ toast('Invalid segment: '+e.message,'err'); } }
+async function blackoutZone(id){ try{ await post('/lighting/api/blackout',{zone_id:id});
+  playing=playing.filter(e=>e.zone_id!==id); }catch(e){ toast(e.message,'err'); } }
+
+// -- Presets ---------------------------------------------------------------------------------
+async function loadPresets(){
+  const d=await api('/lighting/api/presets'+(p_q.value?('?q='+encodeURIComponent(p_q.value)):''));
+  presetBody.innerHTML=d.presets.map(p=>`<tr>
+    <td>${p.name}<br><span class="dim">${p.description||''}</span></td>
+    <td><span class="badge violet">${p.effect_type}</span></td>
+    <td class="dim">${(p.target_kind||'zone')}:${(targetName(p)||'—')}</td>
+    <td>${p.character_id||'—'}</td>
+    <td><div class="btn-row">
+      <button class="btn sm cyan" onclick="previewPreset('${p.id}')">▶</button>
+      <button class="btn sm" onclick="dupePreset('${p.id}')">⧉</button>
+      <button class="btn sm danger" onclick="delPreset('${p.id}')">×</button>
+    </div></td></tr>`).join('')||'<tr><td colspan="5" class="dim">No presets.</td></tr>';
+}
+function targetName(p){ const t=(p.target_kind==='segment'?segments:zones).find(x=>x.id===p.target_id); return t?t.name:p.target_id; }
+async function previewPreset(id){ try{ const d=await post('/lighting/api/presets/'+id+'/preview');
+  activate([d.active]); }catch(e){ toast('Preview failed: '+e.message,'err'); } }
+async function dupePreset(id){ try{ await post('/lighting/api/presets/'+id+'/duplicate'); loadPresets(); }catch(e){toast(e.message,'err');} }
+async function delPreset(id){ if(!confirm('Delete preset?'))return;
+  try{ await api('/lighting/api/presets/'+id,{method:'DELETE'}); loadPresets(); }catch(e){toast(e.message,'err');} }
+async function exportAll(){ const d=await api('/lighting/api/export');
+  const a=document.createElement('a'); a.href='data:application/json,'+encodeURIComponent(JSON.stringify(d,null,2));
+  a.download='lighting-export.json'; a.click(); }
+function importFile(){ impFile.click(); }
+async function doImport(fi){ if(!fi.files[0])return;
+  const data=JSON.parse(await fi.files[0].text());
+  try{ const d=await post('/lighting/api/import',data); toast('Imported '+JSON.stringify(d.imported)); location.reload(); }
+  catch(e){ toast('Import failed: '+e.message,'err'); } }
+
+// -- Scenes -----------------------------------------------------------------------------------
+async function loadScenes(){
+  const d=await api('/lighting/api/scenes');
+  sceneList.innerHTML=d.scenes.map(s=>`<div class="flex-between card" style="margin:8px 0">
+    <div><strong>${s.name}</strong><br><span class="dim">${s.character_id||''} · ${s.components.length} component(s)${s.repeat?' · loops':''}</span></div>
+    <div class="btn-row">
+      <button class="btn sm" onclick="timeline(${JSON.stringify(s.name)})">⏱</button>
+      <button class="btn sm cyan" onclick="playScene('${s.id}')">▶</button>
+      <button class="btn sm" onclick="dupeScene('${s.id}')">⧉</button>
+      <button class="btn sm danger" onclick="delScene('${s.id}')">×</button>
+    </div></div>`).join('')||'<div class="empty">No scenes.</div>';
+  window._scenes=d.scenes;
+}
+function timeline(name){ const s=window._scenes.find(x=>x.name===name); if(!s)return;
+  const max=Math.max(...s.components.map(c=>c.delay_ms+(c.duration_ms||3000)),8000);
+  sceneTl.innerHTML=s.components.map(c=>{const w=(c.duration_ms||3000)/max*100,l=c.delay_ms/max*100;
+    return `<div class="dim" style="font-size:11px">${c.effect_type} → ${c.target_id}</div>
+    <div class="tlbar" style="margin-left:${l}%;width:${Math.max(2,w)}%"></div>`;}).join(''); }
+async function playScene(id){ try{ const d=await post('/lighting/api/scenes/'+id+'/preview');
+  activate(d.activated||[]); toast('Scene playing'); }catch(e){ toast('Scene failed: '+e.message,'err'); } }
+async function dupeScene(id){ try{ await post('/lighting/api/scenes/'+id+'/duplicate'); loadScenes(); }catch(e){toast(e.message,'err');} }
+async function delScene(id){ if(!confirm('Delete scene?'))return;
+  try{ await api('/lighting/api/scenes/'+id,{method:'DELETE'}); loadScenes(); }catch(e){toast(e.message,'err');} }
+
+// -- Profiles + diagnostics -----------------------------------------------------------------------
+async function loadProfiles(){
+  const d=await api('/lighting/api/profiles');
+  profCards.innerHTML=Object.values(d.profiles).map(p=>`<div class="card" style="margin:8px 0">
+    <strong>${p.character_id}</strong>
+    <div class="btn-row mt">${[p.primary_color,p.secondary_color,...(p.accent_colors||[])].map(c=>`<span class="chip" style="background:${c}22;border-color:${c}">${c}</span>`).join('')}</div>
+    <div class="dim">default brightness ${p.default_brightness}% · departure: ${p.departure_behavior}</div></div>`).join('')||'<div class="empty">No profiles yet.</div>';
+}
+async function loadDiag(){ try{ const d=await api('/lighting/api/diagnostics');
+  diagOut.textContent=JSON.stringify(d,null,2); }catch(e){ diagOut.textContent=e.message; } }
+
+// -- tabs -----------------------------------------------------------------------------------
+document.querySelectorAll('#ltabs .tab').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('#ltabs .tab').forEach(t=>t.classList.toggle('active',t===b));
+  document.querySelectorAll('.tabpage').forEach(p=>p.classList.add('hidden'));
+  document.getElementById('tab-'+b.dataset.tab).classList.remove('hidden');
+  if(b.dataset.tab==='diag') loadDiag();
+});
+init();
+</script>
+{% endblock %}

@@ -110,4 +110,6 @@ def seed(db_session=None):
         ))
 
     sess.commit()
+    from .seed_lighting import seed_lighting
+    seed_lighting()
     return created

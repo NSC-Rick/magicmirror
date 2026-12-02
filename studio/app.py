@@ -38,6 +38,7 @@ def create_app(config_object=Config):
     from .routes.settings_page import bp as settings_bp
     from .routes.mobile import bp as mobile_bp
     from .routes.control import bp as control_bp
+    from .routes.lighting import bp as lighting_bp
 
     app.register_blueprint(main_bp)
     app.register_blueprint(characters_bp, url_prefix="/characters")
@@ -48,6 +49,7 @@ def create_app(config_object=Config):
     app.register_blueprint(settings_bp, url_prefix="/settings")
     app.register_blueprint(mobile_bp, url_prefix="/mobile")
     app.register_blueprint(control_bp, url_prefix="/api")
+    app.register_blueprint(lighting_bp, url_prefix="/lighting")
 
     @app.context_processor
     def inject_globals():
