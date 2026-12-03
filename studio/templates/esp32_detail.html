@@ -89,7 +89,13 @@ async function loadCaps(){ try{ caps=await api('/esp32/api/'+DID+'/capabilities'
 async function loadDiag(){ try{ diag.textContent = JSON.stringify(await api('/esp32/api/'+DID+'/diagnostics'),null,2); }
   catch(e){ diag.textContent=e.message; } }
 async function testConn(){ try{ const d=await post('/esp32/api/'+DID+'/test-connection');
-  toast(d.compatible?'Connected — commissioned':'INCOMPATIBLE api version');
+  toast(d && d.compatible === true
+    ? 'Connected — firmware ' + (d.firmware || '?') + ', api ' +
+      (d.api_version || '?') + ', commissioned'
+    : 'Connected but INCOMPATIBLE — api ' + (d && d.api_version || 'missing') +
+      ' vs expected ' + (d && d.expected_api_version || '?') +
+      (d && d.diagnostic ? ' (' + d.diagnostic + ')' : ''),
+    d && d.compatible === true ? 'ok' : 'err');
   loadIdent(); loadCaps(); loadDiag(); }catch(e){ toast(e.message,'err'); } }
 async function allOff(){ try{ await post('/esp32/api/'+DID+'/alloff'); toast('All Off acknowledged'); }
   catch(e){ toast(e.message,'err'); } }

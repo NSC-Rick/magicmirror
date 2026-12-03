@@ -123,13 +123,24 @@ class Esp32Client:
                 method, self.base_url + path, timeout=self.timeout,
                 headers={"Authorization": f"Bearer {self.api_token}"},
                 **kw)
-        except requests.RequestException as e:
+        except requests.Timeout:
+            raise Esp32Error(
+                f"connection timed out after {self.timeout:g}s",
+                "timeout")
+        except requests.ConnectionError as e:
             raise Esp32Error(f"unreachable: {e}", "unreachable")
+        except requests.RequestException as e:
+            raise Esp32Error(f"request failed: {e}", "unreachable")
         try:
             body = r.json()
         except ValueError:
-            raise Esp32Error(f"bad response HTTP {r.status_code}",
-                             "bad_response", r.status_code)
+            raise Esp32Error(
+                f"malformed response (not JSON) HTTP {r.status_code}",
+                "bad_response", r.status_code)
+        if not isinstance(body, dict) or "ok" not in body:
+            raise Esp32Error(
+                f"malformed response (unexpected payload) "
+                f"HTTP {r.status_code}", "bad_response", r.status_code)
         if r.status_code >= 400 or body.get("ok") is False:
             e = body.get("error") or {}
             raise Esp32Error(e.get("message", f"HTTP {r.status_code}"),

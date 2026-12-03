@@ -105,11 +105,23 @@ async function create() {
   } catch (e) { toast(e.message, 'err'); }
 }
 async function testFx(id) {
-  try { const r = await post('/esp32/api/' + id + '/test-connection');
-    toast(r.data.compatible ? 'Connected — compatible, commissioned'
-                            : 'Connected but API INCOMPATIBLE'); }
-  catch (e) { toast('Connection failed: ' + e.message, 'err'); }
-  setTimeout(() => location.reload(), 900);
+  try {
+    // post() unwraps the {ok,data} envelope — r IS the identity data
+    const r = await post('/esp32/api/' + id + '/test-connection');
+    const sim = r && r.simulated ? ' (simulated)' : '';
+    if (r && r.compatible === true) {
+      toast('Connected' + sim + ' — firmware ' + (r.firmware || '?') +
+            ', api ' + (r.api_version || '?') + ', commissioned');
+    } else if (r && r.compatible === false) {
+      toast('Connected' + sim + ' but INCOMPATIBLE — api ' +
+            (r.api_version || 'missing') + ' vs expected ' +
+            (r.expected_api_version || '?') +
+            (r.diagnostic ? ' (' + r.diagnostic + ')' : ''), 'err');
+    } else {
+      toast('Unexpected response from device — check diagnostics', 'err');
+    }
+  } catch (e) { toast('Connection failed: ' + e.message, 'err'); }
+  setTimeout(() => location.reload(), 1200);
 }
 async function test(id) {
   try { await post('/devices/api/' + id + '/test'); toast('Connection OK'); }

@@ -5,6 +5,38 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-28
+
+### Fixed — ESP32 Device Manager connection test
+
+- **Root cause**: `devices.html` `testFx()` read `r.data.compatible`,
+  but the shared `api()`/`post()` helpers already unwrap the
+  `{ok, data}` envelope — `r` IS the data. A *successful* connection
+  threw `can't access property "compatible", r.data is undefined` and
+  the catch masked it as "Connection failed". Latent since Sprint 3.1;
+  not a Sprint 5 regression (the detail-page path was already correct).
+- **`testFx` rewritten**: reads `r.compatible`, reports firmware/API
+  version, simulated flag, and distinguishes compatible / incompatible
+  / unexpected-response outcomes with defensive null handling.
+- **`esp32_client` error taxonomy**: `Esp32Client._request` now maps
+  `requests.Timeout` → `timeout`, `ConnectionError` → `unreachable`,
+  non-JSON bodies → `bad_response`, and JSON payloads missing the
+  ok/err envelope → `bad_response` (non-dict payloads no longer crash).
+- **Route hardening**: `_call` maps `timeout`→504, `unreachable`→502,
+  `bad_response`→502 (device error codes preserved in the envelope so
+  device failures are distinguishable from Studio app errors).
+- **`api_test` defensive identity parsing**: malformed identity
+  payloads (missing `data`, missing `api_version`) report
+  `compatible: false` + a `diagnostic` field + status `incompatible`
+  instead of a 500. Response now includes `expected_api_version`.
+- Defensive `.get("data")` extraction in config-apply and play-effect
+  response handling (no more crashes on odd device payloads).
+- **Tests**: `tests/test_esp32_connection.py` — 13 tests (success
+  contract, unreachable, timeout, non-JSON/malformed/wrong-shape
+  payloads, missing api_version, incompatible major, backward-compat
+  minor, auth-failure code passthrough, capabilities proxy +
+  device-error passthrough, frontend contract guard, 404).
+
 ## [0.5.0] — 2026-12-28
 
 ### Fixed — Sprint 4 defect

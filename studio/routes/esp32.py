@@ -22,13 +22,20 @@ def _device(did):
     return d
 
 
+_HTTP_BY_CODE = {"unreachable": 502, "timeout": 504,
+                 "bad_response": 502}
+
+
 def _call(fn):
-    """Adapter-call wrapper: maps Esp32Error to the shared envelope."""
+    """Adapter-call wrapper: maps Esp32Error to the shared envelope.
+    Device-side failures keep the device error code so callers can
+    distinguish connectivity/timeout/malformed/incompatible errors
+    from Studio application errors."""
     try:
         return jsonify(fn()), None
     except Esp32Error as e:
         return jsonify(err(e.code, str(e))), \
-            502 if e.code == "unreachable" else 400
+            _HTTP_BY_CODE.get(e.code, 400)
 
 
 # -- registration ---------------------------------------------------------------
@@ -61,12 +68,20 @@ def api_test(did):
         return jsonify(err(C.ERR_NOT_FOUND, "esp32 device not found")), 404
     resp, code = _call(lambda: get_esp32(d).identity())
     if code is None:
-        ident = resp.get_json()["data"]
-        d.firmware_version = ident.get("firmware", "")
-        d.api_version = ident.get("api_version", "")
+        payload = resp.get_json(silent=True) or {}
+        ident = payload.get("data") or {}
+        diagnostic = None
+        if not isinstance(ident, dict) or "ok" not in payload:
+            ident, diagnostic = {}, "malformed identity response"
+        elif not ident.get("api_version"):
+            diagnostic = "identity missing api_version"
+        d.firmware_version = str(ident.get("firmware", ""))
+        d.api_version = str(ident.get("api_version", ""))
         d.status = "online"
-        # API compat: major version must match
-        compat = str(ident.get("api_version", "")).split(".")[0] == \
+        # API compat: major version must match; malformed identity
+        # counts as incompatible — never 500 on bad device payloads
+        compat = diagnostic is None and \
+            d.api_version.split(".")[0] == \
             C.LIGHTING_API_VERSION.split(".")[0]
         d.commissioning_status = ("commissioned" if compat
                                   else "incompatible")
@@ -75,8 +90,10 @@ def api_test(did):
         from ..models.device import utcnow
         d.last_seen_at = utcnow()
         db.session.commit()
-        data = resp.get_json()["data"]
-        data["compatible"] = compat
+        data = dict(ident, compatible=compat,
+                    expected_api_version=C.LIGHTING_API_VERSION)
+        if diagnostic:
+            data["diagnostic"] = diagnostic
         return jsonify(ok(data)), 200
     else:
         d.status = "offline"
@@ -149,7 +166,8 @@ def api_config(did):
     resp, code = _call(lambda: get_esp32(d).apply_config(
         {"outputs": outputs, "zone_map": zone_map}))
     if code is None:
-        d.config_revision = resp.get_json()["data"].get(
+        d.config_revision = ((resp.get_json(silent=True) or {})
+                             .get("data") or {}).get(
             "revision", d.config_revision)
         d.config_state = "synced"
     else:
@@ -201,10 +219,11 @@ def api_play(did):
     if code is None:
         from ..services.esp32_client import lease_manager
         owner = lease_manager.owner_of(did)
-        if owner:
+        effect = ((resp.get_json(silent=True) or {})
+                  .get("data") or {}).get("effect")
+        if owner and effect:
             lease_manager.track(
-                did, owner, {**resp.get_json()["data"]["effect"],
-                             "target": p.get("target", {})})
+                did, owner, {**effect, "target": p.get("target", {})})
     return resp, code or 200
 
 
