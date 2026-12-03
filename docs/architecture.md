@@ -136,6 +136,44 @@ target. Per-state timeouts (config) drive auto-departure from IDLE, etc.
   (`kind="sequence"`) is untouched; directed and sequence experiences
   coexist in the library.
 
+## Audio subsystem (v0.5)
+
+- **AudioEngine** (`runtime/audio_engine.py`) owns six logical buses —
+  `master | character_voice | character_media | ambience |
+  sound_effects | music` — independent of physical speaker topology.
+  Effective level = `master × bus × duck × instance-gain` then an
+  output ceiling (conservative defaults: master 60%, ceiling 90%).
+- **Backends are pluggable.** `VlcAudioBackend` runs a libVLC
+  `MediaPlayer` per concurrent instance (same dependency as the video
+  pipeline; WAV/MP3/OGG/etc.; works on Pi 3 and Pi 5 via ALSA/VLC
+  device selection). `SimAudioBackend` is deterministic and injectable-
+  clock driven — used by tests, rehearsal and when no output exists;
+  it is always labeled `simulated`.
+- **Ducking** is policy-driven: trigger buses (default
+  `character_voice`) or `dialogue`-flagged instances duck target buses
+  by `amount_pct` with `attack_ms`/`release_ms` ramps stepped in
+  `pump()` — no sleeps anywhere. Embedded video dialogue ducks via
+  ref-counted `duck_hold`/`duck_release` taken by the media adapter
+  when a cue carries `dialogue: true`. `character_media` bus level
+  drives the video player's volume so embedded audio mixes with
+  everything else.
+- **Fades** are per-instance ramps (fade-in on play, `audio.fade`,
+  `fade_out_ms` on stop). Concurrency is capped per bus
+  (`BUS_CONCURRENCY`); overflow steals the lowest-priority instance or
+  rejects lower-priority newcomers — queues can't grow unbounded.
+- **Director integration.** `AudioSubsystem` maps `audio.*` cues onto
+  the engine; cue→instance tracking feeds `adapter`-type completion;
+  `audio_<bus>` resources serialize per-bus while independent buses run
+  concurrently. Deploy-time `experience.audio_groups` register seeded-
+  RNG random groups; `experience.audio_ducking` overrides the policy
+  per experience. Safe state (`stop_all` + duck reset) is part of
+  abort/estop/maintenance.
+- **Studio.** Audio Lab (mixer, ducking config, sound designer,
+  presets) talks to the same adapter surface on live and simulated
+  devices; `MediaAsset` carries audio metadata (bus, gain, dialogue,
+  sample rate, channels); `Character.acoustic_profile` is a data-driven
+  JSON profile; `AudioPreset` is a reusable named bundle.
+
 ## Provider architecture (future)
 
 `shared/protocols` defines abstract providers: speech recognition,

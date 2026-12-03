@@ -94,6 +94,33 @@
     </tbody></table>
     {% else %}<div class="empty">No media assigned. Upload in <a href="/media/">Media Library</a>.</div>{% endif %}
   </div>
+  <div class="card" style="grid-column: span 2">
+    <h3>Acoustic Profile <span class="dim">(optional — data-driven)</span></h3>
+    {% set ap = character.acoustic_profile_dict %}
+    <div class="form-row">
+      <div><label>Voice bus</label><select id="ap_vbus">
+        {% for b in audio_buses if b != 'master' %}
+        <option {{ 'selected' if ap.get('voice_bus')==b }}>{{ b }}</option>{% endfor %}
+      </select></div>
+      <div><label>Voice gain %</label><input id="ap_vgain" type="number" min="0" max="200" value="{{ ap.get('voice_gain', 100) }}"></div>
+      <div><label>Media gain %</label><input id="ap_mgain" type="number" min="0" max="200" value="{{ ap.get('media_gain', 100) }}"></div>
+      <div><label>Volume ceiling %</label><input id="ap_ceil" type="number" min="0" max="100" value="{{ ap.get('max_output', 90) }}"></div>
+    </div>
+    <div class="form-row">
+      <div><label>Ambience asset/group</label><input id="ap_amb" value="{{ ap.get('ambience', '') }}" placeholder="asset id or group name"></div>
+      <div><label>Awakening sfx</label><input id="ap_wake" value="{{ ap.get('awakening', '') }}"></div>
+      <div><label>Departure sfx</label><input id="ap_dep" value="{{ ap.get('departure', '') }}"></div>
+      <div><label>Reaction group</label><input id="ap_react" value="{{ ap.get('reactions', '') }}"></div>
+      <div><label>Music</label><input id="ap_music" value="{{ ap.get('music', '') }}"></div>
+    </div>
+    <div class="form-row">
+      <div><label>Fade in ms</label><input id="ap_fin" type="number" value="{{ ap.get('fade_in_ms', 300) }}"></div>
+      <div><label>Fade out ms</label><input id="ap_fout" type="number" value="{{ ap.get('fade_out_ms', 400) }}"></div>
+      <div><label>Duck amount %</label><input id="ap_duck" type="number" min="0" max="100" value="{{ (ap.get('ducking') or {}).get('amount_pct', 60) }}"></div>
+      <div><label><input type="checkbox" id="ap_dken" {{ 'checked' if (ap.get('ducking') or {}).get('enabled', True) }}> ducking enabled</label></div>
+    </div>
+    <button class="btn sm primary" onclick="saveAcoustic()">Save Acoustic Profile</button>
+  </div>
 </div>
 {% endblock %}
 
@@ -143,6 +170,22 @@ async function delResp(rid) {
   try { await api('/characters/api/responses/' + rid, {method: 'DELETE'}); location.reload(); }
   catch (e) { toast(e.message, 'err'); }
 }
+async function saveAcoustic() {
+  try {
+    await api('/characters/api/' + CID, {method: 'PUT', json: {
+      acoustic_profile: {
+        voice_bus: ap_vbus.value, voice_gain: +ap_vgain.value,
+        media_gain: +ap_mgain.value, max_output: +ap_ceil.value,
+        ambience: ap_amb.value, awakening: ap_wake.value,
+        departure: ap_dep.value, reactions: ap_react.value,
+        music: ap_music.value,
+        fade_in_ms: +ap_fin.value, fade_out_ms: +ap_fout.value,
+        ducking: {enabled: ap_dken.checked, amount_pct: +ap_duck.value},
+      }}});
+    toast('Acoustic profile saved');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
 async function dup() {
   try { await post('/characters/api/' + CID + '/duplicate'); location.href = '/characters/'; }
   catch (e) { toast(e.message, 'err'); }

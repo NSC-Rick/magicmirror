@@ -133,6 +133,8 @@ const EXP_ID = {{ experience.id | tojson }};
 const ASSETS = {{ asset_dicts | tojson }};
 const EFFECTS = {{ effects | tojson }};
 const CATEGORIES = {{ categories | tojson }};
+const AUDIO_BUSES = {{ audio_buses | tojson }};
+const AUDIO_ASSETS = {{ audio_assets | tojson }};
 let defn = {{ defn | tojson }};
 let sel = null;
 
@@ -185,7 +187,25 @@ function renderCueParams(){ const t=c_type.value; const el=document.getElementBy
     <div><label>color</label><input id="p_color" type="color" value="#dc2626"></div>`;
   else if(t==='control.wait_event') h=`<div><label>event</label><select id="p_evt">${ {{ event_types|tojson }}.map(e=>`<option>${e}</option>`).join('')}</select></div>`;
   else if(t==='control.transition'||t==='control.branch'||t==='control.random') h=`<div><label>to scene</label><select id="p_to">${scenes().map(s=>`<option>${s.id}</option>`).join('')}</select></div>`;
-  else if(t.startsWith('audio.')||t.startsWith('voice.')) h=`<div><label>clip/text</label><input id="p_clip" placeholder="clip name or text"></div>`;
+  else if(t.startsWith('audio.')) {
+    if(t==='audio.play'||t==='audio.loop'||t==='audio.play_group') h=`
+      <div><label>audio asset</label><select id="p_aasset"><option value="">—</option>${AUDIO_ASSETS.map(a=>`<option value="${a.id}">${a.name}</option>`).join('')}</select></div>
+      <div><label>clip name</label><input id="p_clip" placeholder="clip or group name"></div>
+      <div><label>bus</label><select id="p_bus">${AUDIO_BUSES.map(b=>`<option>${b}</option>`).join('')}</select></div>
+      <div><label>gain %</label><input id="p_gain" type="number" value="100" min="0" max="200"></div>
+      <div><label>fade in ms</label><input id="p_fadein" type="number" value="0"></div>
+      <div><label><input type="checkbox" id="p_dlg"> dialogue (ducks)</label></div>`;
+    else if(t==='audio.set_volume'||t==='audio.volume'||t==='audio.set_mute') h=`
+      <div><label>bus</label><select id="p_bus"><option>master</option>${AUDIO_BUSES.map(b=>`<option>${b}</option>`).join('')}</select></div>
+      <div><label>level %</label><input id="p_level" type="number" value="60" min="0" max="100"></div>
+      <div><label><input type="checkbox" id="p_muted"> muted</label></div>`;
+    else if(t==='audio.stop'||t==='audio.pause'||t==='audio.resume'||t==='audio.fade') h=`
+      <div><label>bus</label><select id="p_bus"><option value="">all</option>${AUDIO_BUSES.map(b=>`<option>${b}</option>`).join('')}</select></div>
+      <div><label>fade ms</label><input id="p_fms" type="number" value="0"></div>
+      <div><label>to %</label><input id="p_topct" type="number" value="0"></div>`;
+    else if(t==='audio.apply_preset') h=`<div><label>preset</label><input id="p_preset" placeholder="preset name"></div>`;
+  }
+  else if(t.startsWith('voice.')) h=`<div><label>clip/text</label><input id="p_clip" placeholder="clip name or text"></div>`;
   h+='<div><label><input type="checkbox" id="p_req"> required</label></div><div><label>timeout ms</label><input id="p_to_ms" type="number"></div>';
   el.innerHTML=h;}
 function addCue(){ if(sel===null){toast('select a scene','err');return;}
@@ -202,7 +222,20 @@ function addCue(){ if(sel===null){toast('select a scene','err');return;}
   if(t==='control.transition')cue.params.to_scene=p_to.value;
   if(t==='control.branch')cue.params.then={to_scene:p_to.value},cue.params.condition={field:'presence',op:'eq',value:'present'};
   if(t==='control.random')cue.params.options=[p_to.value];
-  if((t.startsWith('audio.')||t.startsWith('voice.'))&&p_clip?.value)cue.params[t.startsWith('audio.')?'clip':'text']=p_clip.value;
+  if(t==='audio.play'||t==='audio.loop'||t==='audio.play_group'){
+    const a=document.getElementById('p_aasset');if(a&&a.value)cue.params.asset_id=a.value;
+    if(p_clip?.value)cue.params.clip=p_clip.value;
+    if(document.getElementById('p_bus'))cue.params.bus=p_bus.value;
+    if(document.getElementById('p_gain'))cue.params.gain=+p_gain.value;
+    if(document.getElementById('p_fadein'))cue.params.fade_in_ms=+p_fadein.value;
+    if(document.getElementById('p_dlg')?.checked)cue.params.dialogue=true;}
+  else if(t==='audio.set_volume'||t==='audio.volume'){cue.params.bus=p_bus.value;cue.params.level=+p_level.value;}
+  else if(t==='audio.set_mute'){cue.params.bus=p_bus.value;cue.params.muted=p_muted.checked;}
+  else if(t==='audio.stop'){if(p_bus.value)cue.params.bus=p_bus.value;if(+p_fms.value)cue.params.fade_out_ms=+p_fms.value;}
+  else if(t==='audio.pause'||t==='audio.resume'){if(p_bus.value)cue.params.bus=p_bus.value;}
+  else if(t==='audio.fade'){if(p_bus.value)cue.params.bus=p_bus.value;cue.params.to=+p_topct.value;cue.params.duration_ms=+p_fms.value||500;}
+  else if(t==='audio.apply_preset'){cue.params.preset=p_preset.value;}
+  else if(t.startsWith('voice.')&&p_clip?.value)cue.params.text=p_clip.value;
   if(document.getElementById('p_req').checked)cue.required=true;
   if(p_to_ms?.value)cue.timeout_ms=parseInt(p_to_ms.value);
   s.cues=s.cues||[];s.cues.push(cue);save();}

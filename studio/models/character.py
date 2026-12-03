@@ -27,6 +27,7 @@ class Character(db.Model):
     capabilities = db.Column(db.Text, default="[]")  # JSON list
     animation_config = db.Column(db.Text, default="{}")  # JSON object (Sprint 2)
     lighting_cues = db.Column(db.Text, default="{}")     # JSON object (Sprint 2)
+    acoustic_profile = db.Column(db.Text, default="{}")  # JSON object (Sprint 5)
     portrait_path = db.Column(db.String(512), default="")
     reference_sheet_path = db.Column(db.String(512), default="")
     status = db.Column(db.String(20), default="active")  # active | archived
@@ -69,6 +70,17 @@ class Character(db.Model):
     def lighting_cues_dict(self, value):
         self.lighting_cues = json.dumps(value or {})
 
+    @property
+    def acoustic_profile_dict(self):
+        try:
+            return json.loads(self.acoustic_profile or "{}")
+        except (ValueError, TypeError):
+            return {}
+
+    @acoustic_profile_dict.setter
+    def acoustic_profile_dict(self, value):
+        self.acoustic_profile = json.dumps(value or {})
+
     def to_dict(self):
         return {
             "id": self.id,
@@ -87,6 +99,7 @@ class Character(db.Model):
             "capabilities": self.capabilities_list,
             "animation_config": self.animation_config_dict,
             "lighting_cues": self.lighting_cues_dict,
+            "acoustic_profile": self.acoustic_profile_dict,
             "portrait_path": self.portrait_path,
             "reference_sheet_path": self.reference_sheet_path,
             "status": self.status,

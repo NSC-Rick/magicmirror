@@ -30,6 +30,26 @@ Studio + Runtime foundation, media pipeline, experiences, simulated mode.
 - Audio-reactive animation for ORION
 - Optional local GPU rendering path
 
+## Backlog — MERLIN (Studio Intelligence Assistant)
+
+A future embedded AI assistant for Studio, conceptually modeled on Eric
+in the Financial Modeler. **Not implemented in Sprint 5** — investigate
+Eric's architecture for reusable components before any build.
+
+Planned capabilities:
+
+- Release-maintained application knowledge base (ingests structured
+  capability/config contracts like the ones shipped in v0.4/v0.5).
+- Context-aware Studio guidance and guided workflows.
+- Read-only diagnostics and configuration analysis.
+- Asset and experience readiness assessment.
+- Collaborative experience authoring; natural-language generation of
+  draft scenes, cues and lighting/audio effects.
+
+Hard constraints (by design, not implementation detail): publishing,
+live execution and physical hardware activation always require explicit
+human approval; MERLIN is advisory/drafting only.
+
 ## v1.0 — Cloud operation
 - Render-hosted Studio + PostgreSQL
 - Outbound device channel (Pi initiates WebSocket/MQTT — no port forwarding)

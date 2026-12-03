@@ -7,10 +7,24 @@ simulated. Sessions are in-memory (not persisted).
 """
 
 import uuid
+from types import SimpleNamespace
 
+from runtime.audio_engine import AudioEngine, SimAudioBackend
 from runtime.event_manager import EventManager
 from runtime.experience_director import (
     ExperienceDirector, SimulatedSubsystem)
+from runtime.subsystems import AudioSubsystem
+
+
+class _RehearsalAssets:
+    """Every referenced asset resolves to a sim:// URI so audio cues
+    play deterministically without files (validated at publish)."""
+    def get(self, asset_id):
+        return {}
+    def path_for(self, asset_id):
+        return f"sim://{asset_id}" if asset_id else None
+    def list(self):
+        return []
 
 
 class RehearsalSession:
@@ -21,12 +35,24 @@ class RehearsalSession:
         self.paused = False
         self.events = EventManager(capacity=600)  # bounded ring, no file
         self.subs = {n: SimulatedSubsystem(n)
-                     for n in ("media", "lighting", "audio", "voice",
-                               "physical")}
+                     for n in ("media", "lighting", "voice", "physical")}
         for s in self.subs.values():
             s.set_clock(lambda: self.clock)
+        # Real AudioEngine on the injected clock — rehearsal shows true
+        # bus allocation/ducking/fades while remaining fully simulated.
+        self.audio = AudioEngine(
+            SimAudioBackend(now=lambda: self.clock),
+            on_event=lambda t, m, d=None: self.events.log(
+                t, m, data=d or {}, source="audio"),
+            now=lambda: self.clock,
+            config={"rng_seed": rng_seed}, auto_thread=False)
+        self.subs["audio"] = AudioSubsystem(
+            SimpleNamespace(assets=_RehearsalAssets(), audio=self.audio,
+                            audio_presets={}, resolve_unknown=True))
         for n in unavailable or []:
-            if n in self.subs:
+            if n == "audio":
+                self.audio.backend._available = False
+            elif n in self.subs:
                 self.subs[n]._unavailable = True
         self.director = ExperienceDirector(
             self.subs, self.events, now=lambda: self.clock,
@@ -45,6 +71,7 @@ class RehearsalSession:
         if self.paused:
             return self.director.snapshot()
         self.clock += dt_ms / 1000.0
+        self.audio.pump()
         self.director.tick()
         return self.director.snapshot()
 
@@ -52,7 +79,9 @@ class RehearsalSession:
         return self.director.handle_event(evt)
 
     def set_available(self, name, available):
-        if name in self.subs:
+        if name == "audio":
+            self.audio.backend._available = available
+        elif name in self.subs:
             self.subs[name]._unavailable = not available
 
     def log(self, limit=200, severity=None, etype=None):

@@ -51,6 +51,14 @@ Authorization: Bearer <device-api-token>
 | POST | `/experiences/estop` | `{reason?}` — immediate orchestration cancel + safe state |
 | POST | `/experiences/event` | `{type, source?, data?}` — inject a normalized event (presence, cue completions, sensor hits, manual triggers) |
 | GET | `/experiences/log?limit=&exec_id=` | Director-relevant execution log slice (bounded ring), filterable by execution id |
+| GET | `/audio/status` | AudioEngine snapshot: backend/simulated, buses, duck state, live instances, groups, output devices |
+| POST | `/audio/play` | `{asset_id|path, bus, loop, gain, duration_s, fade_in_ms, dialogue}` → instance id |
+| POST | `/audio/stop` | `{instance?|bus?|fade_out_ms?}` → count stopped |
+| POST | `/audio/stop_all` | Silence every bus |
+| POST | `/audio/volume` | `{level, bus?}` — `master` or any logical bus |
+| POST | `/audio/mute` | `{muted, bus?}` |
+| POST | `/audio/ducking` | Merge ducking policy `{enabled, targets, trigger_buses, amount_pct, attack_ms, release_ms}` |
+| POST | `/audio/test` | `{bus, asset_id|path, duration_s}` — explicit hardware test (no fabricated tones) |
 | POST | `/events/simulate` | `{event, params}` — e.g. `presence`, `presence_lost` |
 | POST | `/animation/state` | `{state, character_id?}` — drive the animation lifecycle to a runtime state (validated against transitions) |
 | POST | `/characters/deploy` | `{profile}` — persist a character animation profile (categories → assets, selection modes, transitions, lighting cues) |
@@ -148,6 +156,8 @@ local development — see Security notes):
 
 - `/api/status`, `/api/control/{awaken,greeting,presence,stop,black,volume,character,restart}`, `/api/events`, `/api/runtime-events`
 - `/characters/api`, `/media/api`, `/experiences/api`, `/devices/api`
+- Audio Lab: `/audio/api/status`, `/audio/api/mixer` (volume|mute|stop|
+  stop_all|ducking), `/audio/api/test`, `/audio/api/presets[/<id>]`
 - Experience Lab: `/experiences/api/<id>/definition` (PUT),
   `/experiences/api/<id>/publish|launch|archive|rollback`,
   `/experiences/api/rehearse[/<sid>/<action>|/state|/log]`,

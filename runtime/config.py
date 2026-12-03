@@ -43,6 +43,15 @@ DEFAULTS = {
     # Sprint 2 — ESP32 coprocessor transport: simulated | none
     "esp32": {"transport": "simulated"},
     "screenshot_enabled": True,
+    # Sprint 5 — audio subsystem. backend: auto|vlc|simulated;
+    # output_device: ALSA/VLC device name (None = system default).
+    "audio": {
+        "backend": "auto",
+        "output_device": None,
+        "master_volume": 60,
+        "max_output": 90,
+        "ducking": None,          # overrides engine default policy
+    },
 }
 
 ENV_MAP = {
@@ -55,6 +64,7 @@ ENV_MAP = {
     "MM_ORIENTATION": ("orientation", str),
     "MM_PLAYER": ("player", str),
     "MM_VOLUME": ("volume", int),
+    "MM_AUDIO_BACKEND": ("audio_backend", str),
 }
 
 
@@ -62,6 +72,9 @@ class Config:
     def __init__(self, values):
         for k, v in DEFAULTS.items():
             setattr(self, k, values.get(k, v))
+        self.audio = dict(self.audio or {})
+        if getattr(self, "audio_backend", None):
+            self.audio["backend"] = self.audio_backend
         Path(self.media_dir).mkdir(parents=True, exist_ok=True)
         Path(self.log_file).parent.mkdir(parents=True, exist_ok=True)
 
@@ -97,4 +110,5 @@ class Config:
             "display": self.display,
             "esp32": {k: v for k, v in (self.esp32 or {}).items()
                       if "token" not in k and "password" not in k},
+            "audio": dict(self.audio or {}),
         }

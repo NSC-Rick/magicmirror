@@ -37,6 +37,8 @@ def _compiled_definition(exp, version=None):
             "max_duration_s": d.get("max_duration_s"),
             "cooldown_s": d.get("cooldown_s", 30),
             "vars": d.get("vars") or {},
+            "audio_groups": d.get("audio_groups") or {},
+            "audio_ducking": d.get("audio_ducking"),
             "published_at": datetime.now(timezone.utc).isoformat(),
         },
         "scenes": d.get("scenes") or [],
@@ -137,6 +139,10 @@ def detail_page(exp_id):
             stages=EXPERIENCE_STAGES, effects=effects + presets,
             categories=C.MEDIA_CATEGORIES, errors=res["errors"],
             warnings=res["warnings"],
+            audio_buses=[b for b in C.AUDIO_BUSES
+                         if b != C.AUDIO_BUS_MASTER],
+            audio_assets=[a.to_dict() for a in assets
+                          if a.asset_type in ("audio", "sound_effect")],
             asset_dicts=[a.to_dict() for a in assets])
     return render_template(
         "experience_detail.html", experience=exp, assets=assets,
@@ -478,12 +484,16 @@ def api_monitor():
     try:
         st = ad.status()
         ds = ad.director_status()
+        ev = ad.events(limit=30)
+        audio = ad.audio_status() if hasattr(ad, "audio_status") else {}
     except (DeviceError, AttributeError) as e:
         return jsonify(err("device_error", str(e))), 502
     return jsonify(ok({"device": {"id": device.id, "name": device.name,
                                   "mode": device.mode},
                        "runtime": st.get("data", st),
-                       "director": ds.get("data", ds).get("director")}))
+                       "director": ds.get("data", ds).get("director"),
+                       "events": ev.get("data", ev).get("events", []),
+                       "audio": audio.get("data", audio).get("audio")}))
 
 
 @bp.route("/api/monitor/<action>", methods=["POST"])

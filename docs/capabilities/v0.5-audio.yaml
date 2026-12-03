@@ -1,0 +1,82 @@
+# Magic Mirror — structured capability contract (v0.5.0)
+# Machine-readable summary for tooling/MERLIN ingestion. Authored to
+# match implementation — update alongside code changes.
+release: "0.5.0"
+domain: audio
+
+buses:
+  - master            # global multiplier + mute
+  - character_voice   # dialogue; default ducking trigger
+  - character_media   # embedded video audio (drives libVLC player volume)
+  - ambience          # soundscapes, loops; default duck target
+  - sound_effects     # one-shots; concurrency 4
+  - music             # background music; concurrency 1
+
+backend:
+  contract: pluggable
+  real: libvlc   # one MediaPlayer per instance; WAV/MP3/OGG/FLAC/M4A
+  simulated: sim # deterministic, injectable clock, labeled simulated
+  selection: config.audio.backend = auto|vlc|simulated
+  output_device: config.audio.output_device (ALSA/VLC name, null=default)
+
+effective_volume:
+  formula: master_pct * bus_pct * (1 - duck_pct/100) * gain_pct / 1e4
+  ceiling: config.audio.max_output (default 90)
+  defaults: {master: 60, buses: 80}
+
+ducking:
+  triggers: [character_voice, dialogue_flag, duck_hold]
+  targets_default: [ambience, music, sound_effects, character_media]
+  params: {amount_pct: 60, attack_ms: 150, release_ms: 400, enabled: true}
+  holds: ref-counted duck_hold/duck_release (embedded video dialogue)
+
+concurrency: {character_voice: 1, character_media: 1, ambience: 2,
+              sound_effects: 4, music: 1, master: 8}
+overflow_policy: steal-lowest-priority | reject-lower-priority
+
+cue_types:
+  - audio.play        # {asset_id|clip|path|group, bus, gain, loop,
+                      #  fade_in_ms, duration_s, dialogue, priority}
+  - audio.loop
+  - audio.play_group  # seeded RNG pick from definition audio_groups
+  - audio.stop        # {bus?, instance?, fade_out_ms?}
+  - audio.stop_all
+  - audio.pause / audio.resume  # {bus?|instance?}
+  - audio.fade        # {bus?|instance?, to, duration_ms, stop_at_end}
+  - audio.set_volume  # {bus|master, level}
+  - audio.set_mute    # {bus|master, muted}
+  - audio.apply_preset # {preset: name|definition}
+
+resources: audio:<bus>  # per-bus serialization; independent buses parallel
+
+events_emitted: [audio_started, audio_completed, audio_failed,
+                 audio_stopped, audio_ducked, audio_restored]
+
+definition_fields:
+  experience.audio_groups: {name: [asset_id|{asset_id|path}, ...]}
+  experience.audio_ducking: ducking-policy-override
+  media_cue_params.dialogue: true  # embedded dialogue -> duck hold
+
+runtime_api: [GET /audio/status, POST /audio/play, /audio/stop,
+              /audio/stop_all, /audio/volume, /audio/mute,
+              /audio/ducking, /audio/test]
+
+studio:
+  audio_lab: /audio/ (mixer, ducking, sound designer, presets)
+  asset_fields: [audio_bus, default_gain, is_dialogue, sample_rate,
+                 channels, category(audio_categories)]
+  character_field: acoustic_profile (JSON: voice_bus, voice_gain,
+    media_gain, max_output, ambience, awakening, departure, reactions,
+    music, fade_in_ms, fade_out_ms, ducking{enabled,amount_pct})
+  preset_table: audio_presets {name, description, definition}
+
+audio_categories: [character_dialogue, character_vocalization,
+  ambient_soundscape, awakening_effect, departure_effect,
+  reaction_effect, environmental_effect, mechanical_effect,
+  magical_effect, horror_effect, music, system_tone]
+
+safety:
+  estop: audio.safe_state() silences all buses + clears duck holds
+  startup: no spontaneous playback; conservative default levels
+  rehearsal: SimAudioBackend only — cannot reach hardware
+  queues: bounded by per-bus concurrency limits

@@ -32,6 +32,9 @@ def _cue(cid, ctype, params=None, **kw):
 
 
 NORTH_POLE = {
+    "seed_rev": 2,   # bumped when the seeded structure changes —
+                     # draft copies at an older rev are upgraded; owner-
+                     # edited or published copies are left alone.
     "entry_scene": "dormant",
     "activation": {
         "auto": True, "trigger": "presence_confirmed",
@@ -48,7 +51,7 @@ NORTH_POLE = {
             "cues": [
                 _cue("d_black", "media.black"),
                 _cue("d_lights_off", "lighting.off"),
-                _cue("d_audio_off", "audio.stop"),
+                _cue("d_audio_off", "audio.stop_all"),
             ],
             "transitions": [
                 {"event": "presence_confirmed", "to_scene": "anticipation"},
@@ -63,8 +66,13 @@ NORTH_POLE = {
                      {"effect": "twinkle", "zone": "perimeter",
                       "color": "#ffd166"}),
                 _cue("a_bells", "audio.play",
-                     {"clip": "sleigh_bells", "volume": 30,
-                      "sim_duration_ms": 6000}),
+                     {"clip": "sleigh_bells", "bus": "sound_effects",
+                      "gain": 30, "fade_in_ms": 2000,
+                      "duration_s": 6, "sim_duration_ms": 6000}),
+                _cue("a_amb", "audio.loop",
+                     {"clip": "north_pole_ambient", "bus": "ambience",
+                      "gain": 15, "fade_in_ms": 3000},
+                     shared=True),
                 _cue("a_advance", "control.transition",
                      {"to_scene": "manifestation"},
                      trigger={"type": "offset_ms", "offset_ms": 6000}),
@@ -84,8 +92,13 @@ NORTH_POLE = {
                 _cue("m_warm", "lighting.transition",
                      {"effect": "breathing", "color": "#e25822",
                       "zone": "perimeter"}),
+                _cue("m_magic", "audio.play",
+                     {"clip": "magical_chime", "bus": "sound_effects",
+                      "gain": 45, "duration_s": 3,
+                      "sim_duration_ms": 1500}),
                 _cue("m_scape", "audio.loop",
-                     {"clip": "christmas_soundscape", "volume": 20}),
+                     {"clip": "christmas_soundscape", "bus": "ambience",
+                      "gain": 20}),
             ],
             "transitions": [
                 {"event": "playback_completed", "to_scene": "greeting"},
@@ -98,7 +111,7 @@ NORTH_POLE = {
             "cues": [
                 _cue("g_clip", "media.play_category",
                      {"category": "greeting", "character_id": "santa",
-                      "sim_duration_ms": 4000},
+                      "dialogue": True, "sim_duration_ms": 4000},
                      required=True,
                      completion={"type": "adapter"}),
                 _cue("g_voice", "voice.dialogue",
@@ -120,7 +133,13 @@ NORTH_POLE = {
                      {"category": "idle", "character_id": "santa",
                       "loop": True}),
                 _cue("e_ambient", "audio.loop",
-                     {"clip": "north_pole_ambient", "volume": 15}),
+                     {"clip": "north_pole_ambient", "bus": "ambience",
+                      "gain": 15}),
+                _cue("e_react", "audio.play_group",
+                     {"group": "santa_reactions", "bus": "sound_effects",
+                      "gain": 25},
+                     trigger={"type": "on_event",
+                              "event": "speech_completed"}),
                 _cue("e_listen", "voice.listen",
                      {"sim_duration_ms": 2000}),
                 _cue("e_festive", "lighting.effect",
@@ -140,13 +159,18 @@ NORTH_POLE = {
             "cues": [
                 _cue("f_clip", "media.play_category",
                      {"category": "farewell", "character_id": "santa",
-                      "sim_duration_ms": 3000},
+                      "dialogue": True, "sim_duration_ms": 3000},
                      completion={"type": "adapter"}),
                 _cue("f_fade", "lighting.fade",
                      {"color": "#000000", "zone": "perimeter",
                       "duration_ms": 3000}),
                 _cue("f_sting", "audio.play",
-                     {"clip": "departure_sting", "volume": 40,
+                     {"clip": "departure_sting", "bus": "sound_effects",
+                      "gain": 40, "duration_s": 3,
+                      "sim_duration_ms": 2500}),
+                _cue("f_bells", "audio.play",
+                     {"clip": "sleigh_bells", "bus": "sound_effects",
+                      "gain": 25, "duration_s": 4,
                       "sim_duration_ms": 2500}),
             ],
             "transitions": [
@@ -160,7 +184,8 @@ NORTH_POLE = {
             "cues": [
                 _cue("r_black", "media.black", required=True),
                 _cue("r_lights", "lighting.off"),
-                _cue("r_audio", "audio.stop"),
+                _cue("r_audio", "audio.stop",
+                     {"fade_out_ms": 1500}, required=True),
                 _cue("r_fx", "physical.stop"),
             ],
             "timeout_s": 10, "timeout_behavior": "abort",
@@ -192,5 +217,13 @@ def seed_experience(db_session=None):
         sess.add(exp)
         sess.flush()
         created.append(exp.id)
+    else:
+        # Upgrade seeded structure on DRAFT copies only — published or
+        # owner-edited definitions are never touched.
+        cur = exp.definition_dict or {}
+        if (exp.status or "draft") == "draft" and \
+                cur.get("seed_rev") != NORTH_POLE["seed_rev"]:
+            exp.definition_dict = NORTH_POLE
+            created.append(f"{exp.id}:rev{NORTH_POLE['seed_rev']}")
     sess.commit()
     return created

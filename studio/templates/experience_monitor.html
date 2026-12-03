@@ -52,27 +52,36 @@ async function refresh() {
   const d = r.director, rt = r.runtime;
   if (!d) { dState.innerHTML = '<span class="dim">director offline — runtime state: '
     + (rt && rt.state || '?') + '</span>'; dCues.innerHTML = dRes.innerHTML = dEvents.textContent = ''; return; }
-  const e = d.execution || {};
+  const running = d.state === 'running', cues = d.cues || {};
   dState.innerHTML = `<table class="tbl">
     <tr><td class="dim">runtime</td><td>${r.device.name} · ${rt.state||'?'}${rt.simulated?' · sim':''}</td></tr>
-    <tr><td class="dim">presence</td><td>${d.presence||'—'}</td></tr>
-    <tr><td class="dim">experience</td><td>${e.experience||'—'} ${e.version?'v'+e.version:''} <span class="badge">${e.stage||'idle'}</span></td></tr>
-    <tr><td class="dim">character</td><td>${e.character_id||'—'}</td></tr>
-    <tr><td class="dim">scene</td><td>${e.scene||'—'} · ${e.scene_elapsed_s!==undefined?Math.round(e.scene_elapsed_s)+'s':''} / exp ${e.elapsed_s!==undefined?Math.round(e.elapsed_s)+'s':''}</td></tr>
-    <tr><td class="dim">exec id</td><td class="mono">${e.exec_id||'—'}</td></tr>
-    <tr><td class="dim">cooldown</td><td>${d.cooldown_until_s?Math.round(d.cooldown_until_s)+'s':'—'}</td></tr></table>`;
+    <tr><td class="dim">presence</td><td>${d.presence||'—'}${d.presence_ms?' · '+Math.round(d.presence_ms)+'ms':''}</td></tr>
+    <tr><td class="dim">experience</td><td>${d.name||d.exp_id||'—'} ${d.version?'v'+d.version:''} <span class="badge">${running?(d.stage||'active'):(d.state||'idle')}</span></td></tr>
+    <tr><td class="dim">scene</td><td>${running?(d.scene_id||'—')+' · '+Math.round((d.scene_elapsed_ms||0)/1000)+'s / exp '+Math.round((d.elapsed_ms||0)/1000)+'s':'—'}</td></tr>
+    <tr><td class="dim">exec id</td><td class="mono">${d.exec_id||'—'}</td></tr>
+    <tr><td class="dim">cooldown</td><td>${d.cooldown_s_remaining?Math.round(d.cooldown_s_remaining)+'s':'—'}</td></tr>
+    <tr><td class="dim">holds</td><td>${d.manual_hold?'manual override ':''}${d.maintenance_block?'maintenance':''}${(!d.manual_hold&&!d.maintenance_block)?'—':''}</td></tr></table>`;
   dCues.innerHTML =
-    `<div class="dim">pending</div> ${cueRows(e.pending,'') || '—'}` +
-    `<div class="dim">active</div> ${cueRows(e.active,'cyan') || '—'}` +
-    `<div class="dim">done</div> ${cueRows(e.completed,'ok') || '—'}` +
-    `<div class="dim">failed</div> ${cueRows(e.failed,'danger') || '—'}`;
+    `<div class="dim">scheduled</div> ${cueRows(cues.scheduled,'') || '—'}` +
+    `<div class="dim">active</div> ${cueRows(cues.active||cues.dispatched,'cyan') || '—'}` +
+    `<div class="dim">done</div> ${cueRows(cues.completed,'ok') || '—'}` +
+    `<div class="dim">failed</div> ${cueRows(cues.failed,'danger') || '—'}`;
   dRes.innerHTML = '<table class="tbl">' +
-    Object.entries(e.resources || {}).map(([k,v]) =>
+    Object.entries(d.resources || {}).map(([k,v]) =>
       `<tr><td class="dim">${k}</td><td>${v}</td></tr>`).join('') +
     Object.entries(d.subsystems || {}).map(([k,v]) =>
-      `<tr><td class="dim">${k}</td><td>${v ? 'available' : '<span class="err">down</span>'}</td></tr>`).join('') +
+      `<tr><td class="dim">${k}${v.simulated?' (sim)':''}</td><td>${v.available ? 'available' : '<span class="err">down</span>'}</td></tr>`).join('') +
     '</table>';
-  dEvents.textContent = (d.recent_events || []).map(ev =>
+  const a = r.audio;
+  if (a) dRes.innerHTML += `<div class="dim mt">audio · ${a.backend}${a.simulated?' (sim)':''}</div>` +
+    '<table class="tbl">' +
+    `<tr><td class="dim">master</td><td>${a.master.volume}%${a.master.muted?' muted':''} · ceiling ${a.ceiling}%</td></tr>` +
+    Object.entries(a.buses||{}).map(([b,v]) =>
+      `<tr><td class="dim">${b}</td><td>${v.volume}%${v.muted?' muted':''}${(a.duck_pct&&a.duck_pct[b])?' · ducked '+Math.round(a.duck_pct[b])+'%':''}</td></tr>`).join('') +
+    (a.instances||[]).map(i =>
+      `<tr><td class="dim">▸ ${i.bus}</td><td>${i.label}${i.loop?' ⟳':''} · ${i.state}</td></tr>`).join('') +
+    '</table>';
+  dEvents.textContent = (r.events || []).map(ev =>
     `${(ev.timestamp||'').slice(11,19)} ${ev.event_type||ev.type}: ${ev.message||JSON.stringify(ev.data||{})}`).join('\n') || '—';
   dEvents.scrollTop = dEvents.scrollHeight;
 }

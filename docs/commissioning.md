@@ -1,5 +1,64 @@
 # Commissioning Checklists
 
+## v0.5.0 — Audio Engine & Audio Lab
+
+All items are **owner bench procedures — none claimed verified on
+hardware**. Simulated paths are covered by `tests/test_audio.py`.
+
+### 1. Audio device detection
+- Studio → Audio Lab → "outputs:" line lists backend-reported devices.
+- Pi 5 has **no onboard analog jack** — use HDMI audio or a USB DAC.
+- Pi 3 analog jack works via ALSA `default`/`bcm2835 Headphones`.
+
+### 2. Output device selection
+- Set `audio.output_device` in `runtime/config.yaml` (ALSA/VLC device
+  name; `null` = system default). Restart runtime; `/audio/status`
+  shows `backend: libvlc`.
+
+### 3. Individual bus playback
+- Audio Lab → Sound Designer → pick asset + bus → **Test on Runtime**
+  → audible only on that bus's output; mixer shows the instance.
+
+### 4. Concurrent video + audio
+- Play a video clip, then test an `ambience` bus asset — both audible;
+  no video interruption.
+
+### 5. Embedded video audio volume
+- Mixer `character_media` slider adjusts embedded video audio live.
+
+### 6. Dialogue ducking
+- Loop ambience; trigger a `dialogue`-flagged play (or media cue with
+  `dialogue: true`) → ambience ducks ~`amount_pct`, restores after
+  `release_ms`. Verify no premature restore across overlapping lines.
+
+### 7. Fades and transitions
+- `fade_in_ms` on a play cue ramps up; `audio.fade`/`stop` with
+  `fade_out_ms` ramps down then stops (monitor instance states).
+
+### 8. Experience Director audio sync
+- Rehearse North Pole: cues land on expected buses; `audio_started`/
+  `audio_completed` events appear in the rehearsal log; instance
+  telemetry shows bus, loop, gain.
+
+### 9. Hardware disconnection / recovery
+- Pull the USB audio device mid-experience → backend reports
+  unavailable; optional audio cues fail soft, video continues.
+  Reconnect → next cue plays.
+
+### 10. Emergency stop
+- Monitor → E-STOP → all buses silence immediately, `audio_stopped`
+  logged; nothing orphaned after abort either.
+
+### 11. Runtime restart / safe startup
+- `systemctl restart magicmirror-runtime` → no spontaneous audio;
+  `audio.status` returns sane defaults (master 60, ceiling 90).
+
+### 12. Complete North Pole acoustic walkthrough
+- Full run: bells+ambience fade in (anticipation) → magical chime
+  (manifestation) → greeting dialogue ducks ambience → engagement
+  ambience loop + reaction group → farewell bells + dialogue →
+  recovery fades all audio → dormant silence + cooldown.
+
 ## v0.4.0 — Experience Director & Experience Lab
 
 All items below are **owner bench procedures — none are claimed verified

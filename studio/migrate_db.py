@@ -44,6 +44,13 @@ ADDITIVE_COLUMNS = [
     ("experiences", "tags", "TEXT"),
     ("experiences", "intensity", "VARCHAR(20)"),
     ("experiences", "sync_state", "VARCHAR(20)"),
+    # Sprint 5 — audio subsystem
+    ("media_assets", "sample_rate", "INTEGER"),
+    ("media_assets", "channels", "INTEGER"),
+    ("media_assets", "audio_bus", "VARCHAR(24)"),
+    ("media_assets", "default_gain", "INTEGER"),
+    ("media_assets", "is_dialogue", "BOOLEAN"),
+    ("characters", "acoustic_profile", "TEXT"),
 ]
 
 

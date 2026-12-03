@@ -33,6 +33,12 @@ class MediaAsset(db.Model):
     aspect_ratio = db.Column(db.String(16), default="")  # Sprint 2
     has_audio = db.Column(db.Boolean, default=False)
     loop_eligible = db.Column(db.Boolean, default=True)
+    # Sprint 5 — audio-specific metadata
+    sample_rate = db.Column(db.Integer, nullable=True)
+    channels = db.Column(db.Integer, nullable=True)
+    audio_bus = db.Column(db.String(24), default="")      # suggested bus
+    default_gain = db.Column(db.Integer, default=100)     # cue gain %
+    is_dialogue = db.Column(db.Boolean, default=False)    # duck trigger
     enabled = db.Column(db.Boolean, default=True)
     sync_state = db.Column(db.String(20), default="local")
     version = db.Column(db.Integer, default=1)
@@ -74,6 +80,12 @@ class MediaAsset(db.Model):
             "aspect_ratio": self.aspect_ratio,
             "has_audio": self.has_audio,
             "loop_eligible": self.loop_eligible,
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+            "audio_bus": self.audio_bus or "",
+            "default_gain": self.default_gain
+            if self.default_gain is not None else 100,
+            "is_dialogue": bool(self.is_dialogue),
             "enabled": self.enabled,
             "sync_state": self.sync_state or "local",
             "version": self.version,

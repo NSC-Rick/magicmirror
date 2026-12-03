@@ -31,6 +31,8 @@ def _apply_fields(char, payload):
             setattr(char, f, payload[f])
     if "capabilities" in payload:
         char.capabilities_list = payload["capabilities"] or []
+    if "acoustic_profile" in payload:
+        char.acoustic_profile_dict = payload["acoustic_profile"] or {}
 
 
 # -- pages ------------------------------------------------------------------
@@ -56,6 +58,8 @@ def detail_page(char_id):
         response_categories=C.RESPONSE_CATEGORIES,
         rendering_modes=C.RENDERING_MODES,
         media_categories=C.MEDIA_CATEGORIES,
+        audio_buses=C.AUDIO_BUSES,
+        audio_categories=C.AUDIO_CATEGORIES,
     )
 
 

@@ -47,6 +47,16 @@ class RuntimeContext:
             config, on_event=self._on_esp32_event, event_log=self.events)
         self.animations = AnimationEngine(
             self.sm, self.media, self.events, self.assets, esp32=self.esp32)
+        # AudioEngine — layered buses feeding the same output device as
+        # video. character_media bus level drives the libVLC video
+        # player's audio so embedded dialogue ducks with the mix.
+        from .audio_engine import create_audio_engine
+        self.audio = create_audio_engine(
+            {"audio": dict(getattr(config, "audio", {}) or {})},
+            self.events,
+            media_volume_cb=lambda pct: self.media.set_volume(pct))
+        self.audio.on_event = self._on_audio_event
+        self.audio_presets = {}
         # Experience Director — orchestration on top of existing engines.
         from .experience_director import ExperienceDirector
         from .subsystems import build_subsystems
@@ -98,6 +108,14 @@ class RuntimeContext:
                 {"type": etype, "source": "media",
                  "data": {"status": snapshot.get("status"),
                           "asset_name": snapshot.get("asset_name")}})
+
+    def _on_audio_event(self, etype, message, data=None):
+        """AudioEngine events → log + Director (cue completions etc.)."""
+        self.events.log(etype, message, device_id=self.config.device_id,
+                        source="audio", data=data or {})
+        if etype in ("audio_completed", "audio_failed", "audio_stopped"):
+            self.director.handle_event(
+                {"type": etype, "source": "audio", "data": data or {}})
 
     def _on_esp32_event(self, name, params):
         """Inbound coprocessor sensor event → state machine stimulus."""

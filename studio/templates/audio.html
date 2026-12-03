@@ -1,0 +1,177 @@
+{% extends "base.html" %}
+{% block title %}Audio Lab — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div><h2>Audio Lab</h2>
+    <div class="desc">Buses, ducking and sound design for the runtime
+      AudioEngine <span id="backendBadge"></span></div></div>
+  <div class="btn-row">
+    <select id="devSel">{% for d in devices %}
+      <option value="{{ d.id }}">{{ d.name }} ({{ d.mode }})</option>
+    {% endfor %}</select>
+    <button class="btn" onclick="refresh()">Refresh</button>
+    <button class="btn danger" onclick="stopAll()">Stop All</button>
+  </div>
+</div>
+
+<div class="grid cols-2">
+  <div class="card">
+    <h3>Mixer</h3>
+    <div id="mixer"><div class="dim">connecting…</div></div>
+    <h4 class="mt">Ducking</h4>
+    <div class="form-row">
+      <div><label><input type="checkbox" id="dk_en" checked> enabled</label></div>
+      <div><label>amount %</label><input id="dk_amt" type="number" value="60" min="0" max="100"></div>
+      <div><label>attack ms</label><input id="dk_atk" type="number" value="150"></div>
+      <div><label>release ms</label><input id="dk_rel" type="number" value="400"></div>
+      <button class="btn sm" onclick="saveDuck()">Apply</button>
+    </div>
+    <div id="devInfo" class="dim mt"></div>
+  </div>
+  <div class="card">
+    <h3>Active Instances</h3>
+    <div id="insts"><div class="dim">—</div></div>
+  </div>
+</div>
+
+<div class="grid cols-2">
+  <div class="card">
+    <h3>Sound Designer</h3>
+    <div class="form-row">
+      <div><label>Asset</label><select id="sd_asset">
+        {% for a in assets %}<option value="{{ a.id }}">{{ a.name }}
+          ({{ a.category or a.asset_type }})</option>{% endfor %}
+      </select></div>
+      <div><label>Bus</label><select id="sd_bus">
+        {% for b in buses %}<option>{{ b }}</option>{% endfor %}
+      </select></div>
+      <div><label>Gain %</label><input id="sd_gain" type="number" value="100" min="0" max="200"></div>
+      <div><label><input type="checkbox" id="sd_loop"> loop</label></div>
+      <div><label><input type="checkbox" id="sd_dlg"> dialogue</label></div>
+    </div>
+    <div class="form-row">
+      <div><label>Category</label><select id="sd_cat"><option value="">—</option>
+        {% for c in audio_categories %}<option>{{ c }}</option>{% endfor %}
+      </select></div>
+      <div><label>Sample rate</label><input id="sd_sr" type="number" placeholder="auto"></div>
+      <div><label>Channels</label><input id="sd_ch" type="number" placeholder="auto"></div>
+    </div>
+    <div class="btn-row">
+      <button class="btn sm primary" onclick="saveAsset()">Save Asset Meta</button>
+      <button class="btn sm" onclick="previewLocal()">Browser Preview</button>
+      <button class="btn sm cyan" onclick="testLive()">Test on Runtime</button>
+    </div>
+    <div class="dim">Preview plays in this browser only; “Test on Runtime”
+      is an explicit live action and is labeled simulated when the
+      device is.</div>
+    <audio id="preview" controls style="width:100%;margin-top:8px"></audio>
+  </div>
+  <div class="card">
+    <h3>Acoustic Presets</h3>
+    <div class="form-row">
+      <div><label>Name</label><input id="pr_name" placeholder="festive_ambient"></div>
+      <div><label>Description</label><input id="pr_desc"></div>
+      <button class="btn sm primary" onclick="savePreset()">Save Current Mix</button>
+    </div>
+    <div id="presets">
+      {% for p in presets %}
+      <div class="card sm flex-between"><span><b>{{ p.name }}</b>
+        <span class="dim">{{ p.description }}</span></span>
+        <span class="btn-row">
+          <button class="btn sm" onclick="applyPreset('{{ p.id }}')">Apply to Runtime</button>
+          <button class="btn sm danger" onclick="delPreset('{{ p.id }}')">×</button>
+        </span></div>
+      {% else %}<div class="empty">No presets yet.</div>{% endfor %}
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+let SNAP = null;
+async function mixer(action, body) {
+  try {
+    const r = await post('/audio/api/mixer',
+      Object.assign({device_id: devSel.value, action}, body || {}));
+    refresh(); return r;
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function refresh() {
+  let r;
+  try { r = await api('/audio/api/status?device_id=' + devSel.value); }
+  catch (e) { mixer.innerHTML = '<div class="err">' + e.message + '</div>'; return; }
+  const a = (r.audio) || (r.data && r.data.audio);
+  if (!a) { mixer.innerHTML = '<div class="dim">no audio engine</div>'; return; }
+  SNAP = a;
+  backendBadge.innerHTML = `<span class="badge ${a.simulated?'':'ok'}">${a.backend}${a.simulated?' · simulated':''}</span>`;
+  mixer.innerHTML = `<div class="form-row"><div><label>MASTER</label>
+    <input type="range" min="0" max="100" value="${a.master.volume}" onchange="mixer('volume',{bus:'master',level:this.value})">
+    ${a.master.volume}%</div><div><label><input type="checkbox" ${a.master.muted?'checked':''} onchange="mixer('mute',{bus:'master',muted:this.checked})"> mute</label></div></div>` +
+    Object.entries(a.buses).map(([b,v]) => `
+    <div class="form-row"><div><label>${b}${a.duck_pct[b]?' <span class="badge cyan">ducked '+Math.round(a.duck_pct[b])+'%</span>':''}</label>
+      <input type="range" min="0" max="100" value="${v.volume}" onchange="mixer('volume',{bus:'${b}',level:this.value})">${v.volume}%</div>
+      <div><label><input type="checkbox" ${v.muted?'checked':''} onchange="mixer('mute',{bus:'${b}',muted:this.checked})"> mute</label>
+      <button class="btn sm" onclick="mixer('stop',{bus:'${b}'})">stop</button></div></div>`).join('');
+  insts.innerHTML = (a.instances||[]).map(i =>
+    `<div class="dim mono">[${i.bus}] ${i.label}${i.loop?' ⟳':''} · ${i.state} · ${i.elapsed_s}s
+     <button class="btn sm danger" onclick="mixer('stop',{instance:'${i.id}'})">×</button></div>`).join('') || '<div class="dim">idle</div>';
+  devInfo.textContent = 'outputs: ' + (a.output_devices||[]).join(', ') +
+    ' · ceiling ' + a.ceiling + '%';
+  if (a.duck_policy) { dk_en.checked = a.duck_policy.enabled !== false;
+    dk_amt.value = a.duck_policy.amount_pct ?? 60;
+    dk_atk.value = a.duck_policy.attack_ms ?? 150;
+    dk_rel.value = a.duck_policy.release_ms ?? 400; }
+}
+async function stopAll() {
+  if (!confirm('Stop all runtime audio?')) return;
+  mixer('stop_all', {});
+}
+async function saveDuck() {
+  mixer('ducking', {policy: {enabled: dk_en.checked,
+    amount_pct: +dk_amt.value, attack_ms: +dk_atk.value,
+    release_ms: +dk_rel.value}});
+}
+function previewLocal() {
+  preview.src = '/media/file/' + sd_asset.value; preview.play();
+}
+async function testLive() {
+  try { const r = await post('/audio/api/test', {device_id: devSel.value,
+    bus: sd_bus.value, asset_id: sd_asset.value, duration_s: 3});
+    toast('test started' + (r.simulated ? ' (simulated)' : ''));
+    refresh();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function saveAsset() {
+  try { await api('/media/api/' + sd_asset.value, {method: 'PUT', json: {
+    audio_bus: sd_bus.value, default_gain: +sd_gain.value,
+    is_dialogue: sd_dlg.checked, category: sd_cat.value || undefined,
+    sample_rate: sd_sr.value ? +sd_sr.value : undefined,
+    channels: sd_ch.value ? +sd_ch.value : undefined}});
+    toast('saved'); } catch (e) { toast(e.message, 'err'); }
+}
+async function savePreset() {
+  if (!pr_name.value || !SNAP) return toast('name + live status needed', 'err');
+  try { await post('/audio/api/presets', {name: pr_name.value,
+    description: pr_desc.value, definition: {
+      buses: Object.fromEntries(Object.entries(SNAP.buses).map(([b,v])=>[b,v.volume])),
+      ducking: SNAP.duck_policy}});
+    toast('saved'); location.reload();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function applyPreset(pid) {
+  const p = await api('/audio/api/presets');
+  const def = (p.presets.find(x=>x.id===pid)||{}).definition || {};
+  if (def.ducking) await mixer('ducking', {policy: def.ducking});
+  if (def.buses) for (const [b,v] of Object.entries(def.buses))
+    await mixer('volume', {bus: b, level: v});
+  toast('preset applied');
+}
+async function delPreset(pid) {
+  if (!confirm('Delete preset?')) return;
+  try { await api('/audio/api/presets/' + pid, {method:'DELETE'}); location.reload(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+refresh(); setInterval(refresh, 3000);
+</script>
+{% endblock %}

@@ -40,6 +40,7 @@ def create_app(config_object=Config):
     from .routes.control import bp as control_bp
     from .routes.lighting import bp as lighting_bp
     from .routes.esp32 import bp as esp32_bp
+    from .routes.audio import bp as audio_bp
 
     app.register_blueprint(main_bp)
     app.register_blueprint(characters_bp, url_prefix="/characters")
@@ -52,6 +53,7 @@ def create_app(config_object=Config):
     app.register_blueprint(control_bp, url_prefix="/api")
     app.register_blueprint(lighting_bp, url_prefix="/lighting")
     app.register_blueprint(esp32_bp, url_prefix="/esp32")
+    app.register_blueprint(audio_bp, url_prefix="/audio")
 
     @app.context_processor
     def inject_globals():

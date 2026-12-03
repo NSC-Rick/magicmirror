@@ -157,7 +157,14 @@ class ExperienceDirector:
             raise DirectorError("active_experience",
                                 "cannot redeploy active experience")
         self._defs[exp_id] = definition
-        cfg = (definition.get("experience") or {}).get("activation") or {}
+        exp = definition.get("experience") or {}
+        groups = exp.get("audio_groups") or {}
+        audio = self.subsystems.get("audio")
+        if groups and hasattr(audio, "register_groups"):
+            audio.register_groups(groups)
+        if exp.get("audio_ducking") and getattr(audio, "engine", None):
+            audio.engine.set_ducking(exp["audio_ducking"])
+        cfg = exp.get("activation") or {}
         self._sensor_cfg.update({k: v for k, v in cfg.items()
                                  if k in self._sensor_cfg})
         self._log("experience_requested",
@@ -791,6 +798,7 @@ class ExperienceDirector:
         ex = self._exec or {}
         p = self._presence
         return {
+            "_exec_id": ex.get("id"), "_corr": ex.get("corr"),
             "presence": p["state"], "presence_ms": p["present_ms"],
             "proximity": p["proximity"],
             "scene_elapsed_ms":

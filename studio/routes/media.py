@@ -166,7 +166,9 @@ def api_upload():
 # Fields that live in the on-device asset index meta — a change to any of
 # these on a deployed asset requires a metadata sync (no file retransfer).
 SYNC_FIELDS = ("name", "category", "character_id", "enabled",
-               "loop_eligible", "asset_type")
+               "loop_eligible", "asset_type", "audio_bus",
+               "default_gain", "is_dialogue")
+AUDIO_EDIT_FIELDS = ("sample_rate", "channels")
 
 
 def _meta_payload(asset):
@@ -177,6 +179,11 @@ def _meta_payload(asset):
         "enabled": bool(asset.enabled),
         "loop_eligible": bool(asset.loop_eligible),
         "asset_type": asset.asset_type,
+        "audio_bus": asset.audio_bus or "",
+        "default_gain": asset.default_gain
+        if asset.default_gain is not None else 100,
+        "is_dialogue": bool(asset.is_dialogue),
+        "duration_sec": asset.duration_sec,
     }
 
 
@@ -246,10 +253,21 @@ def api_update(asset_id):
     if "asset_type" in p and p["asset_type"] not in C.ASSET_TYPES:
         return jsonify(err(C.ERR_VALIDATION,
                            f"unknown asset_type '{p['asset_type']}'")), 400
+    if "audio_bus" in p and p["audio_bus"] and \
+            p["audio_bus"] not in C.AUDIO_BUSES:
+        return jsonify(err(C.ERR_VALIDATION,
+                           f"unknown audio bus '{p['audio_bus']}'")), 400
+    if "default_gain" in p and not \
+            (0 <= int(p["default_gain"]) <= 200):
+        return jsonify(err(C.ERR_VALIDATION,
+                           "default_gain must be 0-200")), 400
 
     changed = {f for f in SYNC_FIELDS if f in p
                and getattr(asset, f) != p[f]}
     for f in SYNC_FIELDS:
+        if f in p:
+            setattr(asset, f, p[f])
+    for f in AUDIO_EDIT_FIELDS:
         if f in p:
             setattr(asset, f, p[f])
     if "description" in p:

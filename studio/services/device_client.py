@@ -247,3 +247,41 @@ class RuntimeClient:
     def director_log(self, limit=100, exec_id=None):
         q = f"?limit={limit}" + (f"&exec_id={exec_id}" if exec_id else "")
         return self._request("GET", f"/experiences/log{q}")
+
+    # -- audio ---------------------------------------------------------------
+
+    def audio_status(self):
+        return self._request("GET", "/audio/status")
+
+    def audio_play(self, asset_id=None, path=None, bus=None, loop=False,
+                   gain=100, duration_s=None, dialogue=False):
+        return self._request("POST", "/audio/play",
+                             json={"asset_id": asset_id, "path": path,
+                                   "bus": bus, "loop": loop, "gain": gain,
+                                   "duration_s": duration_s,
+                                   "dialogue": dialogue})
+
+    def audio_stop(self, instance=None, bus=None, fade_out_ms=0):
+        return self._request("POST", "/audio/stop",
+                             json={"instance": instance, "bus": bus,
+                                   "fade_out_ms": fade_out_ms})
+
+    def audio_stop_all(self):
+        return self._request("POST", "/audio/stop_all", json={})
+
+    def audio_volume(self, level, bus=None):
+        return self._request("POST", "/audio/volume",
+                             json={"level": level, "bus": bus})
+
+    def audio_mute(self, bus=None, muted=True):
+        return self._request("POST", "/audio/mute",
+                             json={"bus": bus, "muted": muted})
+
+    def audio_ducking(self, policy):
+        return self._request("POST", "/audio/ducking", json=policy)
+
+    def audio_test(self, bus=None, asset_id=None, path=None,
+                   duration_s=3):
+        return self._request("POST", "/audio/test",
+                             json={"bus": bus, "asset_id": asset_id,
+                                   "path": path, "duration_s": duration_s})

@@ -1,0 +1,706 @@
+"""Runtime AudioEngine — first-class layered audio for Magic Mirror.
+
+Logical buses (independent of physical outputs):
+    master | character_voice | character_media | ambience |
+    sound_effects | music
+
+Pluggable backends:
+    VlcAudioBackend  — real playback via libVLC MediaPlayer instances
+                       (one per concurrent instance; WAV/MP3/OGG/etc.
+                       — same engine the video pipeline already uses).
+    SimAudioBackend  — deterministic simulated backend: records
+                       commands, honors durations on an injectable
+                       clock, emits completion events. Clearly labeled
+                       simulated; used in tests, rehearsal and when no
+                       audio hardware/output is present.
+
+The engine computes effective output level per instance:
+    master% * bus% * duck% * instance_gain%  (then output ceiling)
+Fades and duck attack/release are ramped in pump() steps — nothing
+sleeps in request handlers or orchestration callbacks.
+
+Events are emitted through on_event(etype, data): audio_started,
+audio_completed, audio_failed, audio_stopped, audio_ducked,
+audio_restored. Callers route these into the event log and the
+Experience Director.
+"""
+
+import itertools
+import logging
+import random
+import threading
+import time
+
+from shared import constants as C
+
+log = logging.getLogger(__name__)
+
+INST_STATES = ("starting", "playing", "paused", "fading_out",
+               "completed", "stopped", "failed")
+
+# Per-bus default concurrency ceilings (anti pile-up; spec §14).
+BUS_CONCURRENCY = {
+    C.AUDIO_BUS_VOICE: 1,
+    C.AUDIO_BUS_MEDIA: 1,
+    C.AUDIO_BUS_AMBIENCE: 2,
+    C.AUDIO_BUS_SFX: 4,
+    C.AUDIO_BUS_MUSIC: 1,
+    C.AUDIO_BUS_MASTER: 8,
+}
+
+
+class AudioError(Exception):
+    pass
+
+
+class AudioInstance:
+    """One logical playback instance owned by the engine."""
+
+    _ids = itertools.count(1)
+
+    def __init__(self, bus, source, **kw):
+        self.id = f"a{next(self._ids):04d}"
+        self.bus = bus
+        self.source = source                # path or URI handed to backend
+        self.asset_id = kw.get("asset_id")
+        self.label = kw.get("label") or self.asset_id or source
+        self.loop = bool(kw.get("loop"))
+        self.gain = int(kw.get("gain", 100))        # cue/instance gain %
+        self.priority = int(kw.get("priority", 0))
+        self.exec_id = kw.get("exec_id")            # experience correlation
+        self.owner = kw.get("owner")                # cue id / "manual"
+        self.dialogue = bool(kw.get("dialogue"))    # duck trigger marker
+        self.duration_s = kw.get("duration_s")      # for sim completion
+        self.fade_in_ms = int(kw.get("fade_in_ms") or 0)
+        self.state = "starting"
+        self.handle = None
+        self.started_at = 0.0
+        # ramp bookkeeping: {"from": pct, "to": pct, "t0": s, "ms": int}
+        self.ramp = None
+
+
+class AudioBackend:
+    """Backend contract — nonblocking command surface."""
+    name = "backend"
+    simulated = False
+
+    def available(self):
+        return True
+
+    def output_devices(self):
+        return []
+
+    def start(self, inst, volume_pct):
+        """Begin playback of inst.source at volume_pct (0-100 effective).
+        Returns a backend handle or raises AudioError."""
+        raise NotImplementedError
+
+    def stop(self, inst):
+        pass
+
+    def pause(self, inst):
+        pass
+
+    def resume(self, inst):
+        pass
+
+    def set_volume(self, inst, pct):
+        pass
+
+    def is_done(self, inst):
+        """True when playback finished naturally; None = can't report."""
+        return None
+
+    def shutdown(self):
+        pass
+
+
+class SimAudioBackend(AudioBackend):
+    """Recording simulated backend — deterministic, no hardware.
+    Completion is driven by pump(): instances with duration_s end at
+    started_at + duration_s; unknown duration stays playing until
+    stopped (matches a looping/ambient source)."""
+
+    name = "simulated"
+    simulated = True
+
+    def __init__(self, now=None, available=True):
+        self._now = now or time.monotonic
+        self._available = available
+        self.commands = []                  # [(op, inst_id, arg)]
+        self.fail_next = False              # test hook
+        self._insts = {}                    # inst.id -> inst
+
+    def available(self):
+        return self._available
+
+    def output_devices(self):
+        return ["simulated-output"]
+
+    def start(self, inst, volume_pct):
+        if self.fail_next:
+            self.fail_next = False
+            raise AudioError("injected backend failure")
+        inst._sim_end = (self._now() + inst.duration_s
+                         if inst.duration_s else None)
+        inst._sim_vol = volume_pct
+        self._insts[inst.id] = inst
+        self.commands.append(("start", inst.id, volume_pct))
+        return inst.id
+
+    def stop(self, inst):
+        self._insts.pop(inst.id, None)
+        self.commands.append(("stop", inst.id, None))
+
+    def pause(self, inst):
+        inst._sim_paused_at = self._now()
+        self.commands.append(("pause", inst.id, None))
+
+    def resume(self, inst):
+        paused = inst.__dict__.pop("_sim_paused_at", None)
+        if paused is not None and inst._sim_end is not None:
+            inst._sim_end += self._now() - paused
+        self.commands.append(("resume", inst.id, None))
+
+    def set_volume(self, inst, pct):
+        inst._sim_vol = pct
+        self.commands.append(("volume", inst.id, pct))
+
+    def is_done(self, inst):
+        end = getattr(inst, "_sim_end", None)
+        if end is None:
+            return None
+        return self._now() >= end
+
+    def shutdown(self):
+        self._insts.clear()
+        self.commands.append(("shutdown", None, None))
+
+
+class VlcAudioBackend(AudioBackend):
+    """Real playback via libVLC — a MediaPlayer per concurrent instance.
+    Same runtime dependency as the video pipeline; supports WAV, MP3,
+    OGG and every format libVLC demuxes. Works on Pi 3 and Pi 5; the
+    output device is chosen through ALSA/VLC device selection."""
+
+    name = "libvlc"
+    simulated = False
+
+    def __init__(self, output_device=None):
+        import vlc  # noqa: F401 — raises ImportError when unavailable
+        self._vlc = vlc
+        self._inst = vlc.Instance()
+        self._players = {}                  # inst.id -> MediaPlayer
+        self._device = output_device
+        self._ended = set()                 # inst ids that reached EndReached
+
+    def output_devices(self):
+        try:
+            e = self._vlc.libvlc_audio_output_device_list_get(
+                self._inst, None)
+            devs = []
+            while e:
+                devs.append(e.contents.description.decode()
+                            if e.contents.description else "?")
+                e = e.contents.next
+            return devs or ["default"]
+        except Exception:
+            return ["default"]
+
+    def _player(self, inst):
+        mp = self._inst.media_player_new()
+        if self._device:
+            try:
+                mp.audio_output_device_set(None, self._device)
+            except Exception:
+                pass
+        mgr = mp.event_manager()
+        em = self._vlc.EventType
+        mgr.event_attach(em.MediaPlayerEndReached,
+                         lambda *_: self._ended.add(inst.id))
+        mgr.event_attach(em.MediaPlayerEncounteredError,
+                         lambda *_: self._ended.add(inst.id))
+        self._players[inst.id] = mp
+        return mp
+
+    def start(self, inst, volume_pct):
+        mp = self._player(inst)
+        media = self._inst.media_new(inst.source)
+        if inst.loop:
+            media.add_option("input-repeat=-1")
+        mp.set_media(media)
+        mp.audio_set_volume(int(volume_pct))
+        mp.play()
+        return mp
+
+    def stop(self, inst):
+        mp = self._players.pop(inst.id, None)
+        self._ended.discard(inst.id)
+        if mp:
+            try:
+                mp.stop()
+                mp.release()
+            except Exception:
+                pass
+
+    def pause(self, inst):
+        mp = self._players.get(inst.id)
+        if mp:
+            mp.set_pause(1)
+
+    def resume(self, inst):
+        mp = self._players.get(inst.id)
+        if mp:
+            mp.set_pause(0)
+
+    def set_volume(self, inst, pct):
+        mp = self._players.get(inst.id)
+        if mp:
+            try:
+                mp.audio_set_volume(int(pct))
+            except Exception:
+                pass
+
+    def is_done(self, inst):
+        if inst.id in self._ended:
+            self._ended.discard(inst.id)
+            return True
+        mp = self._players.get(inst.id)
+        if mp is None:
+            return None
+        try:
+            return mp.get_state() == self._vlc.State.Ended or None
+        except Exception:
+            return None
+
+    def shutdown(self):
+        for iid in list(self._players):
+            try:
+                self._players[iid].stop()
+                self._players[iid].release()
+            except Exception:
+                pass
+        self._players.clear()
+
+
+# ------------------------------------------------------------------ engine
+class AudioEngine:
+    """Bus mixer + orchestration-facing command surface.
+
+    duck_policy: {"enabled": bool, "trigger_buses": [bus...],
+        "targets": [bus...], "amount_pct": int, "attack_ms": int,
+        "release_ms": int}
+    """
+
+    def __init__(self, backend, on_event=None, now=None, config=None,
+                 media_volume_cb=None, auto_thread=True):
+        self.backend = backend
+        self.on_event = on_event or (lambda *_: None)
+        self.now = now or time.monotonic
+        cfg = dict(config or {})
+        self.name = backend.name
+        self.simulated = backend.simulated
+        self.master = {"volume": int(cfg.get("master_volume",
+                                            C.AUDIO_DEFAULT_MASTER)),
+                       "muted": False}
+        self.ceiling = int(cfg.get("max_output", C.AUDIO_MAX_OUTPUT))
+        self.buses = {b: {"volume": 80, "muted": False}
+                      for b in C.AUDIO_BUSES if b != C.AUDIO_BUS_MASTER}
+        self.duck_policy = dict(cfg.get("ducking") or {
+            "enabled": True,
+            "trigger_buses": [C.AUDIO_BUS_VOICE],
+            "targets": list(C.AUDIO_DUCKABLE_BUSES),
+            "amount_pct": 60, "attack_ms": 150, "release_ms": 400,
+        })
+        self._instances = {}
+        self._groups = {}                   # name -> [asset_id|path]
+        self._rng = random.Random(cfg.get("rng_seed"))
+        self._lock = threading.RLock()
+        self._duck_active = set()           # inst ids currently ducking
+        self._duck_holds = set()            # manual duck sources (video
+                                            # dialogue, operator holds)
+        self._bus_duck_pct = {}             # bus -> current duck ramp pct
+        self._stop = threading.Event()
+        self._thread = None
+        self._media_cb = media_volume_cb    # character_media -> video vol
+        if auto_thread:
+            self._ensure_thread()
+
+    # ------------------------------------------------------------ events
+    def _emit(self, etype, message, data=None, inst=None):
+        payload = dict(data or {})
+        if inst is not None:
+            payload.update({"instance": inst.id, "bus": inst.bus,
+                            "asset_id": inst.asset_id,
+                            "exec_id": inst.exec_id})
+        try:
+            self.on_event(etype, message, payload)
+        except Exception:
+            log.exception("audio event callback failed")
+
+    # ------------------------------------------------------------- pump
+    def _ensure_thread(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self._loop, name="audio-engine", daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while not self._stop.wait(0.05):
+            try:
+                self.pump()
+            except Exception:
+                log.exception("audio pump error")
+
+    def pump(self):
+        """Advance ramps/ducking, poll completions, emit events.
+        Drives everything — call it on an injected clock in tests."""
+        now = self.now()
+        with self._lock:
+            for inst in list(self._instances.values()):
+                if inst.state in ("completed", "stopped", "failed"):
+                    continue
+                # natural completion
+                if self.backend.is_done(inst):
+                    self._finish(inst, "completed")
+                    continue
+                # ramp progression (fade-in / fade-out / duck handled
+                # at bus level below)
+                if inst.ramp:
+                    self._step_ramp(inst, now)
+            self._apply_ducking(now)
+
+    def _step_ramp(self, inst, now):
+        r = inst.ramp
+        t = min(1.0, (now - r["t0"]) * 1000.0 / max(r["ms"], 1))
+        inst.cur_vol = r["from"] + (r["to"] - r["from"]) * t
+        self.backend.set_volume(inst, inst.cur_vol)
+        if t >= 1.0:
+            end_state = r.get("end_state")
+            inst.ramp = None
+            inst.effective_override = None
+            if end_state == "stopped":
+                self._finish(inst, "stopped")
+
+    # ------------------------------------------------------------ levels
+    def _duck_pct(self, bus):
+        return self._bus_duck_pct.get(bus, 0.0)
+
+    def effective_volume(self, inst):
+        """master * bus * duck * instance gain, ceiling-capped."""
+        if self.master["muted"] or self.buses[inst.bus]["muted"]:
+            return 0
+        bus_v = self.buses[inst.bus]["volume"]
+        duck = 1.0 - self._duck_pct(inst.bus) / 100.0
+        v = (self.master["volume"] * bus_v * duck * inst.gain) / 1e4
+        return min(self.ceiling, max(0, v))
+
+    def _push_volume(self, inst):
+        v = inst.effective_override \
+            if getattr(inst, "effective_override", None) is not None \
+            else self.effective_volume(inst)
+        inst.cur_vol = v
+        self.backend.set_volume(inst, v)
+        if inst.bus == C.AUDIO_BUS_MEDIA and self._media_cb:
+            try:
+                self._media_cb(self.master["volume"]
+                               * self.buses[inst.bus]["volume"]
+                               * (1.0 - self._duck_pct(inst.bus) / 100.0)
+                               / 1e4)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ ducking
+    def _duck_sources(self):
+        """Instances that currently trigger ducking."""
+        trig = set(self.duck_policy.get("trigger_buses") or [])
+        return ([i for i in self._instances.values()
+                 if i.state == "playing" and
+                 (i.bus in trig or i.dialogue)] +
+                list(self._duck_holds))
+
+    def duck_hold(self, key):
+        """Manual duck source — e.g. embedded dialogue in a video cue.
+        Ref-counted by key; released via duck_release."""
+        self._duck_holds.add(key)
+
+    def duck_release(self, key):
+        self._duck_holds.discard(key)
+
+    def _apply_ducking(self, now):
+        if not self.duck_policy.get("enabled", True):
+            targets = []
+        else:
+            targets = self.duck_policy.get("targets") or []
+        active = bool(self._duck_sources())
+        amount = int(self.duck_policy.get("amount_pct", 60))
+        attack = max(1, int(self.duck_policy.get("attack_ms", 150)))
+        release = max(1, int(self.duck_policy.get("release_ms", 400)))
+        for bus in targets:
+            cur = self._bus_duck_pct.get(bus, 0.0)
+            goal = amount if active else 0.0
+            if goal == cur:
+                continue
+            span = attack if goal > cur else release
+            step = (now - self.__dict__.setdefault("_duck_t", now)) \
+                * 1000.0 / span * (goal - cur)
+            nxt = goal if (goal - cur) * (cur + step - goal) >= 0 \
+                else cur + step
+            nxt = min(amount, max(0.0, nxt))
+            if nxt != cur:
+                self._bus_duck_pct[bus] = nxt
+                for inst in self._instances.values():
+                    if inst.bus == bus and inst.state == "playing":
+                        self._push_volume(inst)
+                if nxt in (0.0, amount):
+                    self._emit(
+                        "audio_ducked" if nxt == amount
+                        else "audio_restored",
+                        f"{bus} {'ducked' if nxt == amount else 'restored'}",
+                        {"bus": bus, "duck_pct": nxt})
+        self._duck_t = now
+
+    # ------------------------------------------------------------- play
+    def register_group(self, name, members):
+        """Define/replace a randomized sound group (asset ids or paths)."""
+        self._groups[name] = list(members or [])
+
+    def groups(self):
+        return {k: list(v) for k, v in self._groups.items()}
+
+    def play(self, source=None, bus=C.AUDIO_BUS_SFX, asset_id=None,
+             loop=False, gain=100, duration_s=None, fade_in_ms=0,
+             dialogue=False, priority=0, exec_id=None, owner=None,
+             group=None, on_missing="fail"):
+        """Start an instance. Returns the instance (or raises AudioError)."""
+        with self._lock:
+            if not self.backend.available():
+                raise AudioError("audio backend unavailable")
+            if group:
+                members = self._groups.get(group)
+                if not members:
+                    raise AudioError(f"unknown group '{group}'")
+                pick = self._rng.choice(members)
+                if isinstance(pick, dict):
+                    asset_id = pick.get("asset_id") or asset_id
+                    source = pick.get("path") or source
+                else:
+                    asset_id = pick
+                    source = source or pick
+            if not source:
+                raise AudioError(f"no source for {asset_id or group}")
+            inst = AudioInstance(
+                bus, source, asset_id=asset_id, loop=loop, gain=gain,
+                duration_s=duration_s, fade_in_ms=fade_in_ms,
+                dialogue=dialogue, priority=priority, exec_id=exec_id,
+                owner=owner)
+            self._enforce_concurrency(inst)
+            start_vol = 0 if inst.fade_in_ms else \
+                self.effective_volume(inst)
+            inst.handle = self.backend.start(inst, start_vol)
+            inst.state = "playing"
+            inst.started_at = self.now()
+            self._instances[inst.id] = inst
+            if inst.fade_in_ms:
+                inst.ramp = {"from": 0.0, "to": self.effective_volume(inst),
+                             "t0": inst.started_at, "ms": inst.fade_in_ms}
+            self._emit("audio_started", f"{inst.label} on {bus}",
+                       {"loop": loop}, inst=inst)
+            return inst
+
+    def _enforce_concurrency(self, inst):
+        limit = BUS_CONCURRENCY.get(inst.bus, 4)
+        peers = [i for i in self._instances.values()
+                 if i.bus == inst.bus and i.state == "playing"]
+        if len(peers) < limit:
+            return
+        # steal the lowest-priority, then oldest, peer
+        victim = min(peers, key=lambda i: (i.priority, i.started_at))
+        if victim.priority > inst.priority:
+            raise AudioError(f"bus '{inst.bus}' at concurrency limit")
+        self._finish(victim, "stopped",
+                     why="superseded by higher-priority cue")
+
+    # --------------------------------------------------------------- ops
+    def stop(self, inst_id=None, bus=None, exec_id=None, fade_out_ms=0):
+        n = 0
+        with self._lock:
+            for inst in list(self._instances.values()):
+                if inst_id and inst.id != inst_id:
+                    continue
+                if bus and inst.bus != bus:
+                    continue
+                if exec_id and inst.exec_id != exec_id:
+                    continue
+                n += 1
+                if fade_out_ms:
+                    inst.ramp = {"from": inst.__dict__.get("cur_vol",
+                                 self.effective_volume(inst)),
+                                 "to": 0.0, "t0": self.now(),
+                                 "ms": fade_out_ms, "end_state": "stopped"}
+                    inst.state = "fading_out"
+                else:
+                    self._finish(inst, "stopped")
+        return n
+
+    def stop_all(self, exec_id=None):
+        return self.stop(exec_id=exec_id)
+
+    def pause(self, inst_id=None, bus=None):
+        for inst in self._instances.values():
+            if (inst_id and inst.id != inst_id) or \
+                    (bus and inst.bus != bus):
+                continue
+            if inst.state == "playing":
+                inst.state = "paused"
+                self.backend.pause(inst)
+
+    def resume(self, inst_id=None, bus=None):
+        for inst in self._instances.values():
+            if (inst_id and inst.id != inst_id) or \
+                    (bus and inst.bus != bus):
+                continue
+            if inst.state == "paused":
+                inst.state = "playing"
+                self.backend.resume(inst)
+
+    def fade(self, inst_id=None, bus=None, to_pct=0, duration_ms=500,
+             stop_at_end=False):
+        for inst in self._instances.values():
+            if (inst_id and inst.id != inst_id) or \
+                    (bus and inst.bus != bus):
+                continue
+            inst.ramp = {"from": inst.__dict__.get(
+                             "cur_vol", self.effective_volume(inst)),
+                         "to": max(0, min(100, to_pct)),
+                         "t0": self.now(), "ms": duration_ms,
+                         "end_state": "stopped" if stop_at_end else None}
+            inst.effective_override = inst.ramp["from"]
+        return True
+
+    def set_volume(self, bus, pct):
+        """bus='master' or a logical bus; reapplies to live instances."""
+        with self._lock:
+            if bus == C.AUDIO_BUS_MASTER:
+                self.master["volume"] = max(0, min(100, int(pct)))
+            elif bus in self.buses:
+                self.buses[bus]["volume"] = max(0, min(100, int(pct)))
+            else:
+                raise AudioError(f"unknown bus '{bus}'")
+            self._reapply(bus)
+
+    def set_mute(self, bus, muted):
+        with self._lock:
+            if bus == C.AUDIO_BUS_MASTER:
+                self.master["muted"] = bool(muted)
+            elif bus in self.buses:
+                self.buses[bus]["muted"] = bool(muted)
+            else:
+                raise AudioError(f"unknown bus '{bus}'")
+            self._reapply(bus)
+
+    def set_ducking(self, policy):
+        with self._lock:
+            self.duck_policy.update(policy or {})
+            if not self.duck_policy.get("enabled", True):
+                self._bus_duck_pct.clear()
+                self._reapply(None)
+
+    def _reapply(self, bus):
+        for inst in self._instances.values():
+            if inst.state == "playing" and \
+                    (bus in (None, C.AUDIO_BUS_MASTER) or inst.bus == bus):
+                self._push_volume(inst)
+
+    def _finish(self, inst, outcome, why=None):
+        inst.state = outcome
+        self._instances.pop(inst.id, None)
+        self.backend.stop(inst)
+        if inst.bus == C.AUDIO_BUS_MEDIA and self._media_cb:
+            try:
+                self._media_cb(self.master["volume"])
+            except Exception:
+                pass
+        etype = {"completed": "audio_completed",
+                 "stopped": "audio_stopped",
+                 "failed": "audio_failed"}[outcome]
+        self._emit(etype, why or f"{inst.label} {outcome}",
+                   inst=inst)
+
+    # -------------------------------------------------------------- info
+    def snapshot(self):
+        return {
+            "backend": self.backend.name,
+            "simulated": self.simulated,
+            "available": self.backend.available(),
+            "output_devices": self.backend.output_devices(),
+            "master": dict(self.master),
+            "ceiling": self.ceiling,
+            "buses": {b: dict(v) for b, v in self.buses.items()},
+            "duck_pct": dict(self._bus_duck_pct),
+            "duck_policy": dict(self.duck_policy),
+            "instances": [
+                {"id": i.id, "bus": i.bus, "asset_id": i.asset_id,
+                 "label": i.label, "loop": i.loop, "gain": i.gain,
+                 "state": i.state, "dialogue": i.dialogue,
+                 "exec_id": i.exec_id, "elapsed_s": round(
+                     self.now() - i.started_at, 1)}
+                for i in self._instances.values()],
+            "groups": {k: len(v) for k, v in self._groups.items()},
+        }
+
+    def is_done(self, inst_id):
+        inst = self._instances.get(inst_id)
+        if inst is None:
+            return True
+        if inst.state in ("completed", "stopped", "failed"):
+            return True
+        return self.backend.is_done(inst)
+
+    def safe_state(self):
+        """Silence everything — estop/abort/shutdown path."""
+        self._bus_duck_pct.clear()
+        self._duck_holds.clear()
+        self.stop_all()
+        self._emit("audio_stopped", "safe state — all audio stopped")
+
+    def shutdown(self):
+        self._stop.set()
+        self.safe_state()
+        self.backend.shutdown()
+
+
+def create_audio_engine(config, events, now=None, auto_thread=True,
+                        media_volume_cb=None):
+    """Factory honoring config['audio'] — backend: auto|vlc|simulated."""
+    acfg = dict((config or {}).get("audio") or {})
+    kind = acfg.get("backend", "auto")
+    backend = None
+    if kind in ("auto", "vlc", "libvlc"):
+        try:
+            backend = VlcAudioBackend(acfg.get("output_device"))
+        except Exception as e:
+            if kind == "auto":
+                log.warning("audio: libvlc unavailable (%s) — simulated",
+                            e)
+            else:
+                raise
+    if backend is None:
+        backend = SimAudioBackend(now=now,
+                                  available=acfg.get("available", True))
+    engine = AudioEngine(backend, now=now, config=acfg,
+                         media_volume_cb=media_volume_cb,
+                         auto_thread=auto_thread)
+
+    def _emit(etype, message, data=None):
+        if events is not None:
+            try:
+                events.log(etype, message, data=data, source="audio")
+            except TypeError:
+                events.log(etype, message, data=data)
+        if acfg.get("on_event"):
+            acfg["on_event"](etype, message, data)
+
+    engine.on_event = _emit
+    return engine

@@ -6,6 +6,7 @@ from .character_response import CharacterResponse
 from .event_log import EventLog
 from .lighting import (LightingZone, LightingSegment, LightingPreset,
                        LightingScene, CharacterLightingProfile)
+from .audio_preset import AudioPreset
 
 __all__ = [
     "Character",
@@ -20,4 +21,5 @@ __all__ = [
     "LightingPreset",
     "LightingScene",
     "CharacterLightingProfile",
+    "AudioPreset",
 ]

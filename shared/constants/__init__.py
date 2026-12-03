@@ -473,6 +473,38 @@ ESP32_COMMANDS = [
     "lighting_dormant",
 ]
 
+# ---------------------------------------------------------------------------
+# Audio subsystem (v0.5)
+# ---------------------------------------------------------------------------
+
+# Logical buses — independent of physical speaker/output configuration.
+AUDIO_BUS_MASTER = "master"
+AUDIO_BUS_VOICE = "character_voice"
+AUDIO_BUS_MEDIA = "character_media"
+AUDIO_BUS_AMBIENCE = "ambience"
+AUDIO_BUS_SFX = "sound_effects"
+AUDIO_BUS_MUSIC = "music"
+
+AUDIO_BUSES = [
+    AUDIO_BUS_MASTER, AUDIO_BUS_VOICE, AUDIO_BUS_MEDIA,
+    AUDIO_BUS_AMBIENCE, AUDIO_BUS_SFX, AUDIO_BUS_MUSIC,
+]
+
+# Buses that are ducked when character dialogue speaks (default policy).
+AUDIO_DUCKABLE_BUSES = [AUDIO_BUS_AMBIENCE, AUDIO_BUS_MUSIC,
+                        AUDIO_BUS_SFX, AUDIO_BUS_MEDIA]
+
+AUDIO_CATEGORIES = [
+    "character_dialogue", "character_vocalization", "ambient_soundscape",
+    "awakening_effect", "departure_effect", "reaction_effect",
+    "environmental_effect", "mechanical_effect", "magical_effect",
+    "horror_effect", "music", "system_tone",
+]
+
+# Conservative startup ceilings (percent).
+AUDIO_DEFAULT_MASTER = 60
+AUDIO_MAX_OUTPUT = 90
+
 # Example lighting scene names used by character lighting cues
 LIGHTING_SCENES = [
     "off", "ambient_glow", "awaken_ramp", "idle_pulse", "attentive",
@@ -511,7 +543,7 @@ RENDERING_MODES = [
 APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 
 # ---------------------------------------------------------------------------

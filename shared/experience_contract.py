@@ -21,7 +21,9 @@ CUE_TYPES = {
     "media": ["black", "play", "play_loop", "play_category",
               "stop", "animation_state"],
     "lighting": ["effect", "zone", "transition", "set", "fade", "off"],
-    "audio": ["play", "loop", "fade", "stop", "volume"],
+    "audio": ["play", "loop", "fade", "stop", "pause", "resume",
+              "volume", "set_volume", "set_mute", "play_group",
+              "apply_preset", "stop_all"],
     "voice": ["dialogue", "listen", "think", "speak"],
     "physical": ["effect", "stop", "reset"],
     "control": ["wait_event", "wait_cues", "branch", "random",
@@ -55,6 +57,9 @@ EVENT_TYPES = [
     # lighting/physical
     "command_acknowledged", "effect_started", "effect_completed",
     "effect_failed", "controller_unavailable", "controller_recovered",
+    # audio
+    "audio_started", "audio_completed", "audio_failed", "audio_stopped",
+    "audio_ducked", "audio_restored",
     # conversation
     "listening_started", "speech_detected", "speech_completed",
     "response_requested", "response_available", "speaking_completed",
@@ -76,8 +81,6 @@ RESOURCE_BY_CUE = {
     "media.play": "display", "media.play_loop": "display",
     "media.play_category": "display", "media.black": "display",
     "media.stop": "display", "media.animation_state": "display",
-    "audio.play": "audio_bus", "audio.loop": "audio_bus",
-    "audio.fade": "audio_bus", "audio.volume": "audio_bus",
     "voice.dialogue": "voice", "voice.listen": "voice",
     "voice.think": "voice", "voice.speak": "voice",
     "physical.effect": "physical", "physical.stop": "physical",
@@ -92,8 +95,13 @@ def cue_type(cue):
 
 def cue_resource(cue):
     t = cue_type(cue)
+    p = cue.get("params") or {}
     if t.startswith("lighting."):
-        return f"lighting:{(cue.get('params') or {}).get('zone', 'all')}"
+        return f"lighting:{p.get('zone', 'all')}"
+    if t.startswith("audio."):
+        if t in ("audio.stop_all", "audio.apply_preset"):
+            return "audio:ctl"
+        return f"audio:{p.get('bus') or 'sound_effects'}"
     return RESOURCE_BY_CUE.get(t)
 
 
@@ -227,6 +235,15 @@ def validate_definition(defn, resolve=None):
                 continue
             nxts = {t.get("to_scene") for t in s.get("transitions", [])}
             nxts.add(s.get("next"))
+            for c in s.get("cues", []):  # scene-jumping control cues count
+                t, cp = cue_type(c), c.get("params") or {}
+                if t == "control.transition":
+                    nxts.add(cp.get("to_scene"))
+                elif t == "control.branch":
+                    nxts.add((cp.get("then") or {}).get("to_scene"))
+                    nxts.add((cp.get("else") or {}).get("to_scene"))
+                elif t == "control.random":
+                    nxts.update(cp.get("options") or [])
             nxts.discard(None)
             for n in nxts:
                 if n not in scene_ids:
@@ -277,6 +294,17 @@ def validate_definition(defn, resolve=None):
                 to = p.get("to_scene")
                 if to not in scene_ids:
                     errors.append(f"{cp}: transition to missing scene '{to}'")
+            if t == "control.branch":
+                for leg in ("then", "else"):
+                    to = (p.get(leg) or {}).get("to_scene")
+                    if to is not None and to not in scene_ids:
+                        errors.append(f"{cp}: branch.{leg} to missing scene "
+                                      f"'{to}'")
+            if t == "control.random":
+                for to in p.get("options") or []:
+                    if to not in scene_ids:
+                        errors.append(f"{cp}: random option to missing "
+                                      f"scene '{to}'")
             if t == "control.wait_event" and not p.get("event"):
                 errors.append(f"{cp}: wait_event needs params.event")
             cond = cue.get("condition")

@@ -55,6 +55,110 @@ class _SimMedia(SimulatedSubsystem):
         return False, f"unknown media cue {t}"
 
 
+class _SimAssets:
+    """AssetManager-shaped shim — sim assets have no real files; paths
+    are sim:// URIs the SimAudioBackend records verbatim."""
+    def __init__(self, sim):
+        self.sim = sim
+
+    def get(self, asset_id):
+        return self.sim._assets.get(asset_id)
+
+    def path_for(self, asset_id):
+        return f"sim://{asset_id}" if asset_id in self.sim._assets \
+            else None
+
+    def list(self):
+        return list(self.sim._assets.values())
+
+
+class _SimAudioCtx:
+    """Minimal ctx namespace for runtime.subsystems.AudioSubsystem."""
+    def __init__(self, sim):
+        self.assets = _SimAssets(sim)
+        self.audio = sim.audio
+        self.audio_presets = {}
+
+
+class _SimAudio(SimulatedSubsystem):
+    """Audio cues -> the sim's real AudioEngine (SimAudioBackend).
+    execute mirrors runtime AudioSubsystem; is_done pumps the engine so
+    completions/ducking advance with sim time."""
+    def __init__(self, sim):
+        super().__init__("audio")
+        self.sim = sim
+        self._inst_by_cue = {}
+
+    def execute(self, cue, ctx):
+        p = cue.get("params") or {}
+        eng = self.sim.audio
+        t = cue.get("type", "")
+        try:
+            if t in ("audio.play", "audio.loop", "audio.play_group"):
+                path = p.get("path") or \
+                    self.sim._audio_ctx.assets.path_for(
+                        p.get("asset_id") or "") or \
+                    f"sim://{p.get('asset_id') or p.get('clip') or 'x'}"
+                inst = eng.play(
+                    source=path,
+                    bus=p.get("bus") or (
+                        "ambience" if t == "audio.loop"
+                        else "sound_effects"),
+                    asset_id=p.get("asset_id") or p.get("clip"),
+                    loop=t == "audio.loop" or bool(p.get("loop")),
+                    gain=p.get("gain", p.get("volume", 100)),
+                    duration_s=p.get("duration_s")
+                        or (p.get("sim_duration_ms") or 0) / 1000.0
+                        or None,
+                    dialogue=bool(p.get("dialogue")),
+                    exec_id=(ctx or {}).get("_exec_id"), owner=cue["id"])
+                self._inst_by_cue[cue["id"]] = inst.id
+                return True, f"playing {inst.label} on {inst.bus}"
+            if t in ("audio.stop", "audio.stop_all"):
+                n = eng.stop(bus=p.get("bus"),
+                             exec_id=(ctx or {}).get("_exec_id"),
+                             fade_out_ms=p.get("fade_out_ms", 0))
+                return True, f"stopped {n}"
+            if t == "audio.pause":
+                eng.pause(bus=p.get("bus")); return True, "paused"
+            if t == "audio.resume":
+                eng.resume(bus=p.get("bus")); return True, "resumed"
+            if t == "audio.fade":
+                eng.fade(inst_id=p.get("instance"), bus=p.get("bus"),
+                         to_pct=p.get("to", 0),
+                         duration_ms=p.get("duration_ms", 500),
+                         stop_at_end=bool(p.get("stop_at_end")))
+                return True, "fading"
+            if t in ("audio.volume", "audio.set_volume"):
+                eng.set_volume(p.get("bus", "master"),
+                               p.get("level", p.get("volume", 60)))
+                return True, "volume set"
+            if t == "audio.set_mute":
+                eng.set_mute(p.get("bus", "master"),
+                             bool(p.get("muted", True)))
+                return True, "mute set"
+            if t == "audio.apply_preset":
+                return True, "preset applied (sim)"
+        except Exception as e:
+            return False, f"audio error: {e}"
+        return False, f"unknown audio cue {t}"
+
+    def cancel(self, cue):
+        iid = self._inst_by_cue.pop(cue.get("id"), None)
+        if iid:
+            self.sim.audio.stop(inst_id=iid)
+
+    def is_done(self, cue):
+        self.sim.audio.pump()           # drive completions/ramps
+        iid = self._inst_by_cue.get(cue.get("id"))
+        return None if iid is None else self.sim.audio.is_done(iid) \
+            or None
+
+    def safe_state(self):
+        self.sim.audio.safe_state()
+        self._inst_by_cue.clear()
+
+
 class _SimFx(SimulatedSubsystem):
     """Lighting/physical cues drive the sim runtime's esp32 zones."""
     def __init__(self, sim, kind):
@@ -111,11 +215,20 @@ class SimulatedRuntime:
         # subsystems, so Studio rehearsals against a sim device execute
         # genuinely rather than pretending.
         self._director_events = EventManager(capacity=400)
+        # AudioEngine on a simulated backend — real bus/ducking/pump
+        # logic, clearly labeled simulated, never touches hardware.
+        from runtime.audio_engine import (
+            AudioEngine, SimAudioBackend)
+        self.audio = AudioEngine(
+            SimAudioBackend(),
+            on_event=self._on_audio_event,
+            auto_thread=False)
+        self._audio_ctx = _SimAudioCtx(self)
         self._sim_subs = {
             "media": _SimMedia(self),
             "lighting": _SimFx(self, "lighting"),
             "physical": _SimFx(self, "physical"),
-            "audio": SimulatedSubsystem("audio"),
+            "audio": _SimAudio(self),
             "voice": SimulatedSubsystem("voice"),
         }
         self.director = ExperienceDirector(
@@ -174,8 +287,17 @@ class SimulatedRuntime:
             "maintenance": self._maintenance,
             "esp32": {"connected": True, "transport": "simulated",
                       "zones": self._esp32_zones, "simulated": True},
+            "audio": {"backend": "simulated", "simulated": True,
+                      "instances": len(self.audio._instances)},
             "simulated": True,
         })
+
+    def _on_audio_event(self, etype, message, data=None):
+        self._log(etype, message,
+                  data=dict(data or {}, simulated=True))
+        if etype in ("audio_completed", "audio_failed", "audio_stopped"):
+            self.director.handle_event(
+                {"type": etype, "source": "audio", "data": data or {}})
 
     def diagnostics(self):
         return ok({
@@ -408,8 +530,62 @@ class SimulatedRuntime:
     def restart(self):
         self.started_at = time.time()
         self.state = C.STATE_DORMANT
+        self.audio.safe_state()
         self._log("runtime_startup", "simulated runtime restarted")
         return ok({"restarted": True})
+
+    # -- audio (real engine, simulated backend) -------------------------------
+
+    def audio_status(self):
+        return ok({"audio": self.audio.snapshot(), "simulated": True})
+
+    def audio_play(self, asset_id=None, path=None, bus=None, loop=False,
+                   gain=100, duration_s=None, dialogue=False, **_):
+        path = path or (f"sim://{asset_id}" if asset_id else None)
+        try:
+            inst = self.audio.play(
+                source=path, bus=bus or "sound_effects",
+                asset_id=asset_id, loop=loop, gain=gain,
+                duration_s=duration_s, dialogue=dialogue, owner="api")
+        except Exception as e:
+            return err("audio_error", str(e))
+        return ok({"instance": inst.id, "bus": inst.bus,
+                   "simulated": True})
+
+    def audio_stop(self, instance=None, bus=None, fade_out_ms=0, **_):
+        self.audio.pump()
+        return ok({"stopped": self.audio.stop(
+            inst_id=instance, bus=bus, fade_out_ms=fade_out_ms),
+            "simulated": True})
+
+    def audio_stop_all(self):
+        return ok({"stopped": self.audio.stop_all(), "simulated": True})
+
+    def audio_volume(self, level, bus=None):
+        try:
+            self.audio.set_volume(bus or "master", level)
+        except Exception as e:
+            return err("audio_error", str(e))
+        return ok({"bus": bus or "master", "level": level,
+                   "simulated": True})
+
+    def audio_mute(self, bus=None, muted=True):
+        try:
+            self.audio.set_mute(bus or "master", muted)
+        except Exception as e:
+            return err("audio_error", str(e))
+        return ok({"bus": bus or "master", "muted": muted,
+                   "simulated": True})
+
+    def audio_ducking(self, policy):
+        self.audio.set_ducking(policy or {})
+        return ok({"ducking": self.audio.duck_policy, "simulated": True})
+
+    def audio_test(self, bus=None, asset_id=None, path=None,
+                   duration_s=3, **_):
+        return self.audio_play(asset_id=asset_id,
+                               path=path or f"sim://test-{bus}",
+                               bus=bus, duration_s=duration_s)
 
     # -- Sprint 2 surface ----------------------------------------------------
 

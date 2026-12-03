@@ -81,6 +81,9 @@ def create_api(runtime):
                         "maintenance": runtime.maintenance,
                         "animation": runtime.animations.status(),
                         "esp32": runtime.esp32.status() if runtime.esp32 else None,
+                        "audio": {"backend": runtime.audio.backend.name,
+                                  "simulated": runtime.audio.simulated,
+                                  "instances": len(runtime.audio._instances)},
                         "simulated": False})
 
     @bp.route("/diagnostics")
@@ -120,6 +123,14 @@ def create_api(runtime):
                 "hold_frame": runtime.media.backend.supports_hold_frame,
             },
             "transition_types": C.TRANSITION_TYPES,
+            "audio": {
+                "backend": runtime.audio.backend.name,
+                "simulated": runtime.audio.simulated,
+                "buses": C.AUDIO_BUSES,
+                "ducking": True,
+                "groups": True,
+                "output_devices": runtime.audio.backend.output_devices(),
+            },
         })
 
     @bp.route("/events")
@@ -346,6 +357,101 @@ def create_api(runtime):
         p.setdefault("source", "api")
         res = runtime.director.handle_event(p)
         return respond(res)
+
+    # -- AudioEngine ----------------------------------------------------------
+
+    @bp.route("/audio/status", methods=["GET"])
+    def audio_status():
+        return respond({"audio": runtime.audio.snapshot()})
+
+    @bp.route("/audio/play", methods=["POST"])
+    def audio_play():
+        """Direct playback — manual ops supersede the active experience's
+        audio the same way manual video does (they abort the exec)."""
+        p = request.get_json(force=True, silent=True) or {}
+        path = p.get("path")
+        aid = p.get("asset_id")
+        if aid and not path:
+            path = runtime.assets.path_for(aid)
+        if not path:
+            return fail(C.ERR_VALIDATION, "asset_id or path required")
+        try:
+            inst = runtime.audio.play(
+                source=path, bus=p.get("bus", C.AUDIO_BUS_SFX),
+                asset_id=aid, loop=bool(p.get("loop")),
+                gain=p.get("gain", 100),
+                duration_s=p.get("duration_s"),
+                fade_in_ms=p.get("fade_in_ms", 0),
+                dialogue=bool(p.get("dialogue")),
+                owner="api")
+        except Exception as e:
+            return fail("audio_error", str(e), 502)
+        return respond({"instance": inst.id, "bus": inst.bus,
+                        "simulated": runtime.audio.simulated}, 202)
+
+    @bp.route("/audio/stop", methods=["POST"])
+    def audio_stop():
+        p = request.get_json(force=True, silent=True) or {}
+        n = runtime.audio.stop(inst_id=p.get("instance"),
+                               bus=p.get("bus"),
+                               fade_out_ms=p.get("fade_out_ms", 0))
+        return respond({"stopped": n})
+
+    @bp.route("/audio/stop_all", methods=["POST"])
+    def audio_stop_all():
+        return respond({"stopped": runtime.audio.stop_all()})
+
+    @bp.route("/audio/volume", methods=["POST"])
+    def audio_volume():
+        p = request.get_json(force=True, silent=True) or {}
+        try:
+            runtime.audio.set_volume(p.get("bus", C.AUDIO_BUS_MASTER),
+                                     p.get("level", 60))
+        except Exception as e:
+            return fail(C.ERR_VALIDATION, str(e))
+        return respond({"bus": p.get("bus", C.AUDIO_BUS_MASTER),
+                        "level": p.get("level", 60)})
+
+    @bp.route("/audio/mute", methods=["POST"])
+    def audio_mute():
+        p = request.get_json(force=True, silent=True) or {}
+        try:
+            runtime.audio.set_mute(p.get("bus", C.AUDIO_BUS_MASTER),
+                                   bool(p.get("muted", True)))
+        except Exception as e:
+            return fail(C.ERR_VALIDATION, str(e))
+        return respond({"bus": p.get("bus", C.AUDIO_BUS_MASTER),
+                        "muted": bool(p.get("muted", True))})
+
+    @bp.route("/audio/ducking", methods=["POST"])
+    def audio_ducking():
+        p = request.get_json(force=True, silent=True) or {}
+        runtime.audio.set_ducking(p)
+        return respond({"ducking": runtime.audio.duck_policy})
+
+    @bp.route("/audio/test", methods=["POST"])
+    def audio_test():
+        """Short test tone/clip on a chosen bus — explicit user action."""
+        p = request.get_json(force=True, silent=True) or {}
+        bus = p.get("bus", C.AUDIO_BUS_SFX)
+        if bus not in C.AUDIO_BUSES or bus == C.AUDIO_BUS_MASTER:
+            return fail(C.ERR_VALIDATION, f"unknown bus '{bus}'")
+        path = p.get("path")
+        aid = p.get("asset_id")
+        if aid and not path:
+            path = runtime.assets.path_for(aid)
+        if not path:
+            return fail(C.ERR_VALIDATION,
+                        "test needs a real asset_id/path — no tones "
+                        "are fabricated", 422)
+        try:
+            inst = runtime.audio.play(source=path, bus=bus, asset_id=aid,
+                                      duration_s=p.get("duration_s", 3),
+                                      owner="api-test")
+        except Exception as e:
+            return fail("audio_error", str(e), 502)
+        return respond({"instance": inst.id, "bus": bus,
+                        "simulated": runtime.audio.simulated}, 202)
 
     @bp.route("/experiences/log", methods=["GET"])
     def exp_director_log():

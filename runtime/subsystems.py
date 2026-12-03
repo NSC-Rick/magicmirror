@@ -42,21 +42,32 @@ class MediaSubsystem(SubsystemAdapter):
                 return False, f"asset missing: {aid}"
             self.ctx.play_media(path, loop=loop, asset_id=aid,
                                 label=p.get("label"), corr=corr)
+            if p.get("dialogue"):
+                self.ctx.audio.duck_hold(cue["id"])
             return True, f"playing {aid or path}"
         if t == "media.play_category":
             res = self.ctx.play_category(
                 p.get("category"), character_id=p.get("character_id"),
                 asset_id=p.get("asset_id"), loop=bool(p.get("loop")),
                 selection=p.get("selection"), corr=corr)
+            if res.get("triggered") and p.get("dialogue"):
+                self.ctx.audio.duck_hold(cue["id"])
             return bool(res.get("triggered")), res.get("error") or \
                 f"category {p.get('category')}"
         return False, f"unknown media cue {t}"
 
+    def cancel(self, cue):
+        if getattr(self.ctx, "audio", None):
+            self.ctx.audio.duck_release(cue["id"])
+
     def is_done(self, cue):
         if cue.get("type") in ("media.play", "media.play_category"):
             st = self.ctx.media.playback_status() or {}
-            return st.get("status") in (C.PB_COMPLETED, C.PB_STOPPED,
-                                        C.PB_FAILED) or None
+            done = st.get("status") in (C.PB_COMPLETED, C.PB_STOPPED,
+                                        C.PB_FAILED)
+            if done and getattr(self.ctx, "audio", None):
+                self.ctx.audio.duck_release(cue["id"])
+            return done or None
         return None
 
     def safe_state(self):
@@ -132,14 +143,176 @@ class Esp32Subsystem(SubsystemAdapter):
             pass
 
 
+class AudioSubsystem(SubsystemAdapter):
+    """Audio cues -> AudioEngine. Instance-tracking cues (play/loop/
+    play_group) own a playback instance on their bus; control ops are
+    instantaneous. Completion is reported via is_done polling or the
+    audio_completed events the engine feeds the Director."""
+    name = "audio"
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.engine = ctx.audio
+        self.simulated = self.engine.simulated
+        self._inst_by_cue = {}              # cue.id -> instance id
+
+    def available(self):
+        return self.engine.backend.available()
+
+    def capabilities(self):
+        return {"audio"}
+
+    def register_groups(self, groups):
+        """Deploy-time hook: definition audio_groups {name: [members]}.
+        Members are asset ids or {asset_id|path}; ids resolve at play
+        time via the asset index."""
+        for name, members in (groups or {}).items():
+            resolved = []
+            for m in members or []:
+                if isinstance(m, dict) and m.get("path"):
+                    resolved.append(m)
+                elif isinstance(m, dict) and m.get("asset_id"):
+                    p = self.ctx.assets.path_for(m["asset_id"])
+                    resolved.append(p or m)
+                else:
+                    p = self.ctx.assets.path_for(m)
+                    resolved.append(p or m)
+            self.engine.register_group(name, resolved)
+
+    def _resolve(self, p):
+        """asset_id | clip name | path -> filesystem path + meta.
+        Simulated contexts set ctx.resolve_unknown so every reference
+        yields a sim:// URI instead of failing on absent files."""
+        aid = p.get("asset_id")
+        meta = {}
+        if aid:
+            meta = self.ctx.assets.get(aid) or {}
+            path = self.ctx.assets.path_for(aid)
+            if path:
+                return path, meta
+        clip = p.get("clip")
+        if clip:
+            for m in self.ctx.assets.list():
+                if m.get("name") == clip or m.get("asset_id") == clip:
+                    return self.ctx.assets.path_for(
+                        m.get("asset_id") or m.get("id")), m
+        if p.get("path"):
+            return p["path"], meta
+        if getattr(self.ctx, "resolve_unknown", False) and (aid or clip):
+            return f"sim://{aid or clip}", meta
+        return None, meta
+
+    def execute(self, cue, ctxvars):
+        t = cue.get("type", "")
+        p = cue.get("params") or {}
+        eng = self.engine
+        try:
+            if t in ("audio.play", "audio.loop", "audio.play_group"):
+                if p.get("group") and p["group"] not in eng._groups \
+                        and getattr(self.ctx, "resolve_unknown", False):
+                    eng.register_group(p["group"], [
+                        {"path": f"sim://group:{p['group']}",
+                         "asset_id": p["group"]}])
+                path, meta = self._resolve(p)
+                if not path and not p.get("group"):
+                    return False, f"audio source missing: " \
+                        f"{p.get('asset_id') or p.get('clip')}"
+                inst = eng.play(
+                    source=path, bus=p.get("bus") or self._default_bus(t),
+                    asset_id=p.get("asset_id") or p.get("clip"),
+                    loop=t == "audio.loop" or bool(p.get("loop")),
+                    gain=p.get("gain", p.get("volume", 100)),
+                    duration_s=p.get("duration_s")
+                        or (p.get("sim_duration_ms") or 0) / 1000.0
+                        or meta.get("duration_sec"),
+                    fade_in_ms=p.get("fade_in_ms", 0),
+                    dialogue=bool(p.get("dialogue")
+                                  or meta.get("is_dialogue")),
+                    priority=p.get("priority", 0),
+                    exec_id=ctxvars.get("_exec_id") if ctxvars else None,
+                    owner=cue.get("id"),
+                    group=p.get("group"))
+                self._inst_by_cue[cue["id"]] = inst.id
+                return True, f"playing {inst.label} on {inst.bus}"
+            if t == "audio.stop":
+                n = eng.stop(inst_id=p.get("instance"),
+                             bus=p.get("bus"), exec_id=ctxvars.get(
+                                 "_exec_id") if ctxvars else None,
+                             fade_out_ms=p.get("fade_out_ms", 0))
+                return True, f"stopped {n}"
+            if t == "audio.stop_all":
+                n = eng.stop_all(exec_id=ctxvars.get("_exec_id")
+                                 if ctxvars else None)
+                return True, f"stopped all ({n})"
+            if t == "audio.pause":
+                eng.pause(inst_id=p.get("instance"), bus=p.get("bus"))
+                return True, "paused"
+            if t == "audio.resume":
+                eng.resume(inst_id=p.get("instance"), bus=p.get("bus"))
+                return True, "resumed"
+            if t == "audio.fade":
+                eng.fade(inst_id=p.get("instance"), bus=p.get("bus"),
+                         to_pct=p.get("to", 0),
+                         duration_ms=p.get("duration_ms", 500),
+                         stop_at_end=bool(p.get("stop_at_end")))
+                return True, "fading"
+            if t in ("audio.volume", "audio.set_volume"):
+                eng.set_volume(p.get("bus", C.AUDIO_BUS_MASTER),
+                               p.get("level", p.get("volume", 60)))
+                return True, "volume set"
+            if t == "audio.set_mute":
+                eng.set_mute(p.get("bus", C.AUDIO_BUS_MASTER),
+                             bool(p.get("muted", True)))
+                return True, "mute set"
+            if t == "audio.apply_preset":
+                return self._apply_preset(p)
+        except Exception as e:
+            return False, f"audio error: {e}"
+        return False, f"unknown audio cue {t}"
+
+    def _default_bus(self, t):
+        return C.AUDIO_BUS_AMBIENCE if t == "audio.loop" \
+            else C.AUDIO_BUS_SFX
+
+    def _apply_preset(self, p):
+        """Preset = engine-side ducking/bus profile applied atomically."""
+        preset = p.get("preset") or {}
+        if isinstance(preset, str):
+            profile = getattr(self.ctx, "audio_presets", {}).get(preset)
+            if not profile:
+                return False, f"unknown preset '{preset}'"
+            preset = profile
+        if preset.get("buses"):
+            for bus, vol in preset["buses"].items():
+                self.engine.set_volume(bus, vol)
+        if preset.get("ducking"):
+            self.engine.set_ducking(preset["ducking"])
+        return True, "preset applied"
+
+    def cancel(self, cue):
+        iid = self._inst_by_cue.pop(cue.get("id"), None)
+        if iid:
+            self.engine.stop(inst_id=iid)
+
+    def is_done(self, cue):
+        iid = self._inst_by_cue.get(cue.get("id"))
+        if iid is None:
+            return None
+        return self.engine.is_done(iid) or None
+
+    def safe_state(self):
+        self.engine.safe_state()
+        self._inst_by_cue.clear()
+
+
 def build_subsystems(ctx):
     """Factory: real adapters where engines exist, clearly-simulated
-    stubs where they don't (audio/voice are contract-only for now)."""
+    stubs where they don't (voice is contract-only for now)."""
     subs = {
         "media": MediaSubsystem(ctx),
         "lighting": Esp32Subsystem(ctx.esp32, "lighting"),
         "physical": Esp32Subsystem(ctx.esp32, "physical"),
-        "audio": SimulatedSubsystem("audio"),
+        "audio": AudioSubsystem(ctx),
         "voice": SimulatedSubsystem("voice"),
     }
     return subs

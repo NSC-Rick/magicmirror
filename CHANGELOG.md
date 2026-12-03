@@ -5,6 +5,65 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-28
+
+### Fixed — Sprint 4 defect
+- **Validator reachability**: scenes reached only by `control.transition`
+  /`control.branch`/`control.random` cues were flagged unreachable
+  (seeded North Pole `manifestation`). The fixpoint now follows all
+  scene-jumping cue targets; branch/random targets are validated too.
+
+### Added — Audio Engine & Audio Lab
+
+- **`runtime/audio_engine.py`**: pluggable `AudioEngine` over six
+  logical buses (master, character_voice, character_media, ambience,
+  sound_effects, music). `VlcAudioBackend` (one libVLC MediaPlayer per
+  instance — same dependency as video, Pi 3/5 capable) and
+  `SimAudioBackend` (deterministic, injectable clock, labeled
+  simulated). Per-instance gain, looping, fades, per-bus concurrency
+  limits with priority steal, seeded-RNG sound groups, `pump()`-driven
+  ramps — no sleeps in handlers.
+- **Ducking**: policy-driven (trigger buses + `dialogue` flag +
+  ref-counted `duck_hold` for embedded video dialogue), attack/release
+  ramps, overlapping triggers don't restore early. `character_media`
+  bus level drives the video player's audio volume.
+- **`AudioSubsystem`** (`runtime/subsystems.py`) replaces the audio
+  stub: `audio.play|loop|play_group|stop|stop_all|pause|resume|fade|
+  set_volume|set_mute|apply_preset` cues; per-bus `audio:<bus>` resource
+  ownership; instance→cue completion; safe_state silences all.
+  Deploy-time `experience.audio_groups` + `audio_ducking` wire
+  per-experience acoustics.
+- **Runtime API**: `/audio/status|play|stop|stop_all|volume|mute|
+  ducking|test`; `/capabilities` now reports audio backend, buses and
+  output devices.
+- **Studio Audio Lab** (`/audio/`): live mixer (bus volumes, mutes,
+  ducking config, instances, stop-all), Sound Designer (asset→bus
+  assignment, gain, loop, dialogue, browser preview vs explicit live
+  test), reusable `AudioPreset`s.
+- **Media Library**: audio-specific asset fields (`audio_bus`,
+  `default_gain`, `is_dialogue`, `sample_rate`, `channels`) synced to
+  the runtime meta index.
+- **Character acoustic profiles**: `characters.acoustic_profile` JSON +
+  detail-page editor (voice/media gains, ceiling, ambience/awakening/
+  departure/reaction groups, fades, ducking) — data-driven, no code.
+- **SimulatedRuntime** now embeds the real engine on `SimAudioBackend`
+  (true bus/ducking telemetry in sim mode); **RehearsalSession** runs
+  the same engine on the fake clock — rehearsal shows real bus
+  allocation/ducking/fades and can never reach hardware.
+- **Experience Lab**: typed audio cue controls (asset picker, bus
+  selector, gain/fade/dialogue fields, preset field); monitor shows
+  live audio bus/instance/duck telemetry.
+- **North Pole** acoustic choreography (seed_rev 2, drafts upgraded
+  only): bells + ambience fade-in, magical chime, dialogue ducking on
+  greeting/farewell clips, reaction group, recovery fades all
+  experience audio.
+- **MERLIN backlog** entry in `docs/roadmap.md` + machine-readable
+  capability contract `docs/capabilities/v0.5-audio.yaml`.
+- **Tests**: `tests/test_audio.py` — 39 tests (lifecycle, buses, volume
+  math, ducking incl. overlap + holds, fades, groups, concurrency,
+  failures, adapter, rehearsal isolation, runtime+Studio APIs,
+  asset/character fields). Suite 252→291 green.
+
 ## [0.4.0] — 2026-12-28
 
 ### Added — Experience Director & Experience Lab
