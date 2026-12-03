@@ -494,6 +494,19 @@ AUDIO_BUSES = [
 AUDIO_DUCKABLE_BUSES = [AUDIO_BUS_AMBIENCE, AUDIO_BUS_MUSIC,
                         AUDIO_BUS_SFX, AUDIO_BUS_MEDIA]
 
+AUDIO_BUS_LABELS = {
+    AUDIO_BUS_MASTER: "Master",
+    AUDIO_BUS_VOICE: "Character Voice",
+    AUDIO_BUS_MEDIA: "Character Media",
+    AUDIO_BUS_AMBIENCE: "Ambience",
+    AUDIO_BUS_SFX: "Sound Effects",
+    AUDIO_BUS_MUSIC: "Music",
+}
+
+# First runtime release exposing the /audio/* surface — older live
+# runtimes are marked audio-incompatible in Studio pickers.
+AUDIO_MIN_RUNTIME_VERSION = "0.5.0"
+
 AUDIO_CATEGORIES = [
     "character_dialogue", "character_vocalization", "ambient_soundscape",
     "awakening_effect", "departure_effect", "reaction_effect",
@@ -543,7 +556,7 @@ RENDERING_MODES = [
 APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 
 
 # ---------------------------------------------------------------------------

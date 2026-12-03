@@ -63,6 +63,16 @@ runtime_api: [GET /audio/status, POST /audio/play, /audio/stop,
 
 studio:
   audio_lab: /audio/ (mixer, ducking, sound designer, presets)
+  audio_lab_ui:
+    mixer: six channel strips (master + 5 buses), vertical faders,
+      configured-vs-effective volume, mute, duck badges, active counts
+    device_picker: audio-capability filtered — esp32 disabled
+      (no audio engine), runtime < AUDIO_MIN_RUNTIME_VERSION disabled
+      (incompatible), unversioned live = "live · unverified"
+    device_errors: 422 audio_unsupported | 502 device_error |
+      unavailable banner disables controls
+    labels: shared/constants.AUDIO_BUS_LABELS
+  audio_min_runtime_version: "0.5.0"  # AUDIO_MIN_RUNTIME_VERSION
   asset_fields: [audio_bus, default_gain, is_dialogue, sample_rate,
                  channels, category(audio_categories)]
   character_field: acoustic_profile (JSON: voice_bus, voice_gain,

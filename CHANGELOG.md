@@ -5,6 +5,51 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.2] — 2026-12-28
+
+### Fixed — Audio Lab stabilization & UI refinement
+
+- **Root cause of stuck "connecting…" mixer**: `audio.html` declared
+  both `id="mixer"` and `function mixer()` — the global function
+  binding shadowed the element, so `mixer.innerHTML = …` wrote an
+  expando onto the function object and the DOM never updated (success
+  and error paths both dead-ended silently). Not the same defect class
+  as the v0.5.1 ESP32 envelope bug — verified distinct root cause.
+- **Device picker**: ESP32 effects controllers now render disabled
+  with reason ("no audio engine"); live runtimes below
+  `AUDIO_MIN_RUNTIME_VERSION` (0.5.0) are disabled as incompatible;
+  unversioned live runtimes are selectable but badged
+  "live · unverified". Default selection prefers an audio-capable
+  live runtime. `/audio/api/*` returns 422 `audio_unsupported` for
+  non-capable `device_id`s instead of proxying audio calls at a
+  lighting controller.
+- **Mixer redesign**: six static channel strips (Master, Character
+  Voice, Character Media, Ambience, Sound Effects, Music) with
+  vertical faders, configured volume, computed effective volume
+  (master × bus × duck ÷ ceiling — labeled "eff", no fabricated
+  meters), mute, per-bus duck badges and active-instance counts.
+  Static DOM + value mutation means the 3 s poll can no longer
+  interrupt an in-progress fader drag (`adjusting` set + focus guard);
+  ducking fields likewise skip refresh while focused.
+- **UI polish**: untyped `<input>`s now match the dark-theme selector
+  (white preset fields fixed); human-readable bus labels everywhere
+  (`AUDIO_BUS_LABELS`); ducking tooltips; backend/output/ceiling
+  banner with `simulated`/`live` badges; "Import Audio Assets →"
+  shortcut; actionable empty states for assets and presets; controls
+  disable on unavailable/incompatible/disconnected states.
+- **Monitor hardening**: Experience Monitor picker excludes
+  `device_type != runtime`; its GET/POST APIs return 422
+  `unsupported_device` for ESP32 targets.
+- **Latent hazard removed**: `experience_lab.html` `function scenes()`
+  collided with `id="scenes"` (same shadowing class as the mixer bug)
+  — renamed `getScenes()` before it could bite.
+- **Tests**: `tests/test_audio_lab.py` — 17 tests covering picker
+  filtering/defaulting, legacy-runtime gating, status snapshot
+  contract, mixer actions on the sim runtime, 422 rejection paths,
+  preset round-trip, six-strip template contract, collision guard,
+  poll guard, themed-input guard, monitor exclusion. Suite 304→321.
+- Capability contract updated: `docs/capabilities/v0.5-audio.yaml`.
+
 ## [0.5.1] — 2026-12-28
 
 ### Fixed — ESP32 Device Manager connection test

@@ -105,7 +105,8 @@ def list_page():
 
 @bp.route("/monitor")
 def monitor_page():
-    devices = Device.query.order_by(Device.name).all()
+    devices = [d for d in Device.query.order_by(Device.name).all()
+               if (d.device_type or "runtime") == "runtime"]
     exps = (Experience.query
             .filter_by(kind="directed", status="published", enabled=True)
             .order_by(Experience.name).all())
@@ -480,6 +481,10 @@ def api_monitor():
               else default_device())
     if not device:
         return jsonify(err(C.ERR_NOT_FOUND, "no target device")), 404
+    if (device.device_type or "runtime") != "runtime":
+        return jsonify(err("unsupported_device",
+                           "monitor requires a runtime device — "
+                           f"'{device.name}' is a lighting controller")), 422
     ad = get_adapter(device)
     try:
         st = ad.status()
@@ -505,6 +510,10 @@ def api_monitor_action(action):
               else default_device())
     if not device:
         return jsonify(err(C.ERR_NOT_FOUND, "no target device")), 404
+    if (device.device_type or "runtime") != "runtime":
+        return jsonify(err("unsupported_device",
+                           "monitor requires a runtime device — "
+                           f"'{device.name}' is a lighting controller")), 422
     ad = get_adapter(device)
     try:
         if action == "start":

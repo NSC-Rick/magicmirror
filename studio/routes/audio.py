@@ -16,6 +16,40 @@ from shared.schemas import err, ok
 bp = Blueprint("audio", __name__)
 
 
+def _semver(v):
+    try:
+        return tuple(int(x) for x in str(v).split(".")[:3])
+    except (TypeError, ValueError):
+        return ()
+
+
+def _device_audio_info(d):
+    """Classify a device for the Audio Lab picker.
+    Returns {device, audio_capable, audio_reason, badge} — non-capable
+    devices are shown disabled with the reason, never silently listed
+    as usable audio targets."""
+    if (d.device_type or "runtime") != "runtime":
+        return {"device": d, "audio_capable": False,
+                "audio_reason": "lighting controller — no audio engine",
+                "badge": "no audio"}
+    if d.mode == "simulated":
+        return {"device": d, "audio_capable": True,
+                "audio_reason": "", "badge": "simulated"}
+    ver = _semver(d.runtime_version)
+    floor = _semver(C.AUDIO_MIN_RUNTIME_VERSION)
+    if ver and ver < floor:
+        return {"device": d, "audio_capable": False,
+                "audio_reason": (f"runtime v{d.runtime_version} "
+                                 f"< v{C.AUDIO_MIN_RUNTIME_VERSION}"),
+                "badge": "incompatible"}
+    if not ver:
+        return {"device": d, "audio_capable": True,
+                "audio_reason": "runtime version unverified",
+                "badge": "live · unverified"}
+    return {"device": d, "audio_capable": True,
+            "audio_reason": "", "badge": "live"}
+
+
 @bp.route("/")
 def lab_page():
     assets = (MediaAsset.query
@@ -23,11 +57,20 @@ def lab_page():
                   ["audio", "sound_effect"]))
               .order_by(MediaAsset.name).all())
     presets = AudioPreset.query.order_by(AudioPreset.name).all()
-    devices = Device.query.order_by(Device.name).all()
+    infos = [_device_audio_info(d)
+             for d in Device.query.order_by(Device.name).all()]
+    # default target: first audio-capable, preferring live runtimes
+    capable = [i for i in infos if i["audio_capable"]]
+    default = next((i for i in capable
+                    if i["device"].mode == "live"), None) or \
+        (capable[0] if capable else None)
     return render_template(
-        "audio.html", assets=assets, presets=presets, devices=devices,
+        "audio.html", assets=assets, presets=presets,
+        device_infos=infos,
+        default_device_id=default["device"].id if default else "",
         buses=[b for b in C.AUDIO_BUSES if b != C.AUDIO_BUS_MASTER],
         all_buses=C.AUDIO_BUSES,
+        bus_labels=C.AUDIO_BUS_LABELS,
         audio_categories=C.AUDIO_CATEGORIES)
 
 
@@ -38,6 +81,11 @@ def _ad(p=None):
     if not device:
         return None, (jsonify(err(C.ERR_NOT_FOUND,
                                   "no target device")), 404)
+    info = _device_audio_info(device)
+    if not info["audio_capable"]:
+        return None, (jsonify(err("audio_unsupported",
+                                  f"'{device.name}' cannot run audio: "
+                                  f"{info['audio_reason']}")), 422)
     return get_adapter(device), None
 
 

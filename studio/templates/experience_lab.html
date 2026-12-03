@@ -138,9 +138,9 @@ const AUDIO_ASSETS = {{ audio_assets | tojson }};
 let defn = {{ defn | tojson }};
 let sel = null;
 
-function scenes() { return defn.scenes || (defn.scenes = []); }
+function getScenes() { return defn.scenes || (defn.scenes = []); }
 function renderScenes() {
-  document.getElementById('scenes').innerHTML = scenes().map((s,i) => `
+  document.getElementById('scenes').innerHTML = getScenes().map((s,i) => `
     <div class="card sm ${sel===i?'sel':''}" onclick="pick(${i})" style="cursor:pointer">
       <b>${s.name||s.id}</b> <span class="badge">${s.stage||'—'}</span>
       <span class="dim">${(s.cues||[]).length} cues</span>
@@ -149,16 +149,16 @@ function renderScenes() {
   ['r_scene','s_next','tr_to'].forEach(id => {
     const el=document.getElementById(id);
     if(el) el.innerHTML='<option value="">—</option>'+
-      scenes().map(s=>`<option value="${s.id}">${s.name||s.id}</option>`).join('');
+      getScenes().map(s=>`<option value="${s.id}">${s.name||s.id}</option>`).join('');
   });
   renderPreview();
 }
-function pick(i){ sel=i; const s=scenes()[i];
+function pick(i){ sel=i; const s=getScenes()[i];
   document.getElementById('sceneTitle').textContent='Scene: '+(s.name||s.id);
   s_stage.value=s.stage||'dormant'; s_completion.value=s.completion||'all_cues_done';
   s_next.value=s.next||''; s_timeout.value=s.timeout_s||''; s_tbehavior.value=s.timeout_behavior||'abort';
   renderCues(); renderTransitions(); }
-function renderCues(){ const s=scenes()[sel];
+function renderCues(){ const s=getScenes()[sel];
   document.getElementById('cues').innerHTML='<table class="tbl"><tbody>'+
     (s.cues||[]).map((c,i)=>`<tr>
       <td class="mono dim">${c.id}</td><td><span class="badge cyan">${c.type}</span></td>
@@ -169,14 +169,14 @@ function renderCues(){ const s=scenes()[sel];
       <button class="btn sm" onclick="mvCue(${i},1)">↓</button>
       <button class="btn sm" onclick="dupCue(${i})">⧉</button>
       <button class="btn sm danger" onclick="rmCue(${i})">×</button></div></td></tr>`).join('')+'</tbody></table>';}
-function renderTransitions(){ const s=scenes()[sel];
+function renderTransitions(){ const s=getScenes()[sel];
   document.getElementById('transitions').innerHTML=(s.transitions||[]).map((t,i)=>
     `<div class="dim mono">${t.event?'@'+t.event:(t.condition?'if '+JSON.stringify(t.condition).slice(0,40):'(else)')} → ${t.to_scene}
     <button class="btn sm danger" onclick="rmTr(${i})">×</button></div>`).join('');}
 function trigUI(){ const t=c_trigger.value; const el=document.getElementById('trigExtra');
   if(t==='offset_ms') el.innerHTML='<label>offset ms</label><input id="tr_off" type="number" value="1000">';
   else if(t==='on_event') el.innerHTML='<label>event</label><select id="tr_evt">'+{{ event_types|tojson }}.map(e=>`<option>${e}</option>`).join('')+'</select>';
-  else if(t==='on_cue'){const s=scenes()[sel];el.innerHTML='<label>after cue</label><select id="tr_cue">'+(s.cues||[]).map(c=>`<option>${c.id}</option>`).join('')+'</select>';}
+  else if(t==='on_cue'){const s=getScenes()[sel];el.innerHTML='<label>after cue</label><select id="tr_cue">'+(s.cues||[]).map(c=>`<option>${c.id}</option>`).join('')+'</select>';}
   else el.innerHTML='';
   renderCueParams();}
 function renderCueParams(){ const t=c_type.value; const el=document.getElementById('cueParams'); let h='';
@@ -186,7 +186,7 @@ function renderCueParams(){ const t=c_type.value; const el=document.getElementBy
     <div><label>zone</label><input id="p_zone" value="perimeter"></div>
     <div><label>color</label><input id="p_color" type="color" value="#dc2626"></div>`;
   else if(t==='control.wait_event') h=`<div><label>event</label><select id="p_evt">${ {{ event_types|tojson }}.map(e=>`<option>${e}</option>`).join('')}</select></div>`;
-  else if(t==='control.transition'||t==='control.branch'||t==='control.random') h=`<div><label>to scene</label><select id="p_to">${scenes().map(s=>`<option>${s.id}</option>`).join('')}</select></div>`;
+  else if(t==='control.transition'||t==='control.branch'||t==='control.random') h=`<div><label>to scene</label><select id="p_to">${getScenes().map(s=>`<option>${s.id}</option>`).join('')}</select></div>`;
   else if(t.startsWith('audio.')) {
     if(t==='audio.play'||t==='audio.loop'||t==='audio.play_group') h=`
       <div><label>audio asset</label><select id="p_aasset"><option value="">—</option>${AUDIO_ASSETS.map(a=>`<option value="${a.id}">${a.name}</option>`).join('')}</select></div>
@@ -209,7 +209,7 @@ function renderCueParams(){ const t=c_type.value; const el=document.getElementBy
   h+='<div><label><input type="checkbox" id="p_req"> required</label></div><div><label>timeout ms</label><input id="p_to_ms" type="number"></div>';
   el.innerHTML=h;}
 function addCue(){ if(sel===null){toast('select a scene','err');return;}
-  const s=scenes()[sel]; const t=c_type.value;
+  const s=getScenes()[sel]; const t=c_type.value;
   const cue={id:'c'+Date.now().toString(36),type:t,params:{}};
   const tr={type:c_trigger.value};
   if(tr.type==='offset_ms')tr.offset_ms=parseInt(trigExtra.querySelector('#tr_off')?.value||0);
@@ -239,24 +239,24 @@ function addCue(){ if(sel===null){toast('select a scene','err');return;}
   if(document.getElementById('p_req').checked)cue.required=true;
   if(p_to_ms?.value)cue.timeout_ms=parseInt(p_to_ms.value);
   s.cues=s.cues||[];s.cues.push(cue);save();}
-function mvCue(i,d){const s=scenes()[sel];const j=i+d;if(j<0||j>=s.cues.length)return;[s.cues[i],s.cues[j]]=[s.cues[j],s.cues[i]];renderCues();}
-function dupCue(i){const s=scenes()[sel];const c=JSON.parse(JSON.stringify(s.cues[i]));c.id+='_cp';s.cues.splice(i+1,0,c);renderCues();}
-function rmCue(i){scenes()[sel].cues.splice(i,1);renderCues();}
-function addTransition(){if(sel===null)return;const s=scenes()[sel];s.transitions=s.transitions||[];
+function mvCue(i,d){const s=getScenes()[sel];const j=i+d;if(j<0||j>=s.cues.length)return;[s.cues[i],s.cues[j]]=[s.cues[j],s.cues[i]];renderCues();}
+function dupCue(i){const s=getScenes()[sel];const c=JSON.parse(JSON.stringify(s.cues[i]));c.id+='_cp';s.cues.splice(i+1,0,c);renderCues();}
+function rmCue(i){getScenes()[sel].cues.splice(i,1);renderCues();}
+function addTransition(){if(sel===null)return;const s=getScenes()[sel];s.transitions=s.transitions||[];
   if(tr_event.value)s.transitions.push({event:tr_event.value,to_scene:tr_to.value});else s.transitions.push({to_scene:tr_to.value});
   renderTransitions();}
-function rmTr(i){scenes()[sel].transitions.splice(i,1);renderTransitions();}
-function addScene(){const id='scene_'+(scenes().length+1);scenes().push({id,name:'Scene '+(scenes().length+1),stage:'engagement',completion:'all_cues_done',cues:[],transitions:[]});
-  if(!defn.entry_scene)defn.entry_scene=id;pick(scenes().length-1);save();}
-function dupScene(){if(sel===null)return;const s=JSON.parse(JSON.stringify(scenes()[sel]));s.id+='_cp';s.name+=' (copy)';scenes().splice(sel+1,0,s);renderScenes();}
-function rmScene(){if(sel===null)return;scenes().splice(sel,1);sel=null;save();}
-function saveScene(){if(sel===null)return;const s=scenes()[sel];
+function rmTr(i){getScenes()[sel].transitions.splice(i,1);renderTransitions();}
+function addScene(){const id='scene_'+(getScenes().length+1);getScenes().push({id,name:'Scene '+(getScenes().length+1),stage:'engagement',completion:'all_cues_done',cues:[],transitions:[]});
+  if(!defn.entry_scene)defn.entry_scene=id;pick(getScenes().length-1);save();}
+function dupScene(){if(sel===null)return;const s=JSON.parse(JSON.stringify(getScenes()[sel]));s.id+='_cp';s.name+=' (copy)';getScenes().splice(sel+1,0,s);renderScenes();}
+function rmScene(){if(sel===null)return;getScenes().splice(sel,1);sel=null;save();}
+function saveScene(){if(sel===null)return;const s=getScenes()[sel];
   s.stage=s_stage.value;s.completion=s_completion.value;s.next=s_next.value||undefined;
   s.timeout_s=s_timeout.value?parseInt(s_timeout.value):undefined;s.timeout_behavior=s_tbehavior.value;save();}
 async function save(){try{const r=await api('/experiences/api/'+EXP_ID+'/definition',{method:'PUT',json:{definition:defn}});
   if(r.errors?.length)toast('Errors: '+r.errors.join('; '),'err');else if(r.warnings?.length)toast('Warnings: '+r.warnings.length);renderScenes();}catch(e){toast(e.message,'err');}}
 function renderPreview(){const tracks={media:[],lighting:[],audio:[],voice:[],physical:[],control:[]};
-  scenes().forEach(s=>{(s.cues||[]).forEach(c=>{const trk=c.type.split('.')[0];(tracks[trk]||tracks.control).push({s:s.id,c});});});
+  getScenes().forEach(s=>{(s.cues||[]).forEach(c=>{const trk=c.type.split('.')[0];(tracks[trk]||tracks.control).push({s:s.id,c});});});
   document.getElementById('preview').innerHTML=Object.entries(tracks).map(([t,items])=>`
     <div class="dim"><b>${t}</b></div><div>${items.map(x=>`<span class="badge cyan" title="${x.s}">${x.c.id}:${x.c.type.split('.')[1]}${x.c.trigger&&x.c.trigger.offset_ms?' +'+x.c.trigger.offset_ms+'ms':''}${x.c.trigger&&x.c.trigger.event?' @'+x.c.trigger.event:''}</span>`).join(' ')||'<span class="dim">—</span>'}</div>`).join('<hr class="dim">');}
 async function saveMeta(){try{await api('/experiences/api/'+EXP_ID,{method:'PUT',json:{description:exp_desc.value,enabled:exp_enabled.value==='1',intensity:exp_intensity.value}});toast('Saved');}catch(e){toast(e.message,'err');}}

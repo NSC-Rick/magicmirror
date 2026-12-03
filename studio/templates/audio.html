@@ -6,25 +6,60 @@
     <div class="desc">Buses, ducking and sound design for the runtime
       AudioEngine <span id="backendBadge"></span></div></div>
   <div class="btn-row">
-    <select id="devSel">{% for d in devices %}
-      <option value="{{ d.id }}">{{ d.name }} ({{ d.mode }})</option>
-    {% endfor %}</select>
+    <select id="devSel">
+      {% for i in device_infos %}
+      <option value="{{ i.device.id }}"
+              {{ 'disabled' if not i.audio_capable }}
+              {{ 'selected' if i.device.id == default_device_id }}>
+        {{ i.device.name }} — {{ i.badge }}{{ ' · ' ~ i.audio_reason if i.audio_reason }}
+      </option>
+      {% endfor %}
+    </select>
     <button class="btn" onclick="refresh()">Refresh</button>
-    <button class="btn danger" onclick="stopAll()">Stop All</button>
+    <button class="btn danger" id="stopAllBtn" onclick="stopAll()">Stop All</button>
   </div>
 </div>
+<div id="devState" class="dim" style="margin:6px 0 12px"></div>
+
+{% if not device_infos %}
+<div class="empty">No devices registered — add a Runtime in
+  <a href="/devices/">Device Manager</a>.</div>
+{% endif %}
 
 <div class="grid cols-2">
   <div class="card">
     <h3>Mixer</h3>
-    <div id="mixer"><div class="dim">connecting…</div></div>
+    <div id="mixerBox">
+      <div class="astrips">
+        {% for b in all_buses %}
+        <div class="astrip" id="strip_{{ b }}">
+          <div class="astrip-name" title="{{ b }}">{{ bus_labels.get(b, b) }}</div>
+          <div class="astrip-duck" id="duck_{{ b }}"></div>
+          <input type="range" class="vfader" id="fad_{{ b }}" orient="vertical"
+                 min="0" max="100" value="0" data-bus="{{ b }}"
+                 title="Configured {{ bus_labels.get(b, b) }} volume">
+          <div class="astrip-vol" id="vol_{{ b }}">—</div>
+          <div class="astrip-eff" id="eff_{{ b }}" title="Effective volume after master, ducking and output ceiling">eff —</div>
+          <button class="btn sm astrip-mute" id="mut_{{ b }}"
+                  onclick="muteBus('{{ b }}')"
+                  title="Mute {{ bus_labels.get(b, b) }}">M</button>
+          <div class="astrip-act" id="act_{{ b }}">—</div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
     <h4 class="mt">Ducking</h4>
     <div class="form-row">
-      <div><label><input type="checkbox" id="dk_en" checked> enabled</label></div>
-      <div><label>amount %</label><input id="dk_amt" type="number" value="60" min="0" max="100"></div>
-      <div><label>attack ms</label><input id="dk_atk" type="number" value="150"></div>
-      <div><label>release ms</label><input id="dk_rel" type="number" value="400"></div>
-      <button class="btn sm" onclick="saveDuck()">Apply</button>
+      <div><label title="Automatically reduce background buses while dialogue plays">
+        <input type="checkbox" id="dk_en" checked> enabled</label></div>
+      <div><label title="How far background buses are reduced while a trigger is active (0–100%)">
+        amount % <span class="dim" title="Percentage reduction applied to ducking target buses">ⓘ</span></label>
+        <input id="dk_amt" type="number" value="60" min="0" max="100"></div>
+      <div><label title="Time for the duck to reach full depth once triggered (ms)">attack ms</label>
+        <input id="dk_atk" type="number" value="150" min="0"></div>
+      <div><label title="Time to restore the previous level after the last trigger releases (ms)">release ms</label>
+        <input id="dk_rel" type="number" value="400" min="0"></div>
+      <button class="btn sm" id="dkApply" onclick="saveDuck()">Apply</button>
     </div>
     <div id="devInfo" class="dim mt"></div>
   </div>
@@ -36,41 +71,50 @@
 
 <div class="grid cols-2">
   <div class="card">
-    <h3>Sound Designer</h3>
+    <h3>Sound Designer <a class="btn sm cyan" href="/media/"
+      style="float:right">Import Audio Assets →</a></h3>
+    {% if assets %}
     <div class="form-row">
       <div><label>Asset</label><select id="sd_asset">
         {% for a in assets %}<option value="{{ a.id }}">{{ a.name }}
           ({{ a.category or a.asset_type }})</option>{% endfor %}
       </select></div>
       <div><label>Bus</label><select id="sd_bus">
-        {% for b in buses %}<option>{{ b }}</option>{% endfor %}
+        {% for b in buses %}<option value="{{ b }}">{{ bus_labels.get(b, b) }}</option>{% endfor %}
       </select></div>
       <div><label>Gain %</label><input id="sd_gain" type="number" value="100" min="0" max="200"></div>
       <div><label><input type="checkbox" id="sd_loop"> loop</label></div>
-      <div><label><input type="checkbox" id="sd_dlg"> dialogue</label></div>
+      <div><label title="Mark if this clip contains spoken dialogue — embedded dialogue triggers ducking">
+        <input type="checkbox" id="sd_dlg"> dialogue</label></div>
     </div>
     <div class="form-row">
       <div><label>Category</label><select id="sd_cat"><option value="">—</option>
-        {% for c in audio_categories %}<option>{{ c }}</option>{% endfor %}
+        {% for c in audio_categories %}<option>{{ c.replace('_', ' ') }}</option>{% endfor %}
       </select></div>
       <div><label>Sample rate</label><input id="sd_sr" type="number" placeholder="auto"></div>
       <div><label>Channels</label><input id="sd_ch" type="number" placeholder="auto"></div>
     </div>
     <div class="btn-row">
       <button class="btn sm primary" onclick="saveAsset()">Save Asset Meta</button>
-      <button class="btn sm" onclick="previewLocal()">Browser Preview</button>
-      <button class="btn sm cyan" onclick="testLive()">Test on Runtime</button>
+      <button class="btn sm" onclick="previewLocal()"
+        title="Plays in this browser only — no device involved">Browser Preview</button>
+      <button class="btn sm cyan" id="sdTest" onclick="testLive()"
+        title="Explicit action — plays on the selected device (labeled simulated when it is)">Test on Runtime</button>
     </div>
-    <div class="dim">Preview plays in this browser only; “Test on Runtime”
-      is an explicit live action and is labeled simulated when the
-      device is.</div>
+    <div class="dim"><b>Browser Preview</b> = local only ·
+      <b>Test on Runtime</b> = explicit playback on the selected device —
+      <span class="badge warn">simulated</span> when the device is.</div>
     <audio id="preview" controls style="width:100%;margin-top:8px"></audio>
+    {% else %}
+    <div class="empty">No audio assets yet —
+      <a href="/media/">import audio in Media Library</a> first.</div>
+    {% endif %}
   </div>
   <div class="card">
     <h3>Acoustic Presets</h3>
     <div class="form-row">
-      <div><label>Name</label><input id="pr_name" placeholder="festive_ambient"></div>
-      <div><label>Description</label><input id="pr_desc"></div>
+      <div><label>Name</label><input id="pr_name" type="text" placeholder="festive_ambient"></div>
+      <div><label>Description</label><input id="pr_desc" type="text"></div>
       <button class="btn sm primary" onclick="savePreset()">Save Current Mix</button>
     </div>
     <div id="presets">
@@ -81,7 +125,8 @@
           <button class="btn sm" onclick="applyPreset('{{ p.id }}')">Apply to Runtime</button>
           <button class="btn sm danger" onclick="delPreset('{{ p.id }}')">×</button>
         </span></div>
-      {% else %}<div class="empty">No presets yet.</div>{% endfor %}
+      {% else %}<div class="empty">No presets yet — set a mix, name it,
+        Save Current Mix.</div>{% endfor %}
     </div>
   </div>
 </div>
@@ -89,63 +134,131 @@
 
 {% block scripts %}
 <script>
-let SNAP = null;
-async function mixer(action, body) {
+const BUSES = {{ all_buses | tojson }};
+const BUS_LABELS = {{ bus_labels | tojson }};
+let SNAP = null, ENABLED = false;
+// Faders the user is currently adjusting — never overwritten by polling
+const adjusting = new Set();
+
+function $(id) { return document.getElementById(id); }
+function busState(b) {
+  return b === 'master' ? SNAP.master : (SNAP.buses || {})[b];
+}
+function effVol(b) {
+  const s = busState(b);
+  if (!s || s.muted) return 0;
+  const duck = (SNAP.duck_pct || {})[b] || 0;
+  const master = SNAP.master.muted ? 0 : SNAP.master.volume;
+  const v = b === 'master' ? master
+    : master * s.volume * (1 - duck / 100) / 100;
+  return Math.round(Math.min(SNAP.ceiling ?? 100, Math.max(0, v)));
+}
+
+function setEnabled(on) {
+  ENABLED = on;
+  document.querySelectorAll(
+    '#mixerBox input, #mixerBox button, #dkApply, #sdTest, #stopAllBtn')
+    .forEach(el => el.disabled = !on);
+}
+
+async function mixerCmd(action, body) {
   try {
     const r = await post('/audio/api/mixer',
       Object.assign({device_id: devSel.value, action}, body || {}));
     refresh(); return r;
   } catch (e) { toast(e.message, 'err'); }
 }
+function muteBus(b) {
+  const s = busState(b);
+  if (s) mixerCmd('mute', {bus: b, muted: !s.muted});
+}
+
+function updateStrip(b) {
+  const s = busState(b), duck = (SNAP.duck_pct || {})[b] || 0;
+  const f = $('fad_' + b);
+  if (s && !adjusting.has(b) && document.activeElement !== f)
+    f.value = s.volume;
+  $('vol_' + b).textContent = s ? s.volume + '%' : '—';
+  $('eff_' + b).textContent = 'eff ' + effVol(b) + '%';
+  const m = $('mut_' + b);
+  m.textContent = s && s.muted ? 'M×' : 'M';
+  m.classList.toggle('danger', !!(s && s.muted));
+  $('duck_' + b).innerHTML =
+    duck > 0 ? `<span class="badge cyan">ducked ${Math.round(duck)}%</span>` : '';
+  const n = (SNAP.instances || []).filter(
+    i => i.bus === b && i.state === 'playing').length;
+  $('act_' + b).textContent = n ? n + ' playing' : '—';
+}
+
 async function refresh() {
   let r;
-  try { r = await api('/audio/api/status?device_id=' + devSel.value); }
-  catch (e) { mixer.innerHTML = '<div class="err">' + e.message + '</div>'; return; }
-  const a = (r.audio) || (r.data && r.data.audio);
-  if (!a) { mixer.innerHTML = '<div class="dim">no audio engine</div>'; return; }
+  try {
+    r = await api('/audio/api/status?device_id=' + devSel.value);
+  } catch (e) {
+    setEnabled(false); SNAP = null;
+    devState.innerHTML = '<span class="err">unavailable: ' + e.message + '</span>';
+    BUSES.forEach(b => {
+      $('vol_' + b).textContent = '—'; $('eff_' + b).textContent = 'eff —';
+      $('duck_' + b).innerHTML = ''; $('act_' + b).textContent = '—'; });
+    insts.innerHTML = '<div class="dim">—</div>';
+    return;
+  }
+  const a = r.audio || (r.data && r.data.audio);
+  if (!a) {
+    setEnabled(false); SNAP = null;
+    devState.innerHTML = '<span class="err">device has no audio engine</span>';
+    return;
+  }
   SNAP = a;
-  backendBadge.innerHTML = `<span class="badge ${a.simulated?'':'ok'}">${a.backend}${a.simulated?' · simulated':''}</span>`;
-  mixer.innerHTML = `<div class="form-row"><div><label>MASTER</label>
-    <input type="range" min="0" max="100" value="${a.master.volume}" onchange="mixer('volume',{bus:'master',level:this.value})">
-    ${a.master.volume}%</div><div><label><input type="checkbox" ${a.master.muted?'checked':''} onchange="mixer('mute',{bus:'master',muted:this.checked})"> mute</label></div></div>` +
-    Object.entries(a.buses).map(([b,v]) => `
-    <div class="form-row"><div><label>${b}${a.duck_pct[b]?' <span class="badge cyan">ducked '+Math.round(a.duck_pct[b])+'%</span>':''}</label>
-      <input type="range" min="0" max="100" value="${v.volume}" onchange="mixer('volume',{bus:'${b}',level:this.value})">${v.volume}%</div>
-      <div><label><input type="checkbox" ${v.muted?'checked':''} onchange="mixer('mute',{bus:'${b}',muted:this.checked})"> mute</label>
-      <button class="btn sm" onclick="mixer('stop',{bus:'${b}'})">stop</button></div></div>`).join('');
-  insts.innerHTML = (a.instances||[]).map(i =>
-    `<div class="dim mono">[${i.bus}] ${i.label}${i.loop?' ⟳':''} · ${i.state} · ${i.elapsed_s}s
-     <button class="btn sm danger" onclick="mixer('stop',{instance:'${i.id}'})">×</button></div>`).join('') || '<div class="dim">idle</div>';
-  devInfo.textContent = 'outputs: ' + (a.output_devices||[]).join(', ') +
-    ' · ceiling ' + a.ceiling + '%';
-  if (a.duck_policy) { dk_en.checked = a.duck_policy.enabled !== false;
+  setEnabled(true);
+  backendBadge.innerHTML =
+    `<span class="badge ${a.simulated ? 'warn' : 'ok'}">${a.backend || '?'}` +
+    `${a.simulated ? '' : ' · live'}</span>`;
+  devState.innerHTML =
+    `backend <b>${a.backend || '?'}</b>${a.simulated ? ' (simulated)' : ''} · ` +
+    `outputs: ${(a.output_devices || []).join(', ') || 'default'} · ` +
+    `ceiling ${a.ceiling}%${a.available === false ? ' · <span class="err">backend unavailable</span>' : ''}`;
+  try { BUSES.forEach(updateStrip); }
+  catch (e) { devState.innerHTML = '<span class="err">render error: ' +
+    e.message + '</span>'; }
+  insts.innerHTML = (a.instances || []).map(i =>
+    `<div class="dim mono">[${BUS_LABELS[i.bus] || i.bus}] ${i.label}` +
+    `${i.loop ? ' ⟳' : ''} · ${i.state} · ${i.elapsed_s}s ` +
+    `<button class="btn sm danger" onclick="mixerCmd('stop',{instance:'${i.id}'})">×</button></div>`
+  ).join('') || '<div class="dim">idle</div>';
+  if (a.duck_policy && document.activeElement !== dk_en &&
+      ![dk_amt, dk_atk, dk_rel].includes(document.activeElement)) {
+    dk_en.checked = a.duck_policy.enabled !== false;
     dk_amt.value = a.duck_policy.amount_pct ?? 60;
     dk_atk.value = a.duck_policy.attack_ms ?? 150;
-    dk_rel.value = a.duck_policy.release_ms ?? 400; }
+    dk_rel.value = a.duck_policy.release_ms ?? 400;
+  }
 }
+
 async function stopAll() {
   if (!confirm('Stop all runtime audio?')) return;
-  mixer('stop_all', {});
+  mixerCmd('stop_all', {});
 }
 async function saveDuck() {
-  mixer('ducking', {policy: {enabled: dk_en.checked,
+  mixerCmd('ducking', {policy: {enabled: dk_en.checked,
     amount_pct: +dk_amt.value, attack_ms: +dk_atk.value,
     release_ms: +dk_rel.value}});
 }
 function previewLocal() {
+  if (!$( 'sd_asset')) return;
   preview.src = '/media/file/' + sd_asset.value; preview.play();
 }
 async function testLive() {
   try { const r = await post('/audio/api/test', {device_id: devSel.value,
     bus: sd_bus.value, asset_id: sd_asset.value, duration_s: 3});
-    toast('test started' + (r.simulated ? ' (simulated)' : ''));
+    toast('test started' + (r.simulated ? ' (simulated)' : ' (LIVE)'));
     refresh();
   } catch (e) { toast(e.message, 'err'); }
 }
 async function saveAsset() {
   try { await api('/media/api/' + sd_asset.value, {method: 'PUT', json: {
     audio_bus: sd_bus.value, default_gain: +sd_gain.value,
-    is_dialogue: sd_dlg.checked, category: sd_cat.value || undefined,
+    is_dialogue: sd_dlg.checked, category: (sd_cat.value || '').replace(/ /g, '_') || undefined,
     sample_rate: sd_sr.value ? +sd_sr.value : undefined,
     channels: sd_ch.value ? +sd_ch.value : undefined}});
     toast('saved'); } catch (e) { toast(e.message, 'err'); }
@@ -154,24 +267,42 @@ async function savePreset() {
   if (!pr_name.value || !SNAP) return toast('name + live status needed', 'err');
   try { await post('/audio/api/presets', {name: pr_name.value,
     description: pr_desc.value, definition: {
-      buses: Object.fromEntries(Object.entries(SNAP.buses).map(([b,v])=>[b,v.volume])),
+      buses: Object.fromEntries(BUSES.map(b => [b, (busState(b) || {}).volume ?? 80])),
       ducking: SNAP.duck_policy}});
     toast('saved'); location.reload();
   } catch (e) { toast(e.message, 'err'); }
 }
 async function applyPreset(pid) {
-  const p = await api('/audio/api/presets');
-  const def = (p.presets.find(x=>x.id===pid)||{}).definition || {};
-  if (def.ducking) await mixer('ducking', {policy: def.ducking});
-  if (def.buses) for (const [b,v] of Object.entries(def.buses))
-    await mixer('volume', {bus: b, level: v});
-  toast('preset applied');
+  try {
+    const p = await api('/audio/api/presets');
+    const def = (p.presets.find(x => x.id === pid) || {}).definition || {};
+    if (def.ducking) await mixerCmd('ducking', {policy: def.ducking});
+    if (def.buses) for (const [b, v] of Object.entries(def.buses))
+      await mixerCmd('volume', {bus: b, level: v});
+    toast('preset applied');
+  } catch (e) { toast(e.message, 'err'); }
 }
 async function delPreset(pid) {
   if (!confirm('Delete preset?')) return;
-  try { await api('/audio/api/presets/' + pid, {method:'DELETE'}); location.reload(); }
+  try { await api('/audio/api/presets/' + pid, {method: 'DELETE'}); location.reload(); }
   catch (e) { toast(e.message, 'err'); }
 }
+
+// Fader drag tracking — local preview moves immediately, the command
+// fires on release; polling never touches a fader under the pointer.
+BUSES.forEach(b => {
+  const f = $('fad_' + b);
+  f.addEventListener('input', () => {
+    adjusting.add(b);
+    $('vol_' + b).textContent = f.value + '%';
+  });
+  f.addEventListener('change', () => {
+    mixerCmd('volume', {bus: b, level: +f.value});
+    setTimeout(() => adjusting.delete(b), 500);
+  });
+});
+
+devSel.addEventListener('change', refresh);
 refresh(); setInterval(refresh, 3000);
 </script>
 {% endblock %}
