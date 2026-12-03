@@ -8,9 +8,8 @@ The API exposes device control only — never OS shell access.
 """
 
 import time
-from functools import wraps
 
-from flask import Blueprint, Flask, g, jsonify, request
+from flask import Blueprint, jsonify, request
 
 from shared import constants as C
 from shared.schemas import ok, err, require_fields, new_correlation_id
@@ -281,9 +280,94 @@ def create_api(runtime):
     @bp.route("/experiences/stop", methods=["POST"])
     def exp_stop():
         runtime.sequences.stop()
+        runtime.director.abort("experience stop requested")
         runtime.events.log("playback_stopped", "experience stopped",
                            correlation_id=_correlation())
         return respond({"stopped": True})
+
+    # -- Experience Director (directed definitions) -------------------------------
+
+    @bp.route("/experiences/definition", methods=["POST"])
+    def exp_deploy_directed():
+        """Deploy a published directed definition (Experience->Scenes->Cues).
+        Structural validation only; Studio validates references at publish."""
+        p = request.get_json(force=True, silent=True) or {}
+        d = p.get("definition")
+        if not d:
+            return fail(C.ERR_VALIDATION, "definition required")
+        from .experience_director import DirectorError
+        try:
+            res = runtime.director.deploy(d)
+        except DirectorError as e:
+            return fail(e.code, str(e), 400 if e.code != "busy" else 409)
+        runtime.experiences[d["experience"]["id"]] = d
+        runtime.save_experiences()
+        return respond(res)
+
+    @bp.route("/experiences/director", methods=["GET"])
+    def exp_director_status():
+        return respond({"director": runtime.director.snapshot()})
+
+    @bp.route("/experiences/start", methods=["POST"])
+    def exp_director_start():
+        p = request.get_json(force=True, silent=True) or {}
+        from .experience_director import DirectorError
+        try:
+            res = runtime.director.start(
+                p.get("experience_id"), scene_id=p.get("scene_id"),
+                auto=bool(p.get("auto")))
+        except DirectorError as e:
+            return fail(e.code, str(e),
+                        409 if e.code == "busy" else 400)
+        return respond(res, 202)
+
+    @bp.route("/experiences/abort", methods=["POST"])
+    def exp_director_abort():
+        res = runtime.director.abort("operator abort")
+        return respond(res or {"aborted": False})
+
+    @bp.route("/experiences/depart", methods=["POST"])
+    def exp_director_depart():
+        return respond(runtime.director.depart())
+
+    @bp.route("/experiences/estop", methods=["POST"])
+    def exp_director_estop():
+        p = request.get_json(force=True, silent=True) or {}
+        res = runtime.director.emergency_stop(p.get("reason", "api e-stop"))
+        return respond(res or {"estop": True})
+
+    @bp.route("/experiences/event", methods=["POST"])
+    def exp_director_event():
+        """Inject a normalized experience event (sensors, subsystem acks,
+        manual triggers)."""
+        p = request.get_json(force=True, silent=True) or {}
+        if not p.get("type"):
+            return fail(C.ERR_VALIDATION, "event.type required")
+        p.setdefault("source", "api")
+        res = runtime.director.handle_event(p)
+        return respond(res)
+
+    @bp.route("/experiences/log", methods=["GET"])
+    def exp_director_log():
+        """Director-relevant execution log slice (bounded ring)."""
+        limit = min(int(request.args.get("limit", 100)), 500)
+        types = {"experience_requested", "experience_started",
+                 "scene_entered", "scene_completed", "scene_transition",
+                 "cue_started", "cue_completed", "cue_failed",
+                 "experience_completed", "experience_aborted",
+                 "experience_faulted", "presence_confirmed",
+                 "presence_lost", "manual_override", "emergency_stop",
+                 "state_transition", "playback_started",
+                 "playback_completed", "playback_failed"}
+        evts = [e for e in runtime.events.list(limit)
+                if e.get("event_type") in types or
+                e.get("source") == "director"]
+        exec_id = request.args.get("exec_id")
+        if exec_id:
+            evts = [e for e in evts
+                    if (e.get("data") or {}).get("exec_id") == exec_id
+                    or e.get("correlation_id") == exec_id]
+        return respond({"events": evts})
 
     # -- simulated events --------------------------------------------------------
 

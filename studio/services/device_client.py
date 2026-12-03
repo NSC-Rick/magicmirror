@@ -215,3 +215,35 @@ class RuntimeClient:
         return self._request("POST", "/esp32/command",
                              json={"command": command, "zone": zone,
                                    "params": params or {}})
+
+    # -- Experience Director --------------------------------------------------
+
+    def deploy_definition(self, definition):
+        return self._request("POST", "/experiences/definition",
+                             json={"definition": definition})
+
+    def director_status(self):
+        return self._request("GET", "/experiences/director")
+
+    def director_start(self, experience_id=None, scene_id=None,
+                       auto=False):
+        return self._request("POST", "/experiences/start",
+                             json={"experience_id": experience_id,
+                                   "scene_id": scene_id, "auto": auto})
+
+    def director_abort(self):
+        return self._request("POST", "/experiences/abort", json={})
+
+    def director_depart(self):
+        return self._request("POST", "/experiences/depart", json={})
+
+    def director_estop(self, reason="studio e-stop"):
+        return self._request("POST", "/experiences/estop",
+                             json={"reason": reason})
+
+    def director_event(self, evt):
+        return self._request("POST", "/experiences/event", json=evt)
+
+    def director_log(self, limit=100, exec_id=None):
+        q = f"?limit={limit}" + (f"&exec_id={exec_id}" if exec_id else "")
+        return self._request("GET", f"/experiences/log{q}")

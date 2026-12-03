@@ -19,6 +19,18 @@ class Experience(db.Model):
     created_at = db.Column(db.DateTime, default=utcnow)
     updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow)
 
+    # --- directed-experience fields (Experience Lab) ----------------------
+    kind = db.Column(db.String(16), default="sequence")  # sequence|directed
+    status = db.Column(db.String(16), default="draft")   # draft|published|archived
+    enabled = db.Column(db.Boolean, default=True)
+    version = db.Column(db.Integer, default=0)           # published version
+    definition = db.Column(db.Text, default="")          # draft JSON {scenes...}
+    published_definition = db.Column(db.Text, default="")  # versioned JSON
+    history = db.Column(db.Text, default="[]")           # prior published defs
+    tags = db.Column(db.Text, default="[]")              # JSON list
+    intensity = db.Column(db.String(20), default="standard")
+    sync_state = db.Column(db.String(20), default="")    # ""|pending|synced|failed
+
     steps = db.relationship(
         "ExperienceStep",
         backref="experience",
@@ -27,17 +39,45 @@ class Experience(db.Model):
         cascade="all, delete-orphan",
     )
 
+    @property
+    def definition_dict(self):
+        try:
+            return json.loads(self.definition or "{}")
+        except (ValueError, TypeError):
+            return {}
+
+    @definition_dict.setter
+    def definition_dict(self, value):
+        self.definition = json.dumps(value or {})
+
+    @property
+    def published_dict(self):
+        try:
+            return json.loads(self.published_definition or "{}")
+        except (ValueError, TypeError):
+            return {}
+
     def to_dict(self, include_steps=True):
         d = {
             "id": self.id,
             "name": self.name,
             "description": self.description,
             "character_id": self.character_id,
+            "kind": self.kind or "sequence",
+            "status": self.status or "draft",
+            "enabled": bool(self.enabled),
+            "version": self.version or 0,
+            "tags": json.loads(self.tags or "[]"),
+            "intensity": self.intensity or "standard",
+            "sync_state": self.sync_state or "",
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
         if include_steps:
             d["steps"] = [s.to_dict() for s in self.steps]
+            if self.kind == "directed":
+                d["definition"] = self.definition_dict
+                d["published_version"] = self.version or 0
         return d
 
 

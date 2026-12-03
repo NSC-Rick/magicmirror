@@ -101,6 +101,41 @@ target. Per-state timeouts (config) drive auto-departure from IDLE, etc.
   cues. Transport is intentionally deferred until firmware exists
   (UART/MQTT candidates documented); nothing hardware-specific is locked in.
 
+## Experience orchestration (v0.4)
+
+- **Definition model.** `shared/experience_contract.py` defines the
+  versioned, serializable **Experience → Scenes → Cues** contract:
+  lifecycle stages (`dormant`…`recovery`, plus `completed`/`aborted`/
+  `faulted`), cue types (`media.*`, `lighting.*`, `audio.*`, `voice.*`,
+  `physical.*`, `control.*`), trigger types (`immediate`, `offset_ms`,
+  `on_cue`, `on_event`, `manual`), declarative conditions only (no
+  executable code), a subsystem resource map, and `validate_definition`
+  (unreachable scenes, bad refs, dependency cycles, resource conflicts).
+- **Experience Director.** `runtime/experience_director.py` drives one
+  active experience at a time via `tick()` on a monotonic (injectable)
+  clock — no sleeps in handlers or the loop. It tracks presence
+  (`absent/candidate/present/departing` with `confirm_ms`, debounce and
+  `departure_delay_ms`), pumps scene cues as triggers satisfy, enforces
+  resource ownership (display/lighting zones/audio), applies per-cue
+  required-vs-optional failure policy, honors cooldown and
+  `max_duration_s`, and rejects stale acknowledgments via execution and
+  correlation IDs. Scene-jumping `control.*` cues transition without
+  re-pumping; abort/estop always return subsystems to the safe state.
+- **Subsystem adapters.** `runtime/subsystems.py` binds real capabilities
+  at the Pi boundary — media→`MediaEngine`, lighting→ESP32 coprocessor
+  `send()` aligned to `ESP32_COMMANDS`; audio/voice/physical ship as
+  explicitly-labelled simulation stubs pending hardware.
+- **Studio boundary.** Studio holds drafts + published definitions
+  (`Experience.kind="directed"`, `version`, `published_definition`,
+  `sync_state`); publish validates, versions and syncs to the runtime,
+  which re-deploys persisted definitions at boot — Studio disconnect never
+  stops an experience. `SimulatedRuntime` embeds a real Director with
+  simulated subsystems, and `services/rehearsal.py` runs deterministic
+  fake-clock rehearsal sessions that can never reach live hardware.
+- **Legacy preserved.** The step-list `SequenceEngine`/`Experience`
+  (`kind="sequence"`) is untouched; directed and sequence experiences
+  coexist in the library.
+
 ## Provider architecture (future)
 
 `shared/protocols` defines abstract providers: speech recognition,

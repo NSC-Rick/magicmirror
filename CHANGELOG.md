@@ -5,6 +5,58 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-28
+
+### Added — Experience Director & Experience Lab
+
+- **`runtime/experience_director.py`**: master orchestrator executing
+  versioned **Experience → Scene → Cue** definitions. Scene→cue pumping via
+  `tick()` (monotonic, injectable clock); lifecycle stages dormant →
+  detection → anticipation → manifestation → engagement → departure →
+  recovery → completed/aborted/faulted; presence state machine
+  (absent/candidate/present/departing) with `confirm_ms`, debounce,
+  `departure_delay_ms`; auto-activation, cooldown, `max_duration_s`,
+  scene timeouts with configured behavior; resource conflict
+  serialization; per-cue required/optional failure policy; manual-override
+  and maintenance priority; bounded command timeouts with correlation IDs
+  and stale-ack rejection.
+- **`runtime/subsystems.py`**: runtime-bound subsystem adapters — media →
+  `MediaEngine`, lighting → ESP32 coprocessor `send()` aligned to
+  `ESP32_COMMANDS`; audio/voice/physical ship as explicitly-marked
+  simulation stubs (no hardware claims).
+- **`shared/experience_contract.py`**: lifecycle/cue/trigger/event
+  constants, resource map, declarative definition validator (unreachable
+  scenes, bad references, dependency cycles, resource conflicts).
+- **Runtime API** (`runtime/api.py`): `POST /experiences/definition`
+  deploys a published definition, `GET /experiences/director` snapshot,
+  `POST /experiences/start|abort|depart|estop|event`,
+  `GET /experiences/log`; persisted definitions re-deploy at boot so
+  Studio disconnection never stops an experience. Legacy step-list
+  engine untouched.
+- **Studio Experience Lab**: `experience_lab.html` directed editor (scene
+  navigator, structured cue forms with asset/effect selectors,
+  transitions, read-only choreography preview, validation panel),
+  `experience_monitor.html` live Execution Monitor (director state, cue
+  tracks, resource ownership, event tail, start/depart/abort/E-STOP),
+  library columns distinguishing `sequence` vs `directed` kinds.
+- **Rehearsal Mode** (`studio/services/rehearsal.py`): deterministic
+  fake-clock sessions running the real Director against simulated
+  subsystems only — inject events, tick time, pause/resume, per-subsystem
+  availability toggles; can never touch live hardware.
+- **Publication pipeline**: draft→publish validates + versions the
+  definition, syncs to runtime via existing deploy path, rollback to prior
+  published version; active executions stay pinned to their start version.
+- **`Experience` model**: `kind`, `status`, `version`,
+  `published_definition`, `intensity`, `sync_state`, `enabled`, `tags`
+  columns via idempotent additive migration.
+- **Seeded reference**: "Operation North Pole" (Santa) — 7 scenes
+  (dormant→anticipation→manifestation→engagement→greeting→farewell→
+  recovery) demonstrating presence-activation, timed/event-driven cues
+  and graceful departure; runs generically through the Director.
+- **Tests**: `tests/test_director.py` (24, fake-clock unit coverage) +
+  `tests/test_experience_lab.py` (12, incl. North Pole end-to-end
+  rehearsal). Full suite 252→252 green.
+
 ## [0.3.2] — 2026-12-27
 
 ### Fixed — ESP32 firmware compilation (Sprint 3.1.1)

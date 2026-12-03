@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}Execution Monitor — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div><h2>Experience Execution Monitor</h2>
+    <div class="desc">Live directed-experience state on the selected runtime</div></div>
+  <div class="btn-row">
+    <select id="devSel">{% for d in devices %}
+      <option value="{{ d.id }}">{{ d.name }} ({{ d.mode }})</option>{% endfor %}
+    </select>
+    <select id="expSel">{% for e in experiences %}
+      <option value="{{ e.id }}">{{ e.name }} v{{ e.version }}</option>{% endfor %}
+    </select>
+    <button class="btn ok" onclick="act('start',{experience_id:expSel.value})">Start</button>
+    <button class="btn cyan" onclick="act('depart')">Depart</button>
+    <button class="btn" onclick="act('abort')">Abort</button>
+    <button class="btn danger" onclick="estop()">E-STOP</button>
+  </div>
+</div>
+
+<div class="grid cols-2">
+  <div class="card"><h3>Director State</h3>
+    <div id="dState" class="mono dim">connecting…</div></div>
+  <div class="card"><h3>Cues</h3><div id="dCues"></div></div>
+</div>
+<div class="grid cols-2">
+  <div class="card"><h3>Resources &amp; Subsystems</h3><div id="dRes"></div></div>
+  <div class="card"><h3>Recent Events</h3>
+    <pre id="dEvents" class="mono dim" style="max-height:300px;overflow:auto"></pre></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function act(a, body) {
+  try { await post('/experiences/api/monitor/' + a,
+    Object.assign({device_id: devSel.value}, body || {})); refresh(); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function estop() {
+  if (!confirm('Emergency stop the active experience?')) return;
+  act('estop', {reason: 'studio monitor'});
+}
+function cueRows(l, cls) {
+  return (l || []).map(c =>
+    `<span class="badge ${cls}">${typeof c === 'string' ? c : c.id}</span>`).join(' ');
+}
+async function refresh() {
+  let r;
+  try { r = await api('/experiences/api/monitor?device_id=' + devSel.value); }
+  catch (e) { dState.innerHTML = '<span class="err">unreachable: ' + e.message + '</span>'; return; }
+  const d = r.director, rt = r.runtime;
+  if (!d) { dState.innerHTML = '<span class="dim">director offline — runtime state: '
+    + (rt && rt.state || '?') + '</span>'; dCues.innerHTML = dRes.innerHTML = dEvents.textContent = ''; return; }
+  const e = d.execution || {};
+  dState.innerHTML = `<table class="tbl">
+    <tr><td class="dim">runtime</td><td>${r.device.name} · ${rt.state||'?'}${rt.simulated?' · sim':''}</td></tr>
+    <tr><td class="dim">presence</td><td>${d.presence||'—'}</td></tr>
+    <tr><td class="dim">experience</td><td>${e.experience||'—'} ${e.version?'v'+e.version:''} <span class="badge">${e.stage||'idle'}</span></td></tr>
+    <tr><td class="dim">character</td><td>${e.character_id||'—'}</td></tr>
+    <tr><td class="dim">scene</td><td>${e.scene||'—'} · ${e.scene_elapsed_s!==undefined?Math.round(e.scene_elapsed_s)+'s':''} / exp ${e.elapsed_s!==undefined?Math.round(e.elapsed_s)+'s':''}</td></tr>
+    <tr><td class="dim">exec id</td><td class="mono">${e.exec_id||'—'}</td></tr>
+    <tr><td class="dim">cooldown</td><td>${d.cooldown_until_s?Math.round(d.cooldown_until_s)+'s':'—'}</td></tr></table>`;
+  dCues.innerHTML =
+    `<div class="dim">pending</div> ${cueRows(e.pending,'') || '—'}` +
+    `<div class="dim">active</div> ${cueRows(e.active,'cyan') || '—'}` +
+    `<div class="dim">done</div> ${cueRows(e.completed,'ok') || '—'}` +
+    `<div class="dim">failed</div> ${cueRows(e.failed,'danger') || '—'}`;
+  dRes.innerHTML = '<table class="tbl">' +
+    Object.entries(e.resources || {}).map(([k,v]) =>
+      `<tr><td class="dim">${k}</td><td>${v}</td></tr>`).join('') +
+    Object.entries(d.subsystems || {}).map(([k,v]) =>
+      `<tr><td class="dim">${k}</td><td>${v ? 'available' : '<span class="err">down</span>'}</td></tr>`).join('') +
+    '</table>';
+  dEvents.textContent = (d.recent_events || []).map(ev =>
+    `${(ev.timestamp||'').slice(11,19)} ${ev.event_type||ev.type}: ${ev.message||JSON.stringify(ev.data||{})}`).join('\n') || '—';
+  dEvents.scrollTop = dEvents.scrollHeight;
+}
+refresh(); setInterval(refresh, 2000);
+</script>
+{% endblock %}

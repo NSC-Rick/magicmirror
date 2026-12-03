@@ -33,6 +33,17 @@ ADDITIVE_COLUMNS = [
     ("devices", "zone_map", "TEXT"),
     ("devices", "notes", "TEXT"),
     ("devices", "checklist", "TEXT"),
+    # Experience Lab — directed definitions + publication
+    ("experiences", "kind", "VARCHAR(16)"),
+    ("experiences", "status", "VARCHAR(16)"),
+    ("experiences", "enabled", "BOOLEAN"),
+    ("experiences", "version", "INTEGER"),
+    ("experiences", "definition", "TEXT"),
+    ("experiences", "published_definition", "TEXT"),
+    ("experiences", "history", "TEXT"),
+    ("experiences", "tags", "TEXT"),
+    ("experiences", "intensity", "VARCHAR(20)"),
+    ("experiences", "sync_state", "VARCHAR(20)"),
 ]
 
 

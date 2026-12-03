@@ -1,5 +1,71 @@
 # Commissioning Checklists
 
+## v0.4.0 — Experience Director & Experience Lab
+
+All items below are **owner bench procedures — none are claimed verified
+on hardware**. Simulated paths are covered by automated tests
+(`tests/test_director.py`, `tests/test_experience_lab.py`).
+
+### 1. Windows Studio — simulation mode
+
+1. `deployment/windows/run.bat` → Studio opens.
+2. **Experiences** → confirm library shows "Operation North Pole"
+   (`directed`, draft or published) plus any legacy `sequence` rows.
+3. Open it → directed editor renders scenes, cues, preview, validation.
+4. **Rehearsal** panel → Start Rehearsal → `+10s` ticks and event
+   injection (`presence_confirmed`) drive scene transitions; the log
+   scrolls `cue_started`/`scene_entered`. No hardware touched
+   (simulated adapters only — the badge stays visible).
+
+### 2. Studio ↔ Pi runtime (ESP32 offline OK)
+
+1. Boot the Pi runtime (`magicmirror-runtime.service`).
+2. Studio → Device Manager → the Pi shows `live`.
+3. Experience Lab → Publish → `sync_state` becomes `synced`.
+4. **Execution Monitor** → device = Pi → director snapshot renders
+   (presence `absent`, no active exec).
+
+### 3. Runtime executing with ESP32 unavailable
+
+- Launch North Pole → media/lighting/audio cues dispatch; lighting
+  subsystem reports unavailable → optional lighting cues fail soft and
+  the experience continues (per failure policy).
+
+### 4. Runtime executing with ESP32 connected
+
+- Lighting cues land on `glass_leds`/`halo` zones via
+  `/esp32/command`; acks appear in `/experiences/log`.
+
+### 5. Coordinated media + lighting
+
+- Manifestation scene: arrival clip plays while warm festive lighting
+  activates — Monitor shows both cue tracks active.
+
+### 6. Sensor-driven activation
+
+- With `activation.auto` + presence confirmed → the Director
+  auto-starts North Pole (no Studio involvement). Studio disconnect
+  mid-experience must not stop it (definition is persisted on the Pi).
+
+### 7. Graceful departure
+
+- Monitor → Depart → engagement exits via farewell → recovery →
+  black display, lighting safe, cooldown active.
+
+### 8. Manual override & emergency stop
+
+- Lighting Lab manual control during an experience → Director
+  suppresses automated lighting until release.
+- Monitor → E-STOP → orchestration cancels immediately; display black,
+  lighting off/safe, audio stopped; `emergency_stop` in the log.
+
+### 9. Full Operation North Pole walkthrough
+
+- Dormant → presence → anticipation (twinkle + bells) → manifestation
+  (arrival clip + warm lights) → greeting → engagement (idle loop)
+  → departure → recovery → `experience_completed`, cooldown set.
+- Reproduce any run from `/experiences/log?exec_id=…`.
+
 ## v0.2.1 — Stabilization (hardware defect re-verification)
 
 The v0.2.0 field test found defects MM-001…MM-010. v0.2.1 fixes them in

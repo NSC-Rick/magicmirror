@@ -11,6 +11,72 @@ from datetime import datetime, timezone
 
 from shared import constants as C
 from shared.schemas import ok, err, new_correlation_id
+from runtime.event_manager import EventManager
+from runtime.experience_director import (
+    DirectorError, ExperienceDirector, SimulatedSubsystem)
+
+
+class _SimEventSink:
+    """EventManager-shaped shim feeding SimulatedRuntime._log."""
+    def __init__(self, sim):
+        self.sim = sim
+
+    def log(self, etype, message, severity="info", source="director",
+            device_id=None, correlation_id=None, data=None):
+        self.sim._log(etype, message, severity=severity, data=data)
+
+
+class _SimMedia(SimulatedSubsystem):
+    """Media cues drive the sim runtime's own playback state."""
+    def __init__(self, sim):
+        super().__init__("media")
+        self.sim = sim
+
+    def execute(self, cue, ctx):
+        t, p = cue.get("type", ""), cue.get("params") or {}
+        if t == "media.black":
+            self.sim.black(); return True, "black"
+        if t == "media.stop":
+            self.sim.stop(); return True, "stopped"
+        if t == "media.animation_state":
+            r = self.sim.animation_state(p.get("state"))
+            return r.get("ok", False), str(r.get("error") or "ok")
+        if t in ("media.play", "media.play_loop"):
+            r = self.sim.play(asset_id=p.get("asset_id"),
+                              path=p.get("path"),
+                              loop=t.endswith("loop") or p.get("loop"))
+            return r.get("ok", False), str(r.get("error") or "playing")
+        if t == "media.play_category":
+            r = self.sim.play_category(
+                p.get("category"), character_id=p.get("character_id"),
+                asset_id=p.get("asset_id"), loop=p.get("loop"),
+                selection=p.get("selection"))
+            return r.get("ok", False), str(r.get("error") or "ok")
+        return False, f"unknown media cue {t}"
+
+
+class _SimFx(SimulatedSubsystem):
+    """Lighting/physical cues drive the sim runtime's esp32 zones."""
+    def __init__(self, sim, kind):
+        super().__init__(kind)
+        self.sim, self.kind = sim, kind
+
+    def execute(self, cue, ctx):
+        t, p = cue.get("type", ""), cue.get("params") or {}
+        mapping = {"lighting.effect": "set_scene",
+                   "lighting.zone": "set_scene",
+                   "lighting.transition": "set_scene",
+                   "lighting.set": "set_brightness",
+                   "lighting.fade": "set_brightness",
+                   "lighting.off": "lighting_dormant",
+                   "physical.effect": "start_effect",
+                   "physical.stop": "stop_effect",
+                   "physical.reset": "stop_effect"}
+        cmd = mapping.get(t)
+        if not cmd:
+            return False, f"unknown {self.kind} cue {t}"
+        r = self.sim.esp32_command(cmd, zone=p.get("zone"), params=p)
+        return r.get("ok", False), str(r.get("error") or "ok")
 
 
 class SimulatedRuntime:
@@ -41,6 +107,20 @@ class SimulatedRuntime:
             "last_error": None, "backend": "simulated", "hw_accel": None,
         }
         self._log("runtime_startup", "Simulated runtime initialized")
+        # Experience Director — the real orchestrator on simulated
+        # subsystems, so Studio rehearsals against a sim device execute
+        # genuinely rather than pretending.
+        self._director_events = EventManager(capacity=400)
+        self._sim_subs = {
+            "media": _SimMedia(self),
+            "lighting": _SimFx(self, "lighting"),
+            "physical": _SimFx(self, "physical"),
+            "audio": SimulatedSubsystem("audio"),
+            "voice": SimulatedSubsystem("voice"),
+        }
+        self.director = ExperienceDirector(
+            self._sim_subs, _SimEventSink(self),
+            device_id=getattr(device, "id", "sim-device"))
 
     # -- helpers -----------------------------------------------------------
 
@@ -272,9 +352,58 @@ class SimulatedRuntime:
     def simulate_event(self, event_name, params=None):
         self._log("simulated_event", f"simulated event: {event_name}",
                   data=params or {})
+        normalized = {"presence": "presence_detected",
+                      "motion": "motion_detected",
+                      "wake": "presence_detected"}.get(
+                          event_name, event_name)
+        self.director.handle_event(
+            {"type": normalized, "source": "simulated",
+             "data": params or {}})
         if event_name == "presence" and self.state == C.STATE_DORMANT:
             self._transition(C.STATE_AWAKENING)
         return ok({"event": event_name, "state": self.state})
+
+    # -- Experience Director surface ----------------------------------------
+
+    def deploy_definition(self, definition):
+        try:
+            res = self.director.deploy(definition)
+        except DirectorError as e:
+            return err(e.code, str(e))
+        self._experiences[definition["experience"]["id"]] = definition
+        return ok(res)
+
+    def director_status(self):
+        return ok({"director": self.director.snapshot(),
+                   "simulated": True})
+
+    def director_start(self, experience_id=None, scene_id=None,
+                       auto=False):
+        try:
+            return ok(self.director.start(experience_id,
+                                          scene_id=scene_id, auto=auto))
+        except DirectorError as e:
+            return err(e.code, str(e))
+
+    def director_abort(self):
+        return ok(self.director.abort("studio abort") or
+                  {"aborted": False})
+
+    def director_depart(self):
+        return ok(self.director.depart())
+
+    def director_estop(self, reason="studio e-stop"):
+        return ok(self.director.emergency_stop(reason) or {"estop": True})
+
+    def director_event(self, evt):
+        return ok(self.director.handle_event(evt))
+
+    def director_log(self, limit=100, exec_id=None):
+        evts = self._director_events.list(limit)
+        if exec_id:
+            evts = [e for e in evts
+                    if (e.get("data") or {}).get("exec_id") == exec_id]
+        return ok({"events": evts, "simulated": True})
 
     def restart(self):
         self.started_at = time.time()

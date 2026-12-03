@@ -1,0 +1,360 @@
+"""Experience Director unit tests — fake clock + simulated adapters."""
+
+import pytest
+
+from runtime.event_manager import EventManager
+from runtime.experience_director import (
+    DirectorError, ExperienceDirector, SimulatedSubsystem)
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def adv(self, s):
+        self.t += s
+
+
+def make_director(unavailable=None, seed=1):
+    clk = Clock()
+    subs = {n: SimulatedSubsystem(n) for n in
+            ("media", "lighting", "audio", "voice", "physical")}
+    for s in subs.values():
+        s.set_clock(clk)
+    for n in unavailable or []:
+        subs[n]._unavailable = True
+    evts = EventManager(capacity=400)
+    d = ExperienceDirector(subs, evts, now=clk, device_id="t",
+                           rng_seed=seed, auto_thread=False)
+    return d, clk, subs, evts
+
+
+def simple_def(extra_scenes=None, activation=None, caps=None):
+    return {
+        "experience": {"id": "exp1", "name": "Test", "version": 1,
+                       "entry_scene": "s1",
+                       "activation": activation or {"auto": False},
+                       "capabilities_required": caps or []},
+        "scenes": [
+            {"id": "s1", "stage": "anticipation",
+             "completion": "all_cues_done", "next": "s2",
+             "cues": [{"id": "c1", "type": "media.play",
+                       "params": {"asset_id": "a1"}},
+                      {"id": "c2", "type": "lighting.effect",
+                       "params": {"effect": "twinkle"},
+                       "trigger": {"type": "offset_ms",
+                                   "offset_ms": 1000}}],
+             "transitions": []},
+            {"id": "s2", "stage": "engagement",
+             "completion": "manual",
+             "cues": [{"id": "c3", "type": "control.transition",
+                       "params": {"to_scene": "s3"},
+                       "trigger": {"type": "on_event",
+                                   "event": "go"}}],
+             "transitions": [{"event": "presence_lost",
+                              "to_scene": "s3"}]},
+            {"id": "s3", "stage": "recovery",
+             "completion": "all_cues_done",
+             "cues": [{"id": "c4", "type": "media.black"},
+                      {"id": "c5", "type": "lighting.off"}],
+             "transitions": []},
+        ] + (extra_scenes or []),
+    }
+
+
+def deploy_start(d, defn=None):
+    d.deploy(defn or simple_def())
+    return d.start("exp1")
+
+
+def test_deploy_validates():
+    d, _, _, _ = make_director()
+    with pytest.raises(DirectorError):
+        d.deploy({"experience": {"id": "x"}, "scenes": []})
+
+
+def test_immediate_and_timed_cues():
+    d, clk, subs, _ = make_director()
+    deploy_start(d)
+    # immediate cue dispatched; offset cue pending
+    assert subs["media"].dispatched[0]["cue"]["id"] == "c1"
+    assert subs["lighting"].dispatched == []
+    clk.adv(1.1)
+    d.tick()
+    assert subs["lighting"].dispatched[0]["cue"]["id"] == "c2"
+
+
+def test_scene_advances_when_cues_done():
+    d, clk, subs, _ = make_director()
+    deploy_start(d)
+    clk.adv(1.1); d.tick()
+    snap = d.snapshot()
+    assert snap["scene_id"] == "s2"
+    assert snap["stage"] == "engagement"
+
+
+def test_event_transition():
+    d, clk, _, evts = make_director()
+    deploy_start(d)
+    clk.adv(1.1); d.tick()
+    d.handle_event({"type": "go", "source": "test", "data": {}})
+    # s3 is terminal — the whole run completes through it
+    kinds = [e["event_type"] for e in evts.list(50)]
+    assert "scene_transition" in kinds or "scene_entered" in kinds
+    assert "experience_completed" in kinds
+
+
+def test_full_run_completes():
+    d, clk, subs, _ = make_director()
+    deploy_start(d)
+    clk.adv(1.1); d.tick()
+    d.handle_event({"type": "presence_lost", "data": {}})
+    d.tick()
+    snap = d.snapshot()
+    assert snap["state"] == "idle"          # finished, cues torn down
+    assert any(c["cue"]["id"] == "c4" for c in subs["media"].dispatched)
+    assert any(c["cue"]["id"] == "c5" for c in subs["lighting"].dispatched)
+
+
+def test_on_cue_dependency():
+    defn = simple_def()
+    defn["scenes"][0]["cues"] = [
+        {"id": "c1", "type": "audio.play", "params": {},
+         "completion": {"type": "duration_ms", "duration_ms": 500}},
+        {"id": "c2", "type": "lighting.effect",
+         "params": {"effect": "solid"},
+         "trigger": {"type": "on_cue", "cue": "c1"}}]
+    d, clk, subs, _ = make_director()
+    deploy_start(d, defn)
+    assert subs["lighting"].dispatched == []
+    clk.adv(0.6); d.tick()
+    assert subs["lighting"].dispatched
+
+
+def test_resource_conflict_serializes():
+    defn = simple_def()
+    defn["scenes"][0]["cues"] = [
+        {"id": "v1", "type": "media.play_loop",
+         "params": {"asset_id": "x"},
+         "completion": {"type": "duration_ms", "duration_ms": 3000}},
+        {"id": "v2", "type": "media.play",
+         "params": {"asset_id": "y"}}]
+    d, clk, subs, _ = make_director()
+    deploy_start(d, defn)
+    # v2 can't dispatch — display owned by v1
+    assert len(subs["media"].dispatched) == 1
+    clk.adv(3.1); d.tick()
+    assert subs["media"].dispatched[-1]["cue"]["id"] == "v2"
+
+
+def test_duplicate_event_dropped():
+    d, clk, _, _ = make_director()
+    deploy_start(d)
+    e = {"type": "go", "id": "evt-1", "data": {}}
+    d.handle_event(e)
+    # second identical-id event must not re-fire transitions/cues
+    res = d.handle_event(dict(e))
+    assert res["handled"] is False and res["reason"] == "duplicate"
+
+
+def test_stale_exec_events_ignored():
+    d, clk, _, _ = make_director()
+    r = deploy_start(d)
+    cur = d.snapshot()["exec_id"]
+    res = d.handle_event({"type": "go",
+                          "data": {"exec_id": "old-exec"}})
+    assert res["handled"] is False
+
+
+def test_required_capability_blocks_start():
+    d, _, _, _ = make_director(unavailable=["lighting"])
+    with pytest.raises(DirectorError) as e:
+        deploy_start(d, simple_def(caps=["lighting"]))
+    assert e.value.code == "missing_capability"
+
+
+def test_optional_failure_continues():
+    defn = simple_def()
+    defn["scenes"][0]["cues"] = [
+        {"id": "bad", "type": "lighting.effect",
+         "params": {"effect": "x"}, "required": False},
+        {"id": "c1", "type": "media.play",
+         "params": {"asset_id": "a"}}]
+    d, clk, subs, evts = make_director(unavailable=["lighting"])
+    deploy_start(d, defn)
+    assert subs["media"].dispatched          # experience continued
+    fails = [e for e in evts.list(50)
+             if e["event_type"] == "cue_failed"]
+    assert fails and "bad" in fails[0]["message"]
+
+
+def test_required_failure_aborts():
+    defn = simple_def()
+    defn["scenes"][0]["cues"] = [
+        {"id": "bad", "type": "lighting.effect",
+         "params": {"effect": "x"}, "required": True,
+         "on_failure": "abort"}]
+    d, clk, subs, evts = make_director(unavailable=["lighting"])
+    deploy_start(d, defn)
+    d.tick()
+    snap = d.snapshot()
+    assert snap["state"] == "idle"
+
+
+def test_cue_timeout_and_retry():
+    defn = simple_def()
+    defn["scenes"][0]["cues"] = [
+        {"id": "flaky", "type": "media.play", "params": {"asset_id": "a"},
+         "retry": {"count": 2, "delay_ms": 100}, "timeout_ms": 5000}]
+    d, clk, subs, _ = make_director()
+    subs["media"].fail_next = True
+    deploy_start(d, defn)
+    clk.adv(0.2); d.tick()                   # retry fires
+    assert len(subs["media"].dispatched) == 1
+
+
+def test_random_deterministic_seed():
+    defn = simple_def(extra_scenes=[])
+    defn["scenes"][0]["cues"] = [
+        {"id": "r", "type": "control.random",
+         "params": {"options": ["s2", "s3"]}}]
+    picks = []
+    for _ in range(2):
+        d, clk, subs, evts = make_director(seed=7)
+        deploy_start(d, defn)
+        entered = [e["data"].get("to") or e["message"].split()[-1]
+                   for e in evts.list(50)
+                   if e["event_type"] == "scene_entered"]
+        picks.append(entered[-1] if entered else None)
+        d.abort()
+    assert picks[0] == picks[1] is not None  # seeded → deterministic
+
+
+def test_presence_auto_activation():
+    d, clk, subs, _ = make_director()
+    d.deploy(simple_def(activation={
+        "auto": True, "trigger": "presence_confirmed",
+        "confirm_ms": 500, "debounce_ms": 50}))
+    for _ in range(6):                       # sustained presence ~600ms
+        d.handle_event({"type": "presence_detected", "data": {}})
+        clk.adv(0.1)
+    d.tick()
+    snap = d.snapshot()
+    assert snap["presence"] == "present"
+    assert snap["state"] == "running"
+    assert snap["auto"] is True
+
+
+def test_presence_departure_delay():
+    d, clk, _, _ = make_director()
+    d.deploy(simple_def(activation={
+        "auto": True, "confirm_ms": 100, "debounce_ms": 0,
+        "departure_delay_ms": 2000}))
+    d.handle_event({"type": "presence_detected", "data": {}})
+    clk.adv(0.2); d.tick()
+    d.handle_event({"type": "presence_lost", "data": {}})
+    assert d._presence["state"] == "departing"
+    clk.adv(2.1); d.tick()
+    assert d._presence["state"] == "absent"
+
+
+def test_cooldown_blocks_retrigger():
+    d, clk, _, _ = make_director()
+    d.deploy(simple_def(activation={
+        "auto": True, "trigger": "presence_confirmed",
+        "confirm_ms": 0, "debounce_ms": 0, "cooldown_s": 30}))
+    d.handle_event({"type": "presence_detected", "data": {}})
+    d.tick()
+    assert d.snapshot()["state"] == "running"
+    d.abort("test")
+    # same presence — cooldown prevents immediate retrigger
+    d.handle_event({"type": "presence_detected", "data": {}})
+    d.tick()
+    assert d.snapshot()["state"] == "idle"
+
+
+def test_manual_override_suspends_dispatch():
+    defn = simple_def()
+    defn["scenes"][0]["cues"] = [
+        {"id": "late", "type": "media.play",
+         "params": {"asset_id": "a"},
+         "trigger": {"type": "offset_ms", "offset_ms": 500}}]
+    d, clk, subs, _ = make_director()
+    deploy_start(d, defn)
+    d.handle_event({"type": "manual_override", "data": {}})
+    clk.adv(1.0); d.tick()
+    assert subs["media"].dispatched == []
+    d.handle_event({"type": "manual_release", "data": {}})
+    clk.adv(0.6); d.tick()
+    assert subs["media"].dispatched
+
+
+def test_estop_safe_state():
+    d, clk, subs, _ = make_director()
+    deploy_start(d)
+    d.emergency_stop("test")
+    snap = d.snapshot()
+    assert snap["state"] == "idle"
+    # every subsystem got safe_state
+    assert all(any(c["cue"]["id"] == "_safe_" for c in s.dispatched)
+               for s in subs.values())
+
+
+def test_maintenance_blocks():
+    d, clk, _, _ = make_director()
+    d.deploy(simple_def())
+    d.set_maintenance(True)
+    with pytest.raises(DirectorError):
+        d.start("exp1")
+    d.set_maintenance(False)
+    assert d.start("exp1")["exp_id"] == "exp1"
+
+
+def test_redeploy_active_blocked():
+    d, clk, _, _ = make_director()
+    deploy_start(d)
+    with pytest.raises(DirectorError):
+        d.deploy(simple_def())               # same exp_id while running
+
+
+def test_scene_timeout_abort():
+    defn = simple_def()
+    defn["scenes"][1]["completion"] = "manual"
+    defn["scenes"][1]["timeout_s"] = 5
+    defn["scenes"][1]["timeout_behavior"] = "abort"
+    d, clk, _, _ = make_director()
+    deploy_start(d, defn)
+    clk.adv(1.1); d.tick()                   # reach s2
+    clk.adv(5.1); d.tick()
+    assert d.snapshot()["state"] == "idle"
+
+
+def test_wait_event_completion():
+    defn = simple_def()
+    defn["scenes"][0]["cues"] = [
+        {"id": "w", "type": "control.wait_event",
+         "params": {"event": "speech_completed"}},
+        {"id": "next", "type": "control.transition",
+         "params": {"to_scene": "s2"},
+         "trigger": {"type": "on_cue", "cue": "w"}}]
+    d, clk, _, _ = make_director()
+    deploy_start(d, defn)
+    assert d.snapshot()["scene_id"] == "s1"
+    d.handle_event({"type": "speech_completed", "data": {}})
+    d.tick()
+    assert d.snapshot()["scene_id"] == "s2"
+
+
+def test_max_duration_aborts():
+    defn = simple_def()
+    defn["experience"]["max_duration_s"] = 10
+    defn["scenes"][0]["cues"] = [
+        {"id": "hold", "type": "media.play_loop",
+         "params": {"asset_id": "x"}}]
+    d, clk, _, _ = make_director()
+    deploy_start(d, defn)
+    clk.adv(11); d.tick()
+    assert d.snapshot()["state"] == "idle"

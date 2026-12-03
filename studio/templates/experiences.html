@@ -1,10 +1,14 @@
 {% extends "base.html" %}
-{% block title %}Experience Designer — {{ app_name }}{% endblock %}
+{% block title %}Experience Lab — {{ app_name }}{% endblock %}
 {% block content %}
 <div class="page-head flex-between">
-  <div><h2>Experience Designer</h2>
-    <div class="desc">Ordered playback sequences executed on the mirror</div></div>
-  <button class="btn primary" onclick="createExp()">+ New Experience</button>
+  <div><h2>Experience Lab</h2>
+    <div class="desc">Directed experiences &amp; playback sequences executed
+      on the mirror</div></div>
+  <div>
+    <a class="btn" href="/experiences/monitor">Execution Monitor</a>
+    <button class="btn primary" onclick="createExp()">+ New Experience</button>
+  </div>
 </div>
 
 <div class="grid cols-2">
@@ -12,16 +16,40 @@
   <div class="card">
     <div class="flex-between">
       <div>
-        <div class="char-name">{{ e.name }}</div>
-        <div class="char-title">{{ e.steps | length }} steps ·
-          {{ e.character_id or 'any character' }}</div>
+        <div class="char-name">{{ e.name }}
+          {% if e.kind == 'directed' %}<span class="badge info">directed</span>
+          {% else %}<span class="badge">sequence</span>{% endif %}
+          {% if e.status == 'published' %}
+            <span class="badge ok">published v{{ e.version }}</span>
+          {% elif e.status == 'archived' %}
+            <span class="badge danger">archived</span>
+          {% else %}<span class="badge">draft</span>{% endif %}
+          {% if not e.enabled %}<span class="badge dim">disabled</span>{% endif %}
+          {% if e.sync_state == 'synced' %}<span class="badge ok">synced</span>
+          {% elif e.sync_state == 'failed' %}<span class="badge danger">sync failed</span>
+          {% elif e.sync_state %}<span class="badge">sync {{ e.sync_state }}</span>{% endif %}
+        </div>
+        <div class="char-title">
+          {% if e.kind == 'directed' %}{{ (e.definition_dict.scenes or []) | length }} scenes
+          {% else %}{{ e.steps | length }} steps{% endif %}
+          · {{ e.character_id or 'any character' }}
+          · updated {{ (e.updated_at|string)[:16] }}</div>
       </div>
     </div>
     <div class="dim" style="margin:8px 0">{{ e.description }}</div>
     <div class="btn-row">
       <a class="btn sm" href="/experiences/{{ e.id }}">Edit</a>
       <button class="btn sm" onclick="dup('{{ e.id }}')">Duplicate</button>
+      {% if e.kind == 'directed' %}
+      <button class="btn sm cyan" onclick="publish('{{ e.id }}')">Publish</button>
+      <button class="btn sm ok" onclick="launch('{{ e.id }}')">Launch</button>
+      <button class="btn sm" onclick="rehearse('{{ e.id }}')">Rehearse</button>
+      {% if e.status != 'archived' %}
+      <button class="btn sm" onclick="archive('{{ e.id }}')">Archive</button>
+      {% endif %}
+      {% else %}
       <button class="btn sm cyan" onclick="exec('{{ e.id }}')">Execute</button>
+      {% endif %}
       <button class="btn sm danger" onclick="del('{{ e.id }}')">×</button>
     </div>
   </div>
@@ -36,8 +64,20 @@
 async function createExp() {
   const name = prompt('Experience name:');
   if (!name) return;
+  const kind = confirm('Directed experience (scenes + cues)?\nOK = directed, Cancel = simple sequence')
+    ? 'directed' : 'sequence';
   try {
-    const r = await post('/experiences/api', {name});
+    const r = await post('/experiences/api', {name, kind});
+    if (kind === 'directed') {
+      await api('/experiences/api/' + r.experience.id + '/definition',
+        {method: 'PUT', json: {definition: {
+          entry_scene: 'scene_1',
+          activation: {auto: false},
+          capabilities_required: ['media'],
+          scenes: [{id: 'scene_1', name: 'Scene 1', stage: 'anticipation',
+                    completion: 'all_cues_done', cues: [], transitions: []}]
+        }}});
+    }
     location.href = '/experiences/' + r.experience.id;
   } catch (e) { toast(e.message, 'err'); }
 }
@@ -47,6 +87,22 @@ async function dup(id) {
 }
 async function exec(id) {
   try { await post('/experiences/api/' + id + '/execute'); toast('Executed'); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function publish(id) {
+  try {
+    const r = await post('/experiences/api/' + id + '/publish');
+    toast('Published v' + r.version + ' — ' + r.sync_state);
+    location.reload();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function launch(id) {
+  try { await post('/experiences/api/' + id + '/launch'); toast('Launched'); }
+  catch (e) { toast(e.message, 'err'); }
+}
+async function rehearse(id) { location.href = '/experiences/' + id + '#rehearse'; }
+async function archive(id) {
+  try { await post('/experiences/api/' + id + '/archive'); location.reload(); }
   catch (e) { toast(e.message, 'err'); }
 }
 async function del(id) {

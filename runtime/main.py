@@ -47,6 +47,13 @@ class RuntimeContext:
             config, on_event=self._on_esp32_event, event_log=self.events)
         self.animations = AnimationEngine(
             self.sm, self.media, self.events, self.assets, esp32=self.esp32)
+        # Experience Director — orchestration on top of existing engines.
+        from .experience_director import ExperienceDirector
+        from .subsystems import build_subsystems
+        self.director = ExperienceDirector(
+            build_subsystems(self), self.events,
+            device_id=config.device_id)
+
         self.active_character = None
         self.experiences = {}
         self._exp_file = Path(config.media_dir) / ".experiences.json"
@@ -86,6 +93,11 @@ class RuntimeContext:
                             data={"backend": snapshot.get("backend"),
                                   "status": snapshot.get("status"),
                                   "error": snapshot.get("last_error")})
+            # media events feed active cue completions
+            self.director.handle_event(
+                {"type": etype, "source": "media",
+                 "data": {"status": snapshot.get("status"),
+                          "asset_name": snapshot.get("asset_name")}})
 
     def _on_esp32_event(self, name, params):
         """Inbound coprocessor sensor event → state machine stimulus."""
@@ -106,6 +118,7 @@ class RuntimeContext:
         auto-animation never fight over the surface."""
         self.animations.suspend(True)
         self.sequences.stop()
+        self.director.abort("manual playback superseded experience")
         self.media.play(path, loop=loop, media_type=media_type,
                         asset_id=asset_id, asset_name=label, meta=meta)
         if self.sm.state == C.STATE_DORMANT:
@@ -124,6 +137,7 @@ class RuntimeContext:
         animation engine picks the clip (auto/manual asset selection)."""
         self.animations.suspend(True)
         self.sequences.stop()
+        self.director.abort("manual category trigger superseded")
         cid = character_id or self.active_character
         result = self.animations.trigger_category(
             category, character_id=cid, asset_id=asset_id, loop=loop,
@@ -189,6 +203,7 @@ class RuntimeContext:
 
     def enter_maintenance(self, corr=None):
         self.sequences.stop()
+        self.director.set_maintenance(True)
         self.animations.interrupt()
         self.media.release_surface()          # desktop becomes accessible
         if self.sm.state != C.STATE_MAINTENANCE:
@@ -202,6 +217,7 @@ class RuntimeContext:
 
     def exit_maintenance(self, corr=None):
         black = self.media.black()            # restore persistent black surface
+        self.director.set_maintenance(False)
         self.animations.resume_animation()
         if self.sm.state != C.STATE_DORMANT:
             self.sm.force(C.STATE_DORMANT, "resume mirror operation")
@@ -222,6 +238,13 @@ class RuntimeContext:
         self.events.log("simulated_event", f"simulated event: {name}",
                         device_id=self.config.device_id,
                         correlation_id=corr, data=params)
+        # normalized feed into the Director (sensor + system events)
+        normalized = {"presence": "presence_detected",
+                      "motion": "motion_detected",
+                      "wake": "presence_detected"}.get(name, name)
+        self.director.handle_event(
+            {"type": normalized, "source": "sensor", "data": params or {},
+             "id": corr})
         if name in ("presence", "presence_detected") and \
                 self.sm.state == C.STATE_DORMANT:
             self.sm.transition(C.STATE_AWAKENING, "presence detected")
@@ -257,6 +280,13 @@ class RuntimeContext:
             self.experiences = json.loads(self._exp_file.read_text())
         except (OSError, ValueError):
             self.experiences = {}
+        # re-arm directed definitions — runtime works without Studio
+        for exp in list(self.experiences.values()):
+            if isinstance(exp, dict) and "scenes" in exp:
+                try:
+                    self.director.deploy(exp)
+                except Exception:
+                    pass
 
     def save_experiences(self):
         try:
@@ -317,6 +347,7 @@ class RuntimeContext:
     def request_restart(self):
         """Graceful in-process restart: stop playback, reset to dormant.
         A full process restart is handled by systemd (Restart=always)."""
+        self.director.abort("runtime restart")
         self.go_dormant()
         self.sm.force(C.STATE_INITIALIZING, "restart requested")
         self.sm.transition(C.STATE_DORMANT, "restart complete")

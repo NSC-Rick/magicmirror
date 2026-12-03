@@ -1,0 +1,248 @@
+{% extends "base.html" %}
+{% block title %}{{ experience.name }} — Experience Lab{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div>
+    <h2>{{ experience.name }} <span class="badge info">directed</span>
+      {% if experience.status == 'published' %}<span class="badge ok">published v{{ experience.version }}</span>
+      {% elif experience.status == 'archived' %}<span class="badge danger">archived</span>
+      {% else %}<span class="badge">draft</span>{% endif %}</h2>
+    <div class="desc">
+      <input type="text" id="exp_desc" value="{{ experience.description }}"
+        placeholder="Description…" style="width:300px">
+      <select id="exp_enabled">
+        <option value="1" {{ 'selected' if experience.enabled }}>enabled</option>
+        <option value="0" {{ 'selected' if not experience.enabled }}>disabled</option>
+      </select>
+      <select id="exp_intensity">
+        {% for i in ['family','standard','intense'] %}
+        <option value="{{ i }}" {{ 'selected' if experience.intensity==i }}>{{ i }}</option>
+        {% endfor %}
+      </select>
+      <button class="btn sm" onclick="saveMeta()">Save</button>
+      {% if errors %}<span class="badge err">{{ errors|length }} error(s)</span>
+      {% else %}<span class="badge ok">valid</span>{% endif %}
+      {% if warnings %}<span class="badge">{{ warnings|length }} warning(s)</span>{% endif %}
+    </div>
+  </div>
+  <div class="btn-row">
+    <button class="btn cyan" onclick="publish()">Publish</button>
+    <button class="btn ok" onclick="launch()">Launch</button>
+    <button class="btn" onclick="rollback()">Rollback</button>
+    <a class="btn" href="/experiences/monitor">Monitor</a>
+  </div>
+</div>
+
+{% if errors or warnings %}
+<div class="card" style="border-color:var(--err)">
+  <h3>Validation</h3>
+  <ul>{% for e in errors %}<li class="err">{{ e }}</li>{% endfor %}
+  {% for w in warnings %}<li class="dim">{{ w }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+
+<div class="grid cols-2">
+  <div class="card">
+    <h3>Scenes</h3>
+    <div id="scenes"></div>
+    <button class="btn sm primary mt" onclick="addScene()">+ Add Scene</button>
+  </div>
+  <div>
+    <div class="card" id="sceneEditor">
+      <h3 id="sceneTitle">Scene</h3>
+      <div class="form-row">
+        <div><label>Stage</label><select id="s_stage">
+          {% for s in stages %}<option>{{ s }}</option>{% endfor %}</select></div>
+        <div><label>Completion</label><select id="s_completion">
+          <option>all_cues_done</option><option>manual</option></select></div>
+        <div><label>Next scene</label><select id="s_next"><option value="">—</option></select></div>
+        <div><label>Timeout (s)</label><input id="s_timeout" type="number" min="0"></div>
+      </div>
+      <div class="form-row">
+        <div><label>Timeout behavior</label><select id="s_tbehavior">
+          <option>abort</option><option>departure</option><option>next</option></select></div>
+      </div>
+      <h4>Cues</h4>
+      <div id="cues"></div>
+      <div class="form-row mt">
+        <div><label>Type</label><select id="c_type">
+          {% for t in cue_types %}<option>{{ t }}</option>{% endfor %}</select></div>
+        <div><label>Trigger</label><select id="c_trigger" onchange="trigUI()">
+          {% for t in triggers %}<option>{{ t }}</option>{% endfor %}</select></div>
+        <div id="trigExtra"></div>
+      </div>
+      <div class="form-row" id="cueParams"></div>
+      <button class="btn sm primary" onclick="addCue()">+ Add Cue</button>
+      <h4 class="mt">Transitions</h4>
+      <div id="transitions"></div>
+      <div class="form-row mt">
+        <div><label>On event</label><select id="tr_event">
+          <option value="">—</option>
+          {% for e in event_types %}<option>{{ e }}</option>{% endfor %}</select></div>
+        <div><label>To scene</label><select id="tr_to"></select></div>
+        <button class="btn sm" onclick="addTransition()">+ Add</button>
+      </div>
+      <div class="btn-row mt">
+        <button class="btn sm primary" onclick="saveScene()">Save Scene</button>
+        <button class="btn sm" onclick="dupScene()">Duplicate</button>
+        <button class="btn sm danger" onclick="rmScene()">Delete Scene</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Choreography Preview <span class="dim">(read-only)</span></h3>
+      <div id="preview"></div>
+    </div>
+  </div>
+</div>
+
+<div class="card" id="rehearse">
+  <h3>Rehearsal <span class="badge info">simulated — no hardware</span></h3>
+  <div class="form-row">
+    <div><label>Start at scene</label><select id="r_scene"><option value="">entry</option></select></div>
+    <div><label>Disable subsystems</label><select id="r_unavail" multiple size="3" style="min-width:160px">
+      <option>media</option><option>lighting</option><option>audio</option>
+      <option>voice</option><option>physical</option></select></div>
+    <button class="btn sm primary" onclick="rStart()">Start Rehearsal</button>
+  </div>
+  <div id="rPanel" style="display:none">
+    <div class="btn-row">
+      <button class="btn sm" onclick="rTick(500)">+0.5s</button>
+      <button class="btn sm" onclick="rTick(2000)">+2s</button>
+      <button class="btn sm" onclick="rTick(10000)">+10s</button>
+      <button class="btn sm" onclick="rPause()" id="rPauseBtn">Pause</button>
+      <select id="r_evt"><option value="">inject event…</option>
+        <option>presence_detected</option><option>presence_confirmed</option>
+        <option>presence_lost</option><option>visitor_departing</option>
+        <option>motion_detected</option><option>manual_farewell</option>
+        <option>playback_completed</option><option>speech_completed</option>
+        <option>manual_override</option><option>manual_release</option>
+        <option>emergency_stop</option></select>
+      <button class="btn sm cyan" onclick="rInject()">Inject</button>
+      <button class="btn sm danger" onclick="rAbort()">Abort</button>
+      <button class="btn sm" onclick="rStop()">Close</button>
+    </div>
+    <pre id="rState" class="mono dim" style="max-height:220px;overflow:auto"></pre>
+    <pre id="rLog" class="mono dim" style="max-height:220px;overflow:auto"></pre>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const EXP_ID = {{ experience.id | tojson }};
+const ASSETS = {{ asset_dicts | tojson }};
+const EFFECTS = {{ effects | tojson }};
+const CATEGORIES = {{ categories | tojson }};
+let defn = {{ defn | tojson }};
+let sel = null;
+
+function scenes() { return defn.scenes || (defn.scenes = []); }
+function renderScenes() {
+  document.getElementById('scenes').innerHTML = scenes().map((s,i) => `
+    <div class="card sm ${sel===i?'sel':''}" onclick="pick(${i})" style="cursor:pointer">
+      <b>${s.name||s.id}</b> <span class="badge">${s.stage||'—'}</span>
+      <span class="dim">${(s.cues||[]).length} cues</span>
+      ${defn.entry_scene===s.id?'<span class="badge ok">entry</span>':''}
+    </div>`).join('') || '<div class="empty">No scenes</div>';
+  ['r_scene','s_next','tr_to'].forEach(id => {
+    const el=document.getElementById(id);
+    if(el) el.innerHTML='<option value="">—</option>'+
+      scenes().map(s=>`<option value="${s.id}">${s.name||s.id}</option>`).join('');
+  });
+  renderPreview();
+}
+function pick(i){ sel=i; const s=scenes()[i];
+  document.getElementById('sceneTitle').textContent='Scene: '+(s.name||s.id);
+  s_stage.value=s.stage||'dormant'; s_completion.value=s.completion||'all_cues_done';
+  s_next.value=s.next||''; s_timeout.value=s.timeout_s||''; s_tbehavior.value=s.timeout_behavior||'abort';
+  renderCues(); renderTransitions(); }
+function renderCues(){ const s=scenes()[sel];
+  document.getElementById('cues').innerHTML='<table class="tbl"><tbody>'+
+    (s.cues||[]).map((c,i)=>`<tr>
+      <td class="mono dim">${c.id}</td><td><span class="badge cyan">${c.type}</span></td>
+      <td class="dim">${c.required?'<b>req</b>':''}</td>
+      <td class="dim mono">${(c.trigger||{}).type||'immediate'}${c.trigger&&c.trigger.offset_ms?' +'+c.trigger.offset_ms+'ms':''}${c.trigger&&c.trigger.event?' @'+c.trigger.event:''}${c.trigger&&c.trigger.cue?' after '+c.trigger.cue:''}</td>
+      <td class="dim mono">${JSON.stringify(c.params||{}).slice(0,60)}</td>
+      <td><div class="btn-row"><button class="btn sm" onclick="mvCue(${i},-1)">↑</button>
+      <button class="btn sm" onclick="mvCue(${i},1)">↓</button>
+      <button class="btn sm" onclick="dupCue(${i})">⧉</button>
+      <button class="btn sm danger" onclick="rmCue(${i})">×</button></div></td></tr>`).join('')+'</tbody></table>';}
+function renderTransitions(){ const s=scenes()[sel];
+  document.getElementById('transitions').innerHTML=(s.transitions||[]).map((t,i)=>
+    `<div class="dim mono">${t.event?'@'+t.event:(t.condition?'if '+JSON.stringify(t.condition).slice(0,40):'(else)')} → ${t.to_scene}
+    <button class="btn sm danger" onclick="rmTr(${i})">×</button></div>`).join('');}
+function trigUI(){ const t=c_trigger.value; const el=document.getElementById('trigExtra');
+  if(t==='offset_ms') el.innerHTML='<label>offset ms</label><input id="tr_off" type="number" value="1000">';
+  else if(t==='on_event') el.innerHTML='<label>event</label><select id="tr_evt">'+{{ event_types|tojson }}.map(e=>`<option>${e}</option>`).join('')+'</select>';
+  else if(t==='on_cue'){const s=scenes()[sel];el.innerHTML='<label>after cue</label><select id="tr_cue">'+(s.cues||[]).map(c=>`<option>${c.id}</option>`).join('')+'</select>';}
+  else el.innerHTML='';
+  renderCueParams();}
+function renderCueParams(){ const t=c_type.value; const el=document.getElementById('cueParams'); let h='';
+  if(t.startsWith('media.play')) h=`<div><label>asset (or category)</label><select id="p_asset"><option value="">—</option>${ASSETS.map(a=>`<option value="${a.id}">${a.name}</option>`).join('')}</select></div>
+    <div><label>category</label><select id="p_cat"><option value="">—</option>${CATEGORIES.map(c=>`<option>${c}</option>`).join('')}</select></div>`;
+  else if(t.startsWith('lighting.')) h=`<div><label>effect</label><select id="p_fx"><option value="">—</option>${EFFECTS.map(e=>`<option>${e}</option>`).join('')}</select></div>
+    <div><label>zone</label><input id="p_zone" value="perimeter"></div>
+    <div><label>color</label><input id="p_color" type="color" value="#dc2626"></div>`;
+  else if(t==='control.wait_event') h=`<div><label>event</label><select id="p_evt">${ {{ event_types|tojson }}.map(e=>`<option>${e}</option>`).join('')}</select></div>`;
+  else if(t==='control.transition'||t==='control.branch'||t==='control.random') h=`<div><label>to scene</label><select id="p_to">${scenes().map(s=>`<option>${s.id}</option>`).join('')}</select></div>`;
+  else if(t.startsWith('audio.')||t.startsWith('voice.')) h=`<div><label>clip/text</label><input id="p_clip" placeholder="clip name or text"></div>`;
+  h+='<div><label><input type="checkbox" id="p_req"> required</label></div><div><label>timeout ms</label><input id="p_to_ms" type="number"></div>';
+  el.innerHTML=h;}
+function addCue(){ if(sel===null){toast('select a scene','err');return;}
+  const s=scenes()[sel]; const t=c_type.value;
+  const cue={id:'c'+Date.now().toString(36),type:t,params:{}};
+  const tr={type:c_trigger.value};
+  if(tr.type==='offset_ms')tr.offset_ms=parseInt(trigExtra.querySelector('#tr_off')?.value||0);
+  if(tr.type==='on_event')tr.event=document.getElementById('tr_evt')?.value;
+  if(tr.type==='on_cue')tr.cue=document.getElementById('tr_cue')?.value;
+  cue.trigger=tr;
+  if(t.startsWith('media.')){const a=p_asset?.value,cat=p_cat?.value;if(a)cue.params.asset_id=a;if(cat)cue.params.category=cat;cue.params.character_id={{experience.character_id|tojson}};}
+  if(t.startsWith('lighting.')){if(p_fx.value)cue.params.effect=p_fx.value;cue.params.zone=p_zone.value;cue.params.color=p_color.value;}
+  if(t==='control.wait_event')cue.params.event=p_evt.value;
+  if(t==='control.transition')cue.params.to_scene=p_to.value;
+  if(t==='control.branch')cue.params.then={to_scene:p_to.value},cue.params.condition={field:'presence',op:'eq',value:'present'};
+  if(t==='control.random')cue.params.options=[p_to.value];
+  if((t.startsWith('audio.')||t.startsWith('voice.'))&&p_clip?.value)cue.params[t.startsWith('audio.')?'clip':'text']=p_clip.value;
+  if(document.getElementById('p_req').checked)cue.required=true;
+  if(p_to_ms?.value)cue.timeout_ms=parseInt(p_to_ms.value);
+  s.cues=s.cues||[];s.cues.push(cue);save();}
+function mvCue(i,d){const s=scenes()[sel];const j=i+d;if(j<0||j>=s.cues.length)return;[s.cues[i],s.cues[j]]=[s.cues[j],s.cues[i]];renderCues();}
+function dupCue(i){const s=scenes()[sel];const c=JSON.parse(JSON.stringify(s.cues[i]));c.id+='_cp';s.cues.splice(i+1,0,c);renderCues();}
+function rmCue(i){scenes()[sel].cues.splice(i,1);renderCues();}
+function addTransition(){if(sel===null)return;const s=scenes()[sel];s.transitions=s.transitions||[];
+  if(tr_event.value)s.transitions.push({event:tr_event.value,to_scene:tr_to.value});else s.transitions.push({to_scene:tr_to.value});
+  renderTransitions();}
+function rmTr(i){scenes()[sel].transitions.splice(i,1);renderTransitions();}
+function addScene(){const id='scene_'+(scenes().length+1);scenes().push({id,name:'Scene '+(scenes().length+1),stage:'engagement',completion:'all_cues_done',cues:[],transitions:[]});
+  if(!defn.entry_scene)defn.entry_scene=id;pick(scenes().length-1);save();}
+function dupScene(){if(sel===null)return;const s=JSON.parse(JSON.stringify(scenes()[sel]));s.id+='_cp';s.name+=' (copy)';scenes().splice(sel+1,0,s);renderScenes();}
+function rmScene(){if(sel===null)return;scenes().splice(sel,1);sel=null;save();}
+function saveScene(){if(sel===null)return;const s=scenes()[sel];
+  s.stage=s_stage.value;s.completion=s_completion.value;s.next=s_next.value||undefined;
+  s.timeout_s=s_timeout.value?parseInt(s_timeout.value):undefined;s.timeout_behavior=s_tbehavior.value;save();}
+async function save(){try{const r=await api('/experiences/api/'+EXP_ID+'/definition',{method:'PUT',json:{definition:defn}});
+  if(r.errors?.length)toast('Errors: '+r.errors.join('; '),'err');else if(r.warnings?.length)toast('Warnings: '+r.warnings.length);renderScenes();}catch(e){toast(e.message,'err');}}
+function renderPreview(){const tracks={media:[],lighting:[],audio:[],voice:[],physical:[],control:[]};
+  scenes().forEach(s=>{(s.cues||[]).forEach(c=>{const trk=c.type.split('.')[0];(tracks[trk]||tracks.control).push({s:s.id,c});});});
+  document.getElementById('preview').innerHTML=Object.entries(tracks).map(([t,items])=>`
+    <div class="dim"><b>${t}</b></div><div>${items.map(x=>`<span class="badge cyan" title="${x.s}">${x.c.id}:${x.c.type.split('.')[1]}${x.c.trigger&&x.c.trigger.offset_ms?' +'+x.c.trigger.offset_ms+'ms':''}${x.c.trigger&&x.c.trigger.event?' @'+x.c.trigger.event:''}</span>`).join(' ')||'<span class="dim">—</span>'}</div>`).join('<hr class="dim">');}
+async function saveMeta(){try{await api('/experiences/api/'+EXP_ID,{method:'PUT',json:{description:exp_desc.value,enabled:exp_enabled.value==='1',intensity:exp_intensity.value}});toast('Saved');}catch(e){toast(e.message,'err');}}
+async function publish(){try{const r=await post('/experiences/api/'+EXP_ID+'/publish');toast('Published v'+r.version+' — '+r.sync_state);location.reload();}catch(e){toast(e.message,'err');}}
+async function launch(){try{await post('/experiences/api/'+EXP_ID+'/launch');toast('Launched');}catch(e){toast(e.message,'err');}}
+async function rollback(){try{await post('/experiences/api/'+EXP_ID+'/rollback');toast('Rolled back');location.reload();}catch(e){toast(e.message,'err');}}
+// --- rehearsal -------------------------------------------------------------
+let RS=null;
+async function rStart(){const un=[...r_unavail.selectedOptions].map(o=>o.value);
+  try{const r=await post('/experiences/api/rehearse',{experience_id:EXP_ID,scene_id:r_scene.value||undefined,unavailable:un});RS=r.session;rPanel.style.display='block';rRefresh();}catch(e){toast(e.message,'err');}}
+async function rTick(ms){if(!RS)return;await post(`/experiences/api/rehearse/${RS}/tick`,{dt_ms:ms});rRefresh();}
+async function rInject(){if(!RS||!r_evt.value)return;await post(`/experiences/api/rehearse/${RS}/inject`,{event:{type:r_evt.value,data:{}}});rRefresh();}
+async function rPause(){if(!RS)return;const st=await api(`/experiences/api/rehearse/${RS}/state`);await post(`/experiences/api/rehearse/${RS}/${st.paused?'resume':'pause'}`);rPauseBtn.textContent=st.paused?'Pause':'Resume';}
+async function rAbort(){if(!RS)return;await post(`/experiences/api/rehearse/${RS}/abort`);rRefresh();}
+async function rStop(){if(!RS)return;await post(`/experiences/api/rehearse/${RS}/stop`);RS=null;rPanel.style.display='none';}
+async function rRefresh(){if(!RS)return;const st=await api(`/experiences/api/rehearse/${RS}/state`);
+  rState.textContent=JSON.stringify(st.snapshot,null,1);const lg=await api(`/experiences/api/rehearse/${RS}/log?limit=60`);
+  rLog.textContent=(lg.events||[]).map(e=>`[${(e.timestamp||'').slice(11,19)}] ${e.event_type||e.type}: ${e.message||''}`).join('\n');
+  rLog.scrollTop=rLog.scrollHeight;}
+renderScenes();trigUI();
+</script>
+{% endblock %}

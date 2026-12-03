@@ -43,6 +43,14 @@ Authorization: Bearer <device-api-token>
 | POST | `/experiences/deploy` | `{experience: {id, name, steps:[...]}}` — persisted |
 | POST | `/experiences/execute` | `{experience_id}` or inline `{experience}`; `409 runtime_busy` if running |
 | POST | `/experiences/stop` | Cancel running sequence |
+| POST | `/experiences/definition` | Deploy a published directed definition `{definition}` (Experience→Scenes→Cues); persisted + re-deployed at boot |
+| GET | `/experiences/director` | Experience Director snapshot: presence, active exec (id/version/scene/stage/elapsed, pending/active/completed/failed cues), resources, subsystem availability, cooldown |
+| POST | `/experiences/start` | `{experience_id?, scene_id?, auto?}` — begin the deployed (or named) published experience; `409 busy` when one is active |
+| POST | `/experiences/abort` | Graceful abort → safe state |
+| POST | `/experiences/depart` | Request graceful departure path (departure scene if defined, else abort) |
+| POST | `/experiences/estop` | `{reason?}` — immediate orchestration cancel + safe state |
+| POST | `/experiences/event` | `{type, source?, data?}` — inject a normalized event (presence, cue completions, sensor hits, manual triggers) |
+| GET | `/experiences/log?limit=&exec_id=` | Director-relevant execution log slice (bounded ring), filterable by execution id |
 | POST | `/events/simulate` | `{event, params}` — e.g. `presence`, `presence_lost` |
 | POST | `/animation/state` | `{state, character_id?}` — drive the animation lifecycle to a runtime state (validated against transitions) |
 | POST | `/characters/deploy` | `{profile}` — persist a character animation profile (categories → assets, selection modes, transitions, lighting cues) |
@@ -140,3 +148,7 @@ local development — see Security notes):
 
 - `/api/status`, `/api/control/{awaken,greeting,presence,stop,black,volume,character,restart}`, `/api/events`, `/api/runtime-events`
 - `/characters/api`, `/media/api`, `/experiences/api`, `/devices/api`
+- Experience Lab: `/experiences/api/<id>/definition` (PUT),
+  `/experiences/api/<id>/publish|launch|archive|rollback`,
+  `/experiences/api/rehearse[/<sid>/<action>|/state|/log]`,
+  `/experiences/api/monitor[/<action>]`
