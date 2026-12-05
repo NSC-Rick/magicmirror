@@ -54,6 +54,8 @@ def create_app(config_object=Config):
     app.register_blueprint(lighting_bp, url_prefix="/lighting")
     app.register_blueprint(esp32_bp, url_prefix="/esp32")
     app.register_blueprint(audio_bp, url_prefix="/audio")
+    from .routes.health import bp as health_bp
+    app.register_blueprint(health_bp, url_prefix="/health")
 
     @app.context_processor
     def inject_globals():

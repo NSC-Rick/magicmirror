@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+{% block title %}ESP32 Diagnostics — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div><h2>ESP32 Diagnostics</h2>
+    <div class="desc"><span class="mono" id="subId">{{ sub_id }}</span>
+      <span id="srcBadge"></span> · <a href="/health/?device_id={{ device.id if device }}">← Health Center</a>
+      {% for d in studio_esp32 %}<a class="dim" href="/devices/{{ d.id }}/fx">Device Mgr: {{ d.name }} →</a>{% endfor %}
+    </div></div>
+  <div class="btn-row">
+    <select id="devSel" onchange="pickDev()">
+      {% for d in devices %}
+      <option value="{{ d.id }}" {{ 'selected' if device and d.id == device.id }}>
+        {{ d.name }} — {{ 'live' if d.mode == 'live' else 'simulated' }}</option>
+      {% endfor %}
+    </select>
+    <button class="btn" onclick="refresh()">Refresh</button>
+    <span class="dim" id="lastUpd"></span>
+  </div>
+</div>
+
+<div id="ovState" class="dim" style="margin-bottom:10px">connecting…</div>
+
+<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr))" id="metricCards"></div>
+
+<div class="grid cols-2">
+  <div class="card"><h3>Identity &amp; Firmware</h3><div id="ident" class="mono" style="font-size:12px"></div></div>
+  <div class="card"><h3>Connectivity</h3><div id="conn" style="font-size:12px"></div>
+    <div id="connHist" class="dim" style="font-size:11px;margin-top:6px"></div></div>
+</div>
+<div class="grid cols-2">
+  <div class="card"><h3>Sensors</h3><div id="sensors"></div></div>
+  <div class="card"><h3>Lighting Outputs <span class="dim">(commanded, not physically verified)</span></h3>
+    <div id="outputs"></div></div>
+</div>
+<div class="grid cols-2">
+  <div class="card"><h3>Faults &amp; Warnings</h3><div id="faults"></div></div>
+  <div class="card"><h3>Metrics — RSSI &amp; latency (bounded history)</h3>
+    <svg id="trend" viewBox="0 0 400 90" style="width:100%;height:90px"></svg>
+    <div class="dim" style="font-size:11px">rssi dBm (violet) · latency ms (cyan)</div></div>
+</div>
+<div class="card"><h3>Event Journal</h3>
+  <div id="journal" class="mono dim" style="max-height:240px;overflow:auto;font-size:12px"></div></div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const SUB = {{ sub_id | tojson }};
+function pickDev() { location.search = '?device_id=' + devSel.value; }
+function $(id){ return document.getElementById(id); }
+function badge(h){ const c = h==='HEALTHY'?'ok':h==='DEGRADED'?'warn':
+  (h==='FAULTED'||h==='OFFLINE')?'err':''; return '<span class="badge '+c+'">'+h+'</span>'; }
+function fmtTs(ts){ return ts ? new Date(ts*1000).toLocaleTimeString() : '—'; }
+function mv(m){ return m && m.supported ? (m.value ?? '—') + (m.unit ? ' '+m.unit : '') : 'unsupported'; }
+
+let REC = null;
+async function refresh() {
+  let r;
+  try { r = await api('/health/api/subsystems/' + encodeURIComponent(SUB) +
+    '?device_id=' + devSel.value); }
+  catch (e) { ovState.innerHTML = '<span class="err">unavailable: '+e.message+'</span>'; return; }
+  const s = r.subsystem;
+  if (!s) { ovState.innerHTML = '<span class="err">subsystem not found</span>'; return; }
+  REC = s;
+  srcBadge.innerHTML = s.data_source === 'simulated'
+    ? '<span class="badge warn">simulated</span>' : '<span class="badge ok">live</span>';
+  ovState.innerHTML = badge(s.health) +
+    (s.telemetry_stale ? ' <span class="badge warn">telemetry stale</span>' : '') +
+    ' · ' + (s.health_reason || s.integration_status) +
+    ' · telemetry ' + fmtTs(s.last_telemetry_at);
+  lastUpd.textContent = 'updated ' + new Date().toLocaleTimeString();
+
+  const m = s.metrics || {}, d = s.detail || {}, c = s.connectivity || {};
+  const cards = [
+    ['Health', badge(s.health)],
+    ['Wi-Fi RSSI', mv(m.wifi_rssi_dbm)],
+    ['Latency', (c.last_latency_ms ?? '—') + ' ms'],
+    ['Uptime', mv(m.uptime_s)],
+    ['Heap free', m.heap_free_bytes && m.heap_free_bytes.supported
+      ? Math.round(m.heap_free_bytes.value/1024) + ' KB' : 'unsupported'],
+    ['Heap min', m.heap_min_bytes && m.heap_min_bytes.supported
+      ? Math.round(m.heap_min_bytes.value/1024) + ' KB' : 'unsupported'],
+    ['Boots', mv(m.boot_count)],
+    ['Config rev', mv(m.config_revision)],
+    ['Active fx', mv(m.active_effects)],
+    ['Comm errors', mv(m.comm_errors_total)],
+    ['Fx errors', mv(m.effect_errors_total)],
+    ['Reachable', c.reachable === true ? 'yes' : c.reachable === false ? 'no' : '—'],
+  ];
+  metricCards.innerHTML = cards.map(([k,v]) =>
+    `<div class="card sm" style="padding:10px"><div class="dim" style="font-size:10px;text-transform:uppercase">${k}</div>
+     <div style="font-size:15px;font-weight:600">${v}</div></div>`).join('');
+
+  ident.innerHTML = [
+    ['device', d.device_id || '—'], ['name', d.name || '—'],
+    ['hardware', d.hardware || '—'], ['mac', d.mac || 'unsupported'],
+    ['ip', d.ip || '—'], ['firmware', s.firmware_version || '—'],
+    ['api', s.api_version || '—'],
+    ['commissioning', s.integration_status],
+    ['reset reason', d.reset_reason || '—'],
+    ['last command', d.last_command || '—'],
+  ].map(([k,v]) => `<div><span class="dim">${k}:</span> ${v}</div>`).join('');
+
+  conn.innerHTML = [
+    ['state', c.reachable === true ? 'reachable' : c.reachable === false ? 'unreachable' : 'unknown'],
+    ['last attempt', fmtTs(c.last_attempt)],
+    ['last success', fmtTs(c.last_success)],
+    ['consecutive failures', c.consecutive_failures ?? '—'],
+    ['connection losses', c.connection_losses ?? '—'],
+    ['recoveries', c.recoveries ?? '—'],
+    ['last loss', fmtTs(c.last_loss)],
+    ['last recovery', fmtTs(c.last_recovery)],
+  ].map(([k,v]) => `<div><span class="dim">${k}:</span> ${v}</div>`).join('');
+  connHist.innerHTML = 'recent: ' + (c.recent || []).slice(-12).map(x =>
+    x.ok ? '<span style="color:var(--cyan)">●</span>' : '<span style="color:var(--err)">●</span>').join(' ');
+
+  sensors.innerHTML = d.sensors_supported === false
+    ? '<div class="dim">sensor diagnostics unsupported by this firmware</div>'
+    : (d.sensors || []).map(x => `<div class="dim">
+      <b>${x.id}</b> ${x.type} · ${x.interface || '—'} ·
+      ${x.commissioned ? 'commissioned' : x.configured ? 'configured · uncommissioned' : 'unconfigured'} ·
+      reading ${x.reading ?? '—'}${x.unit ? ' '+x.unit : ''}${x.valid === false ? ' · <span class="err">invalid</span>' : ''}</div>`
+      ).join('') || '<div class="dim">no sensors configured</div>';
+
+  outputs.innerHTML = (d.outputs || []).map(o =>
+    `<div class="dim"><b>${o.id}</b> GPIO${o.gpio} ${o.chipset||'?'} ×${o.pixels}px
+     ${o.color_order||''} ≤${o.max_brightness||'?'}%</div>`).join('')
+    || '<div class="dim">no outputs configured</div>';
+  outputs.innerHTML += '<div class="dim mt">global brightness ' +
+    (d.global_brightness ?? '—') + '% · all_off ' + (d.all_off ? 'latched' : 'clear') +
+    ' · ' + (d.effects || []).length + ' active effect(s)</div>';
+
+  faults.innerHTML = (s.faults || []).map(f =>
+    `<div><span class="badge ${f.severity==='error'?'err':'warn'}">${f.code}</span>
+     ${f.message} <span class="dim">${f.lifecycle} · ×${f.occurrences}</span></div>`).join('')
+    || ((s.warnings || []).length ? s.warnings.map(w => '<div class="dim">'+w+'</div>').join('')
+        : '<div class="dim">none</div>');
+
+  try {
+    const ev = await api('/health/api/events?subsystem=' + encodeURIComponent(SUB) +
+      '&limit=20&device_id=' + devSel.value);
+    journal.innerHTML = (ev.events || []).map(x =>
+      `<div><span class="dim">${fmtTs(x.ts)}</span> <b>${x.event_type}</b> ${x.message||''}</div>`).join('')
+      || '<div class="dim">no events</div>';
+  } catch (e) { journal.innerHTML = '<div class="dim">journal unavailable</div>'; }
+
+  try {
+    const [rssi, lat] = await Promise.all([
+      api('/health/api/metrics/' + encodeURIComponent(SUB) + '/wifi_rssi_dbm?limit=60&device_id=' + devSel.value),
+      api('/health/api/metrics/' + encodeURIComponent(SUB) + '/latency_ms?limit=60&device_id=' + devSel.value).catch(() => ({points: []})),
+    ]);
+    drawTrend(rssi.points || [], lat.points || []);
+  } catch (e) { trend.innerHTML = ''; }
+}
+
+function drawTrend(a, b) {
+  function poly(pts, lo, hi, color) {
+    if (pts.length < 2) return '';
+    const vs = pts.map(p => p.value);
+    const mn = Math.min(...vs), mx = Math.max(...vs), rng = (mx - mn) || 1;
+    return '<polyline fill="none" stroke="' + color + '" stroke-width="1.5" points="' +
+      pts.map((p, i) => (i / (pts.length - 1) * 400).toFixed(1) + ',' +
+        (85 - (p.value - mn) / rng * 75).toFixed(1)).join(' ') + '"/>';
+  }
+  trend.innerHTML =
+    poly(a, null, null, 'var(--violet)') + poly(b, null, null, 'var(--cyan)') ||
+    '<text x="10" y="45" fill="#888" font-size="12">collecting…</text>';
+}
+refresh(); setInterval(refresh, 4000);
+</script>
+{% endblock %}

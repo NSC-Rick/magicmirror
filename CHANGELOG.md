@@ -5,6 +5,63 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-30
+
+### Added — System Health & Diagnostics Engine (SHDE) + Studio Health Center
+
+- **Shared contract** `shared/diagnostics_contract.py`
+  (`DIAGNOSTIC_CONTRACT_VERSION = "1.0"`): health classes
+  HEALTHY/DEGRADED/FAULTED/OFFLINE/MAINTENANCE/UNKNOWN, integration
+  status, subsystem descriptor/health-record schema, metric validity
+  (value/unit/stale/supported), fault codes + lifecycle
+  (detected→confirmed→active→recovered→historical), event types,
+  deep `redact()` for snapshot export.
+- **Runtime SHDE** (`runtime/health/`): provider registry, threaded
+  collection scheduler (interval/timeout/stale thresholds
+  configurable), health assessment, fault lifecycle with dedup +
+  `occurrences`/`first_seen`/`last_seen`, persistent SQLite journal +
+  bounded metric history (`<media_dir>/health.db`), diagnostic
+  snapshot generation with redaction. Runs without Studio; keeps
+  last-known metrics marked stale when collection fails.
+- **ESP32 diagnostic provider** (`runtime/health/providers/esp32.py`):
+  live HTTP client (transport `http` + `esp32_devices` registry for
+  multi-controller) and sim client; identity, connectivity
+  (latency/RSSI/failure/recovery counters + loss timestamps),
+  controller resources (uptime/heap/restart), extensible sensor
+  records, lighting output state, firmware compatibility gate,
+  controller-restart detection, graceful degradation when a firmware
+  endpoint is unsupported.
+- **Runtime host provider** (`runtime/health/providers/runtime_host.py`):
+  reuses `runtime/diagnostics.py` host metrics.
+- **Firmware** (additive, API-compatible): `mac`, `boot_count`,
+  `last_cmd_ms` in identity/status; new `/api/v1/sensors` endpoint
+  returning extensible per-sensor records (configured/commissioned/
+  reading/unit/valid/last_transition); `sensors` echoed in config.
+  Older firmware without the endpoint degrades gracefully
+  (unsupported capability, not a fault).
+- **Runtime API** (`/api/v1/health/*`): system overview, subsystem
+  list/detail, events (filterable), faults, bounded metric history,
+  snapshot — all behind the existing bearer auth.
+- **Studio Health Center** (`studio/routes/health.py`, nav item
+  "System Health"): overview cards per subsystem with honest
+  placeholders for pending integrations, live ESP32 detail view
+  (identity/connectivity/resources/sensors/lighting/events/metric
+  trend), filterable diagnostic event console with pause/resume,
+  snapshot JSON download, MERLIN informational placeholder,
+  multi-device selector distinguishing live vs simulated.
+- **Studio adapters**: `RuntimeClient.health_*` methods;
+  `SimulatedRuntime` full SHDE surface via an in-process engine with
+  `_SimHost` provider — health data is labeled simulated.
+- **Fix**: `db_path` default resolution (`setdefault` couldn't
+  replace an existing `None` key — health store silently disabled).
+- **Docs**: commissioning Tests A–H, architecture §SHDE, api.md
+  endpoint contracts, `docs/capabilities/v0.6-health.yaml`.
+- **Tests**: 26 new in `tests/test_health.py` — contract validation,
+  collect/disconnect/recovery/restart, fault dedup + lifecycle, stale
+  marking, metrics history, persistence across restarts, snapshot
+  redaction, multi-ESP32, old-firmware tolerance, runtime API auth +
+  contracts, Studio API/pages. Suite: 347.
+
 ## [0.5.2] — 2026-12-28
 
 ### Fixed — Audio Lab stabilization & UI refinement

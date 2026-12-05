@@ -40,8 +40,23 @@ DEFAULTS = {
     # Sprint 2 — display management (validated against DISPLAY_DEFAULTS;
     # optional "resolution": "600x1024" overrides probing)
     "display": {},
-    # Sprint 2 — ESP32 coprocessor transport: simulated | none
+    # Sprint 2 — ESP32 coprocessor transport: simulated | http | none.
+    # "http" polls the documented REST contract for diagnostics:
+    #   esp32: {transport: http, host: 192.168.1.60, port: 80,
+    #           api_token: ..., devices: [{device_id, host, port,
+    #           api_token, name}]  # optional multi-controller}
     "esp32": {"transport": "simulated"},
+    # Sprint 6 — System Health & Diagnostics Engine
+    "health": {
+        "enabled": True,
+        "interval_s": 10,            # collection cadence per subsystem
+        "timeout_s": 4,              # provider request timeout
+        "stale_after_s": 45,         # telemetry older than this = stale
+        "confirm_collections": 2,    # failures before OFFLINE/fault
+        "db_path": None,             # None -> <media_dir>/health.db
+        "event_limit": 5000,
+        "metrics_retention_s": 604800,   # 7 days
+    },
     "screenshot_enabled": True,
     # Sprint 5 — audio subsystem. backend: auto|vlc|simulated;
     # output_device: ALSA/VLC device name (None = system default).
@@ -108,7 +123,20 @@ class Config:
             "volume": self.volume,
             "fullscreen": self.fullscreen,
             "display": self.display,
-            "esp32": {k: v for k, v in (self.esp32 or {}).items()
-                      if "token" not in k and "password" not in k},
+            "esp32": {k: self._safe_esp32(v)
+                      for k, v in (self.esp32 or {}).items()},
             "audio": dict(self.audio or {}),
+            "health": {k: v for k, v in (self.health or {}).items()
+                       if "path" not in k or k == "db_path"},
         }
+
+    @staticmethod
+    def _safe_esp32(value):
+        if isinstance(value, list):
+            return [{k: v for k, v in d.items()
+                     if "token" not in k and "password" not in k}
+                    for d in value]
+        if isinstance(value, dict):
+            return {k: v for k, v in value.items()
+                    if "token" not in k and "password" not in k}
+        return value

@@ -25,7 +25,24 @@ Studio + Runtime foundation, media pipeline, experiences, simulated mode.
 - Concurrent acknowledgment → think → speak pipeline per spec §21
 - Response timeouts, cancellation, graceful local fallback
 
-## v0.6 — Dynamic rendering (experimental)
+## v0.6.0 — System Health & Diagnostics (shipped)
+- Runtime-owned SHDE: provider registry, threaded collection, health
+  assessment, fault lifecycle + dedup, SQLite journal + metric history
+- ESP32 as first active diagnostic provider (identity, connectivity,
+  resources, sensors, lighting); runtime_host provider
+- Studio System Health Center: overview, ESP32 detail, event console,
+  redacted JSON snapshot export, MERLIN informational placeholder
+- Firmware additive diagnostics: MAC, boot_count, last_cmd_ms,
+  `/api/v1/sensors`
+- Physical bench procedure: commissioning Tests A–H (pending hardware)
+
+## v0.6.x — Diagnostics growth
+- Health providers for audio engine, media engine, experience
+  director, network, asset store (placeholder cards today)
+- PIR/ToF sensor drivers feeding `/api/v1/sensors`
+- MERLIN service consuming the versioned snapshot contract
+
+## v0.7 — Dynamic rendering (experimental)
 - Cloud lip-sync (Sync Labs / D-ID / HeyGen) behind provider interface
 - Audio-reactive animation for ORION
 - Optional local GPU rendering path

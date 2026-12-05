@@ -1,0 +1,146 @@
+{% extends "base.html" %}
+{% block title %}System Health — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div><h2>System Health Center</h2>
+    <div class="desc">Live diagnostics from the Runtime Health &amp;
+      Diagnostics Engine <span id="srcBadge"></span></div></div>
+  <div class="btn-row">
+    <select id="devSel" onchange="pickDev()">
+      {% for d in devices %}
+      <option value="{{ d.id }}" {{ 'selected' if device and d.id == device.id }}>
+        {{ d.name }} — {{ 'live' if d.mode == 'live' else 'simulated' }}</option>
+      {% endfor %}
+    </select>
+    <a class="btn" href="/health/events?device_id={{ device.id if device }}">Event Console</a>
+    <a class="btn cyan" id="snapBtn" href="#">⇩ Snapshot</a>
+    <button class="btn" onclick="refresh()">Refresh</button>
+  </div>
+</div>
+
+<div id="ovState" class="dim" style="margin-bottom:10px">connecting…</div>
+
+<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(210px,1fr))">
+  <div id="subCards"></div>
+  {% for pid, name, desc in placeholders %}
+  <div class="card" style="opacity:.72">
+    <h3>{{ name }} <span class="badge">pending</span></h3>
+    <div class="dim" style="font-size:12px">{{ desc }}</div>
+  </div>
+  {% endfor %}
+</div>
+
+<div class="grid cols-2 mt">
+  <div class="card"><h3>Active Faults</h3><div id="faults"><div class="dim">—</div></div></div>
+  <div class="card"><h3>Recent Diagnostic Events</h3>
+    <div id="events" class="mono dim" style="max-height:260px;overflow:auto"></div></div>
+</div>
+
+<div class="card mt" style="border-color:var(--violet)">
+  <h3>MERLIN <span class="dim">— The Keeper of the Systems</span>
+    <span class="badge violet">planned</span></h3>
+  <div class="dim" style="font-size:13px">
+    An intelligent monitoring, troubleshooting and technology advisory
+    assistant for Magic Mirror — conversational health reports, fault
+    analysis, historical interpretation, guided troubleshooting,
+    maintenance recommendations, technology scouting and backlog
+    advice. This workspace and the SHDE contract are designed so a
+    future MERLIN service can consume them. No AI is active — this is
+    an informational placeholder.</div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const CL = {{ health_classes | tojson }};
+let ov = null;
+function pickDev() { location.search = '?device_id=' + devSel.value; }
+snapBtn.href = '/health/snapshot?device_id=' + devSel.value;
+
+function badge(h) {
+  const cls = h === 'HEALTHY' ? 'ok' : h === 'DEGRADED' ? 'warn'
+    : (h === 'FAULTED' || h === 'OFFLINE') ? 'err' : '';
+  return '<span class="badge ' + cls + '">' + h + '</span>';
+}
+function fmtTs(ts) {
+  return ts ? new Date(ts * 1000).toLocaleTimeString() : '—';
+}
+
+function renderCards() {
+  if (!ov) return;
+  subCards.innerHTML = (ov.subsystems || []).map(s => `
+    <div class="card" id="card_${s.subsystem_id.replace(/[^a-z0-9]/gi,'_')}">
+      <h3>${s.display_name}</h3>
+      <div class="sub-health"></div>
+      <div class="dim" style="font-size:12px">
+        <div>type ${s.subsystem_type}${s.data_source === 'simulated' ?
+          ' · <span class="badge warn">sim</span>' : ''}</div>
+        <div class="sub-integ"></div>
+        <div class="sub-faults"></div>
+        ${s.subsystem_type === 'esp32_controller' &&
+          s.integration_status !== 'not_configured'
+          ? '<a href="/health/esp32/' + s.subsystem_id +
+            '?device_id=' + devSel.value + '" class="btn sm cyan" ' +
+            'style="margin-top:6px">Diagnostics →</a>' : ''}
+        ${s.device_id && s.subsystem_type === 'esp32_controller'
+          ? ' <a href="/devices/" class="dim" style="font-size:11px">Device Mgr →</a>' : ''}
+      </div>
+    </div>`).join('');
+  updateCards();
+}
+function updateCards() {
+  (ov.subsystems || []).forEach(s => {
+    const el = document.getElementById(
+      'card_' + s.subsystem_id.replace(/[^a-z0-9]/gi, '_'));
+    if (!el) return;
+    el.querySelector('.sub-health').innerHTML =
+      badge(s.health) + (s.telemetry_stale ?
+        ' <span class="badge warn">stale</span>' : '') +
+      (s.health_reason ? ' <span class="dim">' + s.health_reason + '</span>' : '');
+    el.querySelector('.sub-integ').textContent =
+      'integration: ' + s.integration_status +
+      ' · telemetry ' + fmtTs(s.last_telemetry_at);
+    el.querySelector('.sub-faults').textContent =
+      (s.active_faults ? s.active_faults + ' active fault(s) · ' : '') +
+      (s.warnings ? s.warnings + ' warning(s)' : '');
+  });
+}
+
+async function refresh() {
+  let r;
+  try { r = await api('/health/api/system?device_id=' + devSel.value); }
+  catch (e) {
+    ovState.innerHTML = '<span class="err">runtime unavailable: ' +
+      e.message + '</span>'; return;
+  }
+  const changed = !ov || JSON.stringify(
+    (ov.subsystems||[]).map(s=>s.subsystem_id)) !==
+    JSON.stringify((r.subsystems||[]).map(s=>s.subsystem_id));
+  ov = r;
+  srcBadge.innerHTML = r.device && r.device.mode === 'simulated'
+    ? '<span class="badge warn">simulated</span>' : '';
+  ovState.innerHTML =
+    badge(r.overall_health) + ' · ' +
+    CL.map(h => h + ' ' + (r.counts[h] || 0)).join(' · ') +
+    ' · collected ' + fmtTs(r.last_collection) +
+    (r.device ? ' · ' + r.device.name +
+      (r.device.mode === 'simulated' ? ' (simulated)' : ' (live)') : '');
+  if (changed) renderCards(); else updateCards();
+  try {
+    const f = await api('/health/api/faults?device_id=' + devSel.value);
+    faults.innerHTML = (f.faults || []).map(x =>
+      `<div><span class="badge ${x.severity === 'error' ? 'err' : 'warn'}">${x.severity}</span>
+       <b>${x.code}</b> ${x.message}
+       <span class="dim">· ${x.subsystem_id} · ${x.lifecycle} · ×${x.occurrences}</span></div>`
+    ).join('') || '<div class="dim">none active</div>';
+    const ev = await api('/health/api/events?limit=15&device_id=' + devSel.value);
+    events.innerHTML = (ev.events || []).map(x =>
+      `<div><span class="dim">${fmtTs(x.ts)}</span>
+       <span class="badge ${x.severity === 'error' ? 'err' : x.severity === 'warning' ? 'warn' : ''}">${x.event_type}</span>
+       ${x.message || ''} <span class="dim">${x.subsystem_id || ''}</span></div>`
+    ).join('') || '<div class="dim">no events</div>';
+  } catch (e) { /* overview still valid if journal call fails */ }
+}
+refresh(); setInterval(refresh, 5000);
+</script>
+{% endblock %}

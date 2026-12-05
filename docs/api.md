@@ -74,6 +74,13 @@ Authorization: Bearer <device-api-token>
 | GET | `/esp32/status` | Coprocessor interface status (`simulated` vs real, zones, capabilities) |
 | POST | `/esp32/simulate` | `{event, params}` — inject a simulated ESP32 event (presence/motion/light/button) |
 | POST | `/esp32/command` | `{command, zone?, params?}` — lighting commands: `set_scene`, `set_brightness`, `set_color`, `start_effect`, `stop_effect`, `lighting_dormant`; zones `glass_leds`/`halo` |
+| GET | `/health/system` | SHDE overview: overall health class, per-subsystem summaries, counts, collection timestamps |
+| GET | `/health/subsystems` | Full contract health records for every registered subsystem |
+| GET | `/health/subsystems/{id}` | One subsystem record (`esp32:<device>`, `runtime_host`, …); `404` unknown |
+| GET | `/health/events?limit=&subsystem=&device=&severity=&type=&since=` | Diagnostic journal slice, most recent first |
+| GET | `/health/faults?lifecycle=` | Faults, default open lifecycles (detected/confirmed/active); pass `all` for history |
+| GET | `/health/metrics/{sub_id}/{metric}?since=&limit=` | Bounded metric history points `{ts, metric, value, unit}` |
+| GET | `/health/snapshot` | Full diagnostic snapshot — contract v1.0, redacted (no tokens/secrets); suitable for support + future MERLIN ingestion |
 | POST | `/system/restart` | Soft restart: stop playback → INITIALIZING → DORMANT |
 
 ## Experience step vocabulary

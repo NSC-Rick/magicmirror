@@ -1,5 +1,80 @@
 # Commissioning Checklists
 
+## v0.6.0 — System Health & Diagnostics Engine
+
+Physical bench-test procedure per sprint spec §13. **None of these are
+claimed verified on hardware** — they are owner procedures for the
+first live ESP32 bring-up. Simulated paths are covered by
+`tests/test_health.py`. Requires firmware with the additive
+`mac`/`boot_count`/`last_cmd_ms` fields and `/api/v1/sensors`
+(older firmware still works — sensor detail reports
+"unsupported by firmware" instead of faulting).
+
+Prerequisites: Runtime config `health.enabled: true` (default),
+`esp32.transport: http`, `esp32_devices: [{id, base_url}]` pointing at
+the real controller. Studio shows the device in the Health Center
+picker.
+
+### Test A — Live connectivity
+Power the ESP32 on the bench network. Health Center → select the live
+device (badged "live", not "simulated") → ESP32 detail view shows
+firmware version, API version, MAC, Wi-Fi RSSI, request latency,
+uptime and free heap — real values, all within the stale threshold.
+Overall health HEALTHY; `device_connected` event in the console.
+
+### Test B — Device disconnection
+Cut ESP32 power or network. Within `health.interval_s` +
+`health.stale_after_s` (defaults: detect within ~10 s, stale at 45 s):
+health flips HEALTHY → DEGRADED → OFFLINE after
+`confirm_collections` failures; `device_disconnected` event +
+`device_unreachable` fault appear in the journal; last-known metrics
+remain visible, each flagged **stale**.
+
+### Test C — Automatic recovery
+Restore ESP32 power. Without restarting Runtime or Studio: collection
+resumes, health returns HEALTHY, `device_recovered` event logged, the
+`device_unreachable` fault shows lifecycle `recovered` with
+`recovered_at`, and the incident remains in the historical journal
+(reboot Runtime — it persists in `health.db`).
+
+### Test D — Controller restart
+Reset the ESP32 while connected. A `controller_restart` event is
+emitted when uptime regresses; uptime and `boot_count` update on the
+detail view; connectivity counters show a new recovery.
+
+### Test E — Standalone operation
+Close Studio entirely (Runtime keeps running). Disconnect and
+reconnect the ESP32. Reopen Studio → the disconnect/recovery events
+and the fault lifecycle appear in the console — Runtime captured the
+incident independently; nothing is lost with Studio closed.
+
+### Test F — Diagnostic snapshot
+Health Center → **Download Snapshot**. Verify the JSON contains
+timestamp, runtime version, device inventory, all subsystem records,
+active faults, recent events and capabilities — and that no API
+tokens, Wi-Fi credentials or secret-like config values appear
+(redaction is also covered by `test_snapshot_and_redaction` and the
+runtime-API snapshot test).
+
+### Test G — Performance
+Run an existing experience (video + audio + lighting cues) with
+collection active. No observable playback stutter, audio glitches or
+lighting command delay — collection runs on its own thread at
+`interval_s` cadence and never blocks the experience path.
+
+### Test H — Sensor & lighting commissioning
+With sensors physically wired and zones configured: PIR/ToF records
+on the detail view show `configured`/`commissioned`, live reading +
+unit + validity + last transition; lighting section shows GPIO/zone/
+LED-type assignments, last command + acknowledgment timestamps and
+any controller warnings. Unwired sensors read as unconfigured —
+never as healthy.
+
+### Not executable until hardware arrives
+Tests A–H all require the physical ESP32 on the bench network; only
+the simulated equivalents have been exercised automatically. Report
+results per test when run — do not mark unexecuted items passed.
+
 ## v0.5.0 — Audio Engine & Audio Lab
 
 All items are **owner bench procedures — none claimed verified on

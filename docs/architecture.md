@@ -174,6 +174,55 @@ target. Per-state timeouts (config) drive auto-departure from IDLE, etc.
   sample rate, channels); `Character.acoustic_profile` is a data-driven
   JSON profile; `AudioPreset` is a reusable named bundle.
 
+## System Health & Diagnostics (v0.6)
+
+- **Ownership**: the Runtime collects, assesses and persists health;
+  Studio only visualizes. Monitoring continues with Studio closed;
+  nothing depends on cloud services.
+- **Contract** (`shared/diagnostics_contract.py`, versioned
+  `"1.0"`): health classes HEALTHY/DEGRADED/FAULTED/OFFLINE/
+  MAINTENANCE/UNKNOWN, integration status tracked separately from
+  operational health, subsystem records (descriptor + connectivity +
+  metrics with unit/validity/staleness + faults + capabilities +
+  `data_source: live|simulated|unavailable`), fault codes +
+  lifecycle (detected→confirmed→active→recovered→historical), event
+  types, and a recursive `redact()` used by snapshot export.
+- **Engine** (`runtime/health/engine.py`): a provider registry +
+  threaded scheduler (default `interval_s` 10, `timeout_s` 4,
+  `stale_after_s` 45, `confirm_collections` 2 — all under
+  `config.health`). Each provider implements
+  `descriptor()/collect()`; the engine fuses samples into contract
+  records, tracks connectivity counters (latency, consecutive
+  failures, losses, recoveries, last-loss/last-recovery), escalates
+  failures DEGRADED→OFFLINE after the confirm window, marks last-
+  known metrics **stale** rather than fabricating values, and emits
+  journal events only on supported observations (connected,
+  disconnected, recovered, timeout, firmware_incompatible,
+  controller_restart, invalid_sensor_reading, sensor_recovery,
+  configuration_error, lighting_command_failure).
+- **Fault lifecycle** is deduplicated: a fault upserts
+  `occurrences`/`last_seen` while open, flips to `recovered` on
+  healing — transient blips can't spam the journal.
+- **Persistence** (`runtime/health/store.py`): a small SQLite journal
+  at `<media_dir>/health.db` (events, faults, metrics tables;
+  bounded via `event_limit` + `metrics_retention_s`). Chosen over
+  the in-memory EventManager because fault/metric history must
+  survive Runtime restarts — documented rationale for the new layer.
+- **Providers**: `Esp32Provider` (live HTTP via `esp32_devices`
+  registry + `esp32.transport=http`, or `SimEsp32Client`; multi-
+  controller via per-device subsystem ids `esp32:<id>`) and
+  `RuntimeHostProvider` (reuses `runtime/diagnostics.py`). Missing
+  firmware endpoints (e.g. `/api/v1/sensors` on old firmware)
+  degrade to *unsupported capability*, never a fake-healthy metric.
+- **API**: `/api/v1/health/*` under the existing bearer auth; the
+  snapshot endpoint returns the whole health state with secrets
+  redacted — designed as the future MERLIN ingestion surface.
+- **Studio**: System Health Center (nav → System Health) is read-only
+  monitoring + snapshot export; Device Manager remains the
+  commissioning/config workspace. `SimulatedRuntime` embeds a real
+  engine with sim providers so Studio exercises identical code paths
+  — data is labeled `simulated` end to end.
+
 ## Provider architecture (future)
 
 `shared/protocols` defines abstract providers: speech recognition,

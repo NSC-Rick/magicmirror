@@ -138,6 +138,91 @@ def create_api(runtime):
         limit = min(int(request.args.get("limit", 100)), 500)
         return respond({"events": runtime.events.list(limit)})
 
+    # -- System Health & Diagnostics (SHDE) ---------------------------------
+
+    def _health():
+        if runtime.health is None:
+            return fail("health_disabled",
+                        "diagnostic engine disabled in config", 503)
+        return None
+
+    @bp.route("/health/system")
+    def health_system():
+        e = _health()
+        if e:
+            return e
+        return respond(runtime.health.overview())
+
+    @bp.route("/health/subsystems")
+    def health_subsystems():
+        e = _health()
+        if e:
+            return e
+        return respond({
+            "subsystems": [runtime.health.record(s)
+                           for s in runtime.health._providers]})
+
+    @bp.route("/health/subsystems/<sub_id>")
+    def health_subsystem(sub_id):
+        e = _health()
+        if e:
+            return e
+        # subsystem ids contain ':' — allow the raw form and provider list
+        rec = runtime.health.record(sub_id)
+        if rec is None:
+            return fail(C.ERR_NOT_FOUND,
+                        f"unknown subsystem '{sub_id}'", 404)
+        return respond({"subsystem": rec})
+
+    @bp.route("/health/events")
+    def health_events():
+        e = _health()
+        if e:
+            return e
+        since = request.args.get("since")
+        return respond({"events": runtime.health.events(
+            limit=min(int(request.args.get("limit", 100)), 500),
+            subsystem_id=request.args.get("subsystem"),
+            device_id=request.args.get("device"),
+            severity=request.args.get("severity"),
+            event_type=request.args.get("type"),
+            since=float(since) if since else None)})
+
+    @bp.route("/health/faults")
+    def health_faults():
+        e = _health()
+        if e:
+            return e
+        lifecycle = request.args.get("lifecycle")
+        return respond({"faults": runtime.health.faults(
+            lifecycle=lifecycle.split(",") if lifecycle else
+            ("detected", "confirmed", "active"))})
+
+    @bp.route("/health/metrics/<sub_id>/<metric>")
+    def health_metrics(sub_id, metric):
+        e = _health()
+        if e:
+            return e
+        since = request.args.get("since")
+        return respond({"subsystem_id": sub_id, "metric": metric,
+                        "points": runtime.health.metrics(
+                            sub_id, metric,
+                            since=float(since) if since else None,
+                            limit=min(int(request.args.get("limit", 200)),
+                                      1000))})
+
+    @bp.route("/health/snapshot")
+    def health_snapshot():
+        e = _health()
+        if e:
+            return e
+        snap = runtime.health.snapshot(runtime_info={
+            "runtime": C.RUNTIME_NAME, "version": C.VERSION,
+            "device_id": runtime.config.device_id,
+            "state": runtime.sm.state,
+            "config": runtime.config.to_safe_dict()})
+        return respond(snap)
+
     # -- assets --------------------------------------------------------------
 
     @bp.route("/assets")

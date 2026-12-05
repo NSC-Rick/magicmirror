@@ -183,6 +183,40 @@ class _SimFx(SimulatedSubsystem):
         return r.get("ok", False), str(r.get("error") or "ok")
 
 
+class _SimHost:
+    """DiagnosticProvider-shaped host provider — simulated metrics,
+    explicitly flagged."""
+    subsystem_type = "runtime_host"
+    data_source = "simulated"
+
+    def __init__(self, sim):
+        self.sim = sim
+        self.subsystem_id = "runtime_host"
+        self.display_name = "Raspberry Pi Runtime"
+        self.device_id = getattr(sim.device, "id", "sim-device")
+        self.simulated = True
+
+    def collect(self):
+        from shared import diagnostics_contract as DC
+        return {
+            "info": {"uptime_s": round(
+                time.time() - self.sim.started_at, 1),
+                "software_version": C.VERSION},
+            "health": (DC.HEALTH_MAINTENANCE if self.sim._maintenance
+                       else DC.HEALTH_HEALTHY),
+            "integration_status": DC.INTEGRATION_COMMISSIONED,
+            "metrics": {
+                "cpu_percent": DC.metric(4.2, "%"),
+                "memory_percent": DC.metric(31.5, "%"),
+                "uptime_s": DC.metric(
+                    round(time.time() - self.sim.started_at, 1), "s"),
+            },
+            "fault_candidates": [], "managed_fault_codes": [],
+            "detail": {"platform": "simulated", "state": self.sim.state},
+            "capabilities": ["host_metrics"],
+        }
+
+
 class SimulatedRuntime:
     """In-memory fake runtime bound to a Device row (mode='simulated')."""
 
@@ -234,6 +268,73 @@ class SimulatedRuntime:
         self.director = ExperienceDirector(
             self._sim_subs, _SimEventSink(self),
             device_id=getattr(device, "id", "sim-device"))
+        # SHDE — real engine + real ESP32 provider over a simulated
+        # client; collected lazily at read time (no background thread).
+        from runtime.health.engine import HealthEngine
+        from runtime.health.store import HealthStore
+        from runtime.health.providers.esp32 import (Esp32Provider,
+                                                    SimEsp32Client)
+        self._esp32_client = SimEsp32Client()
+        self.health_engine = HealthEngine(
+            store=HealthStore(":memory:"), auto_thread=False,
+            events_log=_SimEventSink(self),
+            config={"interval_s": 2, "stale_after_s": 10,
+                    "confirm_collections": 2})
+        self.health_engine.register(Esp32Provider(
+            self._esp32_client, device_id="sim-esp32"))
+        self.health_engine.register(_SimHost(self))
+        self._last_health_collect = 0.0
+        self.health_engine.collect_now()
+
+    # -- helpers -----------------------------------------------------------
+
+    def _health_refresh(self):
+        """Collect at most every 2s — sim cadence, deterministic."""
+        if time.time() - self._last_health_collect >= 2:
+            self._last_health_collect = time.time()
+            self.health_engine.collect_now()
+
+    def health_system(self):
+        self._health_refresh()
+        return ok(dict(self.health_engine.overview(), simulated=True))
+
+    def health_subsystems(self):
+        self._health_refresh()
+        return ok({"subsystems": [self.health_engine.record(s)
+                                  for s in self.health_engine._providers],
+                   "simulated": True})
+
+    def health_subsystem(self, sub_id):
+        self._health_refresh()
+        rec = self.health_engine.record(sub_id)
+        return ok({"subsystem": rec, "simulated": True}) \
+            if rec else err("not_found", f"unknown subsystem {sub_id}")
+
+    def health_events(self, limit=100, **kw):
+        self._health_refresh()
+        return ok({"events": self.health_engine.events(limit=limit, **kw),
+                   "simulated": True})
+
+    def health_faults(self, lifecycle=None):
+        self._health_refresh()
+        return ok({"faults": self.health_engine.faults(
+            lifecycle=lifecycle.split(",") if lifecycle else None),
+            "simulated": True})
+
+    def health_metrics(self, sub_id, metric, since=None, limit=200):
+        self._health_refresh()
+        return ok({"subsystem_id": sub_id, "metric": metric,
+                   "points": self.health_engine.metrics(
+                       sub_id, metric, since, limit),
+                   "simulated": True})
+
+    def health_snapshot(self):
+        self._health_refresh()
+        return ok(dict(self.health_engine.snapshot(runtime_info={
+            "runtime": "Magic Mirror Runtime",
+            "version": C.VERSION,
+            "device_id": getattr(self.device, "id", "sim-device"),
+            "state": self.state}), simulated=True))
 
     # -- helpers -----------------------------------------------------------
 

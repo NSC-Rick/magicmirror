@@ -63,6 +63,21 @@ class RuntimeContext:
         self.director = ExperienceDirector(
             build_subsystems(self), self.events,
             device_id=config.device_id)
+        # System Health & Diagnostics Engine — runtime-owned collection;
+        # persists fault journal + metrics to SQLite under media_dir and
+        # keeps monitoring with Studio closed.
+        hcfg = dict(getattr(config, "health", {}) or {})
+        if hcfg.get("db_path") is None:
+            hcfg["db_path"] = str(Path(config.media_dir) / "health.db")
+        config.health = hcfg
+        if hcfg.get("enabled", True):
+            from .health import create_health_engine
+            self.health = create_health_engine(
+                self,
+                auto_thread=hcfg.pop("auto_thread", True),
+                now=hcfg.pop("now", None))
+        else:
+            self.health = None
 
         self.active_character = None
         self.experiences = {}

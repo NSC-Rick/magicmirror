@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}Diagnostic Console — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div><h2>Diagnostic Event Console</h2>
+    <div class="desc">Structured diagnostic journal — not a remote
+      terminal <span id="srcBadge"></span></div></div>
+  <div class="btn-row">
+    <select id="devSel" onchange="pickDev()">
+      {% for d in devices %}
+      <option value="{{ d.id }}" {{ 'selected' if device and d.id == device.id }}>
+        {{ d.name }} — {{ 'live' if d.mode == 'live' else 'simulated' }}</option>
+      {% endfor %}
+    </select>
+    <a class="btn" href="/health/?device_id={{ device.id if device }}">← Health Center</a>
+    <button class="btn" id="pauseBtn" onclick="togglePause()">Pause</button>
+    <button class="btn" onclick="refresh()">Refresh</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="btn-row" style="gap:14px;align-items:end">
+    <div><label>Subsystem</label><input id="f_sub" type="text" placeholder="esp32:…" style="width:150px"></div>
+    <div><label>Device</label><input id="f_dev" type="text" placeholder="device id" style="width:130px"></div>
+    <div><label>Severity</label><select id="f_sev" style="width:110px"><option value="">all</option>
+      {% for s in severities %}<option>{{ s }}</option>{% endfor %}</select></div>
+    <div><label>Event type</label><select id="f_type" style="width:190px"><option value="">all</option>
+      {% for t in event_types %}<option>{{ t }}</option>{% endfor %}</select></div>
+    <div><label>Since (epoch s)</label><input id="f_since" type="number" style="width:130px"></div>
+    <button class="btn sm primary" onclick="refresh()">Apply</button>
+    <span class="dim" id="count"></span>
+  </div>
+</div>
+
+<div class="card mt">
+  <table class="tbl"><thead><tr>
+    <th>Time</th><th>Type</th><th>Severity</th><th>Subsystem</th>
+    <th>Device</th><th>Message</th><th>Fault</th><th>Corr</th>
+  </tr></thead><tbody id="evBody">
+    <tr><td colspan="8" class="dim">connecting…</td></tr>
+  </tbody></table>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+let paused = false;
+function pickDev() { location.search = '?device_id=' + devSel.value; }
+function togglePause() {
+  paused = !paused;
+  pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+}
+function fmtTs(ts) { return ts ? new Date(ts*1000).toLocaleString() : '—'; }
+async function refresh() {
+  if (paused) return;
+  const q = new URLSearchParams({device_id: devSel.value, limit: 200});
+  if (f_sub.value) q.set('subsystem', f_sub.value);
+  if (f_dev.value) q.set('device', f_dev.value);
+  if (f_sev.value) q.set('severity', f_sev.value);
+  if (f_type.value) q.set('type', f_type.value);
+  if (f_since.value) q.set('since', f_since.value);
+  let r;
+  try { r = await api('/health/api/events?' + q); }
+  catch (e) { evBody.innerHTML = '<tr><td colspan="8" class="err">' +
+    e.message + '</td></tr>'; return; }
+  const list = r.events || [];
+  count.textContent = list.length + ' events';
+  srcBadge.innerHTML = r.simulated || (devSel.options[devSel.selectedIndex] &&
+    devSel.options[devSel.selectedIndex].text.includes('simulated'))
+    ? '<span class="badge warn">simulated</span>' : '';
+  evBody.innerHTML = list.map(x => `<tr>
+    <td class="dim mono">${fmtTs(x.ts)}</td>
+    <td>${x.event_type}</td>
+    <td><span class="badge ${x.severity==='error'?'err':x.severity==='warning'?'warn':''}">${x.severity}</span></td>
+    <td class="mono">${x.subsystem_id||'—'}</td>
+    <td class="mono dim">${x.device_id||'—'}</td>
+    <td>${x.message||''}${x.details && Object.keys(x.details).length ?
+      ' <span class="dim">'+JSON.stringify(x.details)+'</span>' : ''}</td>
+    <td class="mono dim">${x.fault_code||'—'}</td>
+    <td class="mono dim">${x.correlation_id||'—'}</td>
+  </tr>`).join('') ||
+    '<tr><td colspan="8" class="dim">no matching events</td></tr>';
+}
+refresh(); setInterval(refresh, 4000);
+</script>
+{% endblock %}

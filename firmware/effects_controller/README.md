@@ -26,8 +26,13 @@ using the example secrets — no real credentials are needed or committed.
 ## Contract endpoints (`/api/v1/...`)
 
 `identity`, `capabilities`, `status`, `diagnostics`, `config` (GET/POST),
-`state`, `effects/play`, `effects/stop`, `alloff`, `test`, `restart`.
+`state`, `effects/play`, `effects/stop`, `alloff`, `test`, `restart`,
+`sensors` (v0.6 — extensible per-sensor records:
+configured/commissioned/reading/unit/valid/last_transition).
 Bearer auth via `API_TOKEN`. `accepted` ≠ executed — poll `/state`.
+v0.6 additive fields: `mac` + `boot_count` in `identity`, `mac`,
+`boot_count`, `last_cmd_ms` in `status` — no breaking changes;
+older SHDE versions treat missing fields as unsupported.
 
 ## Safety
 

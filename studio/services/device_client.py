@@ -285,3 +285,35 @@ class RuntimeClient:
         return self._request("POST", "/audio/test",
                              json={"bus": bus, "asset_id": asset_id,
                                    "path": path, "duration_s": duration_s})
+
+    # -- System Health & Diagnostics (SHDE) ---------------------------------
+
+    def health_system(self):
+        return self._request("GET", "/health/system")
+
+    def health_subsystems(self):
+        return self._request("GET", "/health/subsystems")
+
+    def health_subsystem(self, sub_id):
+        from urllib.parse import quote
+        return self._request("GET", f"/health/subsystems/{quote(sub_id)}")
+
+    def health_events(self, limit=100, **filters):
+        q = f"?limit={limit}"
+        for k in ("subsystem", "device", "severity", "type", "since"):
+            if filters.get(k):
+                q += f"&{k}={filters[k]}"
+        return self._request("GET", f"/health/events{q}")
+
+    def health_faults(self, lifecycle=None):
+        q = f"?lifecycle={lifecycle}" if lifecycle else ""
+        return self._request("GET", f"/health/faults{q}")
+
+    def health_metrics(self, sub_id, metric, since=None, limit=200):
+        from urllib.parse import quote
+        q = f"?limit={limit}" + (f"&since={since}" if since else "")
+        return self._request(
+            "GET", f"/health/metrics/{quote(sub_id)}/{quote(metric)}{q}")
+
+    def health_snapshot(self):
+        return self._request("GET", "/health/snapshot")

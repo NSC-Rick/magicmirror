@@ -1,0 +1,118 @@
+# Magic Mirror — structured capability contract (v0.6.0)
+# Machine-readable summary for tooling/MERLIN ingestion. Authored to
+# match implementation — update alongside code changes.
+release: "0.6.0"
+domain: system_health
+
+contract:
+  source: shared/diagnostics_contract.py
+  version: "1.0"
+  health_classes: [HEALTHY, DEGRADED, FAULTED, OFFLINE, MAINTENANCE,
+                   UNKNOWN]
+  severity_order: [FAULTED, OFFLINE, DEGRADED, MAINTENANCE, UNKNOWN,
+                   HEALTHY]
+  integration_status: [uncommissioned, commissioning, commissioned,
+                       incompatible, decommissioned]
+  data_source: [live, simulated, unavailable]
+  fault_lifecycle: [detected, confirmed, active, recovered, historical]
+  event_types: [device_connected, device_disconnected,
+                device_recovered, communication_timeout,
+                firmware_incompatible, controller_restart,
+                invalid_sensor_reading, sensor_recovery,
+                configuration_error, lighting_command_failure]
+  fault_codes: [device_unreachable, communication_timeout,
+                firmware_incompatible, controller_restart,
+                invalid_sensor_reading, configuration_error,
+                lighting_command_failure, provider_error]
+
+engine:
+  owner: runtime            # collects/assesses/persists w/o Studio
+  module: runtime/health/
+  scheduler: threaded, non-blocking; independent of Studio/cloud
+  config:
+    health.enabled: true
+    health.interval_s: 10
+    health.timeout_s: 4
+    health.stale_after_s: 45        # telemetry older = stale
+    health.confirm_collections: 2   # failures before OFFLINE+fault
+    health.db_path: <media_dir>/health.db
+    health.event_limit: 5000
+    health.metrics_retention_s: 604800
+  escalation: 1st failure -> DEGRADED; >=confirm -> OFFLINE+fault
+  dedup: fault upsert (occurrences/first_seen/last_seen);
+         events emitted only on transitions & real observations
+  stale_policy: last-known metrics kept, each flagged stale; no
+    fabricated values; uncommissioned/unsupported never shown healthy
+
+providers:
+  esp32:
+    id_pattern: "esp32:<device_id>"    # multi-controller
+    live_transport: esp32.transport=http + esp32_devices registry
+    sim_client: SimEsp32Client (offline/restart injection for tests)
+    metrics: [wifi_rssi_dbm, free_heap_bytes, uptime_s, latency_ms]
+    detail: identity{firmware,api_version,mac,boot_count,ip},
+            connectivity{rssi,latency,failures,losses,recoveries,
+            last_loss,last_recovery}, resources{heap,uptime,
+            reset_reason}, sensors[], lighting{zones,last_command,
+            commanded vs verified distinction}
+    old_firmware: unsupported endpoints -> capability absent, not fault
+  runtime_host:
+    id: runtime_host
+    reuses: runtime/diagnostics.py (cpu, mem, temp, storage, uptime)
+
+persistence:
+  kind: sqlite
+  path: <media_dir>/health.db
+  tables: [events, faults, metrics]
+  survives: runtime restarts (EventManager ring does not)
+  rationale: fault lifecycle + metric history must outlive process
+
+runtime_api:
+  auth: bearer (existing)
+  endpoints:
+    GET /api/v1/health/system
+    GET /api/v1/health/subsystems
+    GET /api/v1/health/subsystems/{id}
+    GET /api/v1/health/events?limit=&subsystem=&device=&severity=
+        &type=&since=
+    GET /api/v1/health/faults?lifecycle=
+    GET /api/v1/health/metrics/{sub}/{metric}?since=&limit=
+    GET /api/v1/health/snapshot    # redacted, contract-v1.0 document
+
+firmware:
+  additive_only: true
+  changes:
+    - identity: +mac, +boot_count
+    - status: +mac, +boot_count, +last_cmd_ms
+    - config echo: +sensors
+    - new endpoint: GET /api/v1/sensors (extensible sensor records)
+  flash_required_for: [sensors detail, boot_count, mac, last_cmd_ms]
+  graceful_without: sensors reported "unsupported by firmware"
+
+studio:
+  surface: Health Center (nav: System Health)
+  pages: ["/health/ overview cards + placeholders + MERLIN info",
+          "/health/esp32/<sub> live ESP32 detail",
+          "/health/events diagnostic console (filter/pause)",
+          "/health/snapshot JSON download"]
+  placeholders: [pi_runtime(host covered), presence_sensors,
+                 lighting, media_engine, audio_engine,
+                 experience_director, network, asset_store,
+                 external_apis]   # pending-integration cards, honest
+  device_mgr: unchanged — commissioning stays there; Health Center
+    links contextually, no duplicated config surface
+  simulated: SimulatedRuntime embeds real engine; labeled simulated
+
+merlin:
+  status: informational placeholder only
+  planned: [conversational health reports, fault analysis,
+            historical interpretation, guided troubleshooting,
+            maintenance recommendations, technology scouting,
+            upgrade/compatibility assessment, backlog advice]
+  ingestion_surface: /api/v1/health/snapshot (redacted, versioned)
+
+out_of_scope_v0_6:
+  - MERLIN AI implementation
+  - autonomous remediation
+  - remote shell
+  - diagnostic integration of every runtime subsystem

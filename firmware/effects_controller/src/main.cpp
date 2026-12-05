@@ -53,6 +53,10 @@ static uint8_t globalBri = 25;             // conservative initial ceiling
 static String lastCommand = "none";
 static uint32_t commErrors = 0, fxErrors = 0;
 static const char* RESET = "unknown";
+static uint32_t bootCount = 0;           // persisted across restarts
+static uint8_t sensorCount = 0;
+struct SensorCfg { String id; String type; String iface; };
+static SensorCfg sensors[8];
 
 // ---------------------------------------------------------------- utils
 static bool authed() {
@@ -156,7 +160,8 @@ static void runEffects() {
 static void apiIdentity() {
   JsonDocument d; d["device_id"] = DEVICE_ID; d["name"] = DEVICE_NAME;
   d["firmware"] = FIRMWARE_VERSION; d["api_version"] = API_VERSION;
-  d["hardware"] = "esp32-wroom-32"; sendOk(d);
+  d["hardware"] = "esp32-wroom-32"; d["mac"] = WiFi.macAddress();
+  d["ip"] = WiFi.localIP().toString(); sendOk(d);
 }
 static void apiCapabilities() {
   JsonDocument d; d["api_version"] = API_VERSION;
@@ -167,7 +172,7 @@ static void apiCapabilities() {
   JsonArray ops = d["ops"].to<JsonArray>();
   for (auto s : {"identity","capabilities","status","diagnostics","config",
                  "state","effects/play","effects/stop","alloff","test",
-                 "restart"}) ops.add(s);
+                 "restart","sensors"}) ops.add(s);
   // honestly advertised hardware surface — FastLED pins are compile-time
   JsonArray pins = d["pins"].to<JsonArray>();
   for (auto p : OUTPUT_PINS_ARR) pins.add(p);
@@ -192,14 +197,32 @@ static void apiStatus() {
   d["wifi"]["ip"] = WiFi.localIP().toString();
   d["heap_free"] = ESP.getFreeHeap(); d["heap_min"] = ESP.getMinFreeHeap();
   d["active_effects"] = activeCount; d["all_off"] = allOffLatched;
-  d["config_revision"] = configRev; sendOk(d);
+  d["config_revision"] = configRev; d["boot_count"] = bootCount;
+  sendOk(d);
 }
 static void apiDiagnostics() {
   JsonDocument d; d["firmware"] = FIRMWARE_VERSION;
   d["api_version"] = API_VERSION; d["uptime_s"] = (millis()-bootMs)/1000;
   d["reset_reason"] = RESET; d["last_command"] = lastCommand;
+  d["last_cmd_ms"] = lastCmdMs; d["boot_count"] = bootCount;
   d["comm_errors"] = commErrors; d["effect_errors"] = fxErrors;
   d["est_led_current_ma"] = "estimated"; d["config_revision"] = configRev;
+  sendOk(d);
+}
+static void apiSensors() {
+  // Extensible sensor surface — drivers may report readings here. Until
+  // wired, each configured sensor is listed with commissioned=false and
+  // reading=null so diagnostics never invent measurements.
+  JsonDocument d; d["firmware"] = FIRMWARE_VERSION;
+  JsonArray arr = d["sensors"].to<JsonArray>();
+  for (int i = 0; i < sensorCount; i++) {
+    JsonObject s = arr.add<JsonObject>();
+    s["id"] = sensors[i].id; s["type"] = sensors[i].type;
+    s["interface"] = sensors[i].iface;
+    s["configured"] = true; s["commissioned"] = false;
+    s["reading"] = nullptr; s["unit"] = nullptr; s["valid"] = false;
+    s["invalid_count"] = 0;
+  }
   sendOk(d);
 }
 static void apiGetConfig() {
@@ -213,6 +236,12 @@ static void apiGetConfig() {
     o["color_order"] = outputs[i].colorOrder;
     o["reversed"] = outputs[i].reversed;
     o["max_brightness"] = outputs[i].maxBri;
+  }
+  JsonArray sarr = d["sensors"].to<JsonArray>();
+  for (int i = 0; i < sensorCount; i++) {
+    JsonObject s = sarr.add<JsonObject>();
+    s["id"] = sensors[i].id; s["type"] = sensors[i].type;
+    s["interface"] = sensors[i].iface;
   }
   sendOk(d);
 }
@@ -244,6 +273,25 @@ static void apiApplyConfig() {
       return;
     }
     n++;
+  }
+  // optional sensors[] — additive; older clients simply omit it.
+  JsonArray sarr = body["sensors"].as<JsonArray>();
+  if (!sarr.isNull()) {
+    if (sarr.size() > 8) {
+      sendErr("validation_error", "sensors array too large (<=8)");
+      return; }
+    sensorCount = 0;
+    for (JsonObject so : sarr) {
+      const char* st = so["type"] | "";
+      if (strcmp(st, "pir") && strcmp(st, "tof") &&
+          strcmp(st, "digital") && strcmp(st, "analog")) {
+        sendErr("validation_error",
+                "sensor type must be pir|tof|digital|analog"); return; }
+      sensors[sensorCount].id = so["id"] | "s";
+      sensors[sensorCount].type = st;
+      sensors[sensorCount].iface = so["interface"] | "";
+      sensorCount++;
+    }
   }
   allOff();                                     // dark before reconfigure
   for (int i = 0; i < n; i++) outputs[i] = next[i];
@@ -349,7 +397,10 @@ void setup() {
   Serial.begin(115200);
   RESET = "power_on";
   fill_solid(leds, MAX_PIXELS, CRGB::Black);
-  prefs.begin("mmfx", true); configRev = prefs.getUInt("rev", 0);
+  prefs.begin("mmfx", false);
+  configRev = prefs.getUInt("rev", 0);
+  bootCount = prefs.getUInt("boots", 0) + 1;   // persistent boot counter
+  prefs.putUInt("boots", bootCount);
   String saved = prefs.getString("cfg", ""); prefs.end();
   if (saved.length()) {                 // restore last valid config
     JsonDocument cfg;
@@ -371,6 +422,17 @@ void setup() {
         total += t.pixels; i++;
       }
       if (total <= MAX_PIXELS) outCount = i;
+      JsonArray sarr = cfg["sensors"].as<JsonArray>();   // restore sensors
+      if (!sarr.isNull()) {
+        sensorCount = 0;
+        for (JsonObject so : sarr) {
+          if (sensorCount >= 8) break;
+          sensors[sensorCount].id = so["id"] | "s";
+          sensors[sensorCount].type = so["type"] | "digital";
+          sensors[sensorCount].iface = so["interface"] | "";
+          sensorCount++;
+        }
+      }
     }
   }
   bindControllers();            // slots exist from boot — restore binds now
@@ -394,6 +456,7 @@ void setup() {
   server.on("/api/v1/effects/stop", HTTP_POST, apiStop);
   server.on("/api/v1/alloff", HTTP_POST, apiAllOff);
   server.on("/api/v1/test", HTTP_POST, apiTest);
+  server.on("/api/v1/sensors", HTTP_GET, apiSensors);
   server.on("/api/v1/restart", HTTP_POST, apiRestart);
   server.onNotFound(notFound);
   server.begin();
