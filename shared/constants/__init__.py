@@ -556,7 +556,7 @@ RENDERING_MODES = [
 APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 
 # ---------------------------------------------------------------------------

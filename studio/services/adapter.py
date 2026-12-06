@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from flask import current_app
 
+from ..extensions import db
 from .device_client import RuntimeClient
 from .simulator import SimulatedRuntime
 
@@ -42,10 +43,42 @@ def drop_simulator(device_id):
 
 
 def default_device():
-    """Return the first device marked usable, preferring live mirrors."""
+    """Return the default Runtime device for runtime operations.
+
+    Restricted to ``device_type == "runtime"`` — an alphabetically first
+    ESP32 controller must never win runtime traffic. Prefers live
+    runtimes; falls back to simulated ones (blank/NULL device_type is
+    treated as "runtime" for legacy rows)."""
     from ..models import Device
 
-    live = Device.query.filter_by(mode="live").order_by(Device.name).first()
+    runtime_type = db.func.coalesce(Device.device_type, "runtime")
+    live = (Device.query.filter_by(mode="live")
+            .filter(runtime_type == "runtime")
+            .order_by(Device.name).first())
     if live:
         return live
-    return Device.query.order_by(Device.name).first()
+    return (Device.query.filter(runtime_type == "runtime")
+            .order_by(Device.name).first())
+
+
+def resolve_runtime_device(device_id=None):
+    """Pick a runtime-capable device.
+
+    Returns ``(device, None)`` or ``(None, (code, message))``.
+    An explicitly requested non-runtime device is rejected — runtime
+    operations must never land on an ESP32 lighting controller."""
+    from ..models import Device
+
+    if device_id:
+        d = db.session.get(Device, device_id)
+        if not d:
+            return None, ("not_found", "device not found")
+        if (d.device_type or "runtime") != "runtime":
+            return None, ("unsupported_device",
+                          f"'{d.name}' is a {d.device_type} controller — "
+                          f"select a runtime device for this operation")
+        return d, None
+    d = default_device()
+    if not d:
+        return None, ("not_found", "no runtime device registered")
+    return d, None

@@ -6,7 +6,8 @@ from flask import Blueprint, jsonify, render_template, request
 from ..extensions import db
 from ..models import (Device, Experience, ExperienceStep, MediaAsset,
                       LightingPreset)
-from ..services.adapter import get_adapter, default_device
+from ..services.adapter import (
+    get_adapter, default_device, resolve_runtime_device)
 from ..services.device_client import DeviceError
 from ..services.events import log_event
 from ..services.rehearsal import manager as rehearsal_manager
@@ -64,8 +65,24 @@ def _resolvers():
         if base in ("audio", "voice"):
             return True       # simulated adapter always present
         return False
+    def cue_duration(cue):
+        """Known seconds for a cue (asset duration or sim_duration_ms);
+        None when indeterminate (loops, event-driven)."""
+        p = cue.get("params") or {}
+        if p.get("loop") or str(cue.get("type", "")).endswith("loop"):
+            return None
+        if p.get("sim_duration_ms"):
+            return p["sim_duration_ms"] / 1000.0
+        if p.get("duration_s"):
+            return float(p["duration_s"])
+        aid = p.get("asset_id")
+        if aid:
+            a = db.session.get(MediaAsset, aid)
+            if a and a.duration_sec:
+                return float(a.duration_sec)
+        return None
     return {"asset": asset_exists, "effect": effect_exists,
-            "capability": capability_available}
+            "capability": capability_available, "duration": cue_duration}
 
 
 def validate_experience(exp):
@@ -125,7 +142,10 @@ def detail_page(exp_id):
     devices = Device.query.all()
     if (exp.kind or "sequence") == "directed":
         from shared.experience_contract import (
-            ALL_CUE_TYPES, EVENT_TYPES, EXPERIENCE_STAGES, TRIGGER_TYPES)
+            ALL_CUE_TYPES, COMPLETION_META, CUE_ACTION_META, EVENT_TYPES,
+            EXPERIENCE_STAGES, TRIGGER_META, TRIGGER_TYPES)
+        from ..models import (AudioPreset, Character, LightingScene,
+                              LightingZone)
         res = validate_definition(_compiled_definition(exp),
                                   resolve=_resolvers())
         effects = sorted(C.LIGHTING_EFFECTS) if isinstance(
@@ -136,12 +156,29 @@ def detail_page(exp_id):
             "experience_lab.html", experience=exp, assets=assets,
             devices=devices, defn=exp.definition_dict,
             cue_types=sorted(ALL_CUE_TYPES),
+            action_meta=CUE_ACTION_META, trigger_meta=TRIGGER_META,
+            completion_meta=COMPLETION_META,
             event_types=EVENT_TYPES, triggers=TRIGGER_TYPES,
             stages=EXPERIENCE_STAGES, effects=effects + presets,
             categories=C.MEDIA_CATEGORIES, errors=res["errors"],
             warnings=res["warnings"],
-            audio_buses=[b for b in C.AUDIO_BUSES
-                         if b != C.AUDIO_BUS_MASTER],
+            characters=[{"id": c.id, "name": c.name}
+                        for c in Character.query.order_by(
+                            Character.name).all()],
+            light_zones=[z.to_dict() for z in
+                         LightingZone.query.order_by(
+                             LightingZone.order_index).all()],
+            light_presets=[p.to_dict() for p in
+                           LightingPreset.query.order_by(
+                               LightingPreset.name).all()],
+            light_scenes=[sc.to_dict() for sc in
+                          LightingScene.query.order_by(
+                              LightingScene.name).all()],
+            audio_presets=[p.to_dict() for p in
+                           AudioPreset.query.order_by(
+                               AudioPreset.name).all()],
+            audio_buses=C.AUDIO_BUSES,
+            bus_labels=C.AUDIO_BUS_LABELS,
             audio_assets=[a.to_dict() for a in assets
                           if a.asset_type in ("audio", "sound_effect")],
             asset_dicts=[a.to_dict() for a in assets])
@@ -273,10 +310,10 @@ def api_deploy(exp_id):
     if problems:
         return jsonify(err(C.ERR_VALIDATION, "; ".join(problems))), 400
     p = request.get_json(force=True, silent=True) or {}
-    device = (db.session.get(Device, p["device_id"]) if p.get("device_id")
-              else default_device())
-    if not device:
-        return jsonify(err(C.ERR_NOT_FOUND, "no target device")), 404
+    device, sel_err = resolve_runtime_device(p.get("device_id"))
+    if sel_err:
+        code, msg = sel_err
+        return jsonify(err(code, msg)),             404 if code == "not_found" else 422
     try:
         result = get_adapter(device).deploy_experience(exp.to_dict())
     except DeviceError as e:
@@ -295,10 +332,10 @@ def api_execute(exp_id):
     if problems:
         return jsonify(err(C.ERR_VALIDATION, "; ".join(problems))), 400
     p = request.get_json(force=True, silent=True) or {}
-    device = (db.session.get(Device, p["device_id"]) if p.get("device_id")
-              else default_device())
-    if not device:
-        return jsonify(err(C.ERR_NOT_FOUND, "no target device")), 404
+    device, sel_err = resolve_runtime_device(p.get("device_id"))
+    if sel_err:
+        code, msg = sel_err
+        return jsonify(err(code, msg)),             404 if code == "not_found" else 422
     try:
         result = get_adapter(device).execute_experience(
             experience_id=exp.id, experience=exp.to_dict())
@@ -312,10 +349,10 @@ def api_execute(exp_id):
 @bp.route("/api/stop", methods=["POST"])
 def api_stop():
     p = request.get_json(force=True, silent=True) or {}
-    device = (db.session.get(Device, p["device_id"]) if p.get("device_id")
-              else default_device())
-    if not device:
-        return jsonify(err(C.ERR_NOT_FOUND, "no target device")), 404
+    device, sel_err = resolve_runtime_device(p.get("device_id"))
+    if sel_err:
+        code, msg = sel_err
+        return jsonify(err(code, msg)),             404 if code == "not_found" else 422
     try:
         result = get_adapter(device).stop_experience()
     except DeviceError as e:
@@ -390,8 +427,11 @@ def api_publish(exp_id):
     # deploy to target runtime if requested/possible
     p = request.get_json(force=True, silent=True) or {}
     deployed, sync = None, "pending"
-    device = (db.session.get(Device, p["device_id"]) if p.get("device_id")
-              else default_device())
+    device, sel_err = resolve_runtime_device(p.get("device_id"))
+    if sel_err:
+        code, msg = sel_err
+        return jsonify(err(code, msg)), \
+            404 if code == "not_found" else 422
     if device:
         try:
             r = get_adapter(device).deploy_definition(defn)
@@ -450,10 +490,10 @@ def api_launch(exp_id):
         return jsonify(err(C.ERR_VALIDATION,
                            "experience must be published first")), 400
     p = request.get_json(force=True, silent=True) or {}
-    device = (db.session.get(Device, p["device_id"]) if p.get("device_id")
-              else default_device())
-    if not device:
-        return jsonify(err(C.ERR_NOT_FOUND, "no target device")), 404
+    device, sel_err = resolve_runtime_device(p.get("device_id"))
+    if sel_err:
+        code, msg = sel_err
+        return jsonify(err(code, msg)),             404 if code == "not_found" else 422
     ad = get_adapter(device)
     try:
         r = ad.deploy_definition(exp.published_dict)
@@ -477,10 +517,10 @@ def api_launch(exp_id):
 def api_monitor():
     """Execution Monitor snapshot — runtime + director state."""
     p = request.args
-    device = (db.session.get(Device, p["device_id"]) if p.get("device_id")
-              else default_device())
-    if not device:
-        return jsonify(err(C.ERR_NOT_FOUND, "no target device")), 404
+    device, sel_err = resolve_runtime_device(p.get("device_id"))
+    if sel_err:
+        code, msg = sel_err
+        return jsonify(err(code, msg)),             404 if code == "not_found" else 422
     if (device.device_type or "runtime") != "runtime":
         return jsonify(err("unsupported_device",
                            "monitor requires a runtime device — "
@@ -506,10 +546,10 @@ def api_monitor_action(action):
     if action not in ("start", "abort", "depart", "estop", "event"):
         return jsonify(err(C.ERR_NOT_FOUND, "unknown action")), 404
     p = request.get_json(force=True, silent=True) or {}
-    device = (db.session.get(Device, p["device_id"]) if p.get("device_id")
-              else default_device())
-    if not device:
-        return jsonify(err(C.ERR_NOT_FOUND, "no target device")), 404
+    device, sel_err = resolve_runtime_device(p.get("device_id"))
+    if sel_err:
+        code, msg = sel_err
+        return jsonify(err(code, msg)),             404 if code == "not_found" else 422
     if (device.device_type or "runtime") != "runtime":
         return jsonify(err("unsupported_device",
                            "monitor requires a runtime device — "

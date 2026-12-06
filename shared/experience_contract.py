@@ -31,6 +31,90 @@ CUE_TYPES = {
 }
 ALL_CUE_TYPES = {f"{s}.{t}" for s, ts in CUE_TYPES.items() for t in ts}
 
+# ------------------------------------------------------------- action meta
+# Human-facing labels for the Studio cue-action picker — derived from
+# CUE_TYPES so the picker can never offer an unsupported action.
+CUE_ACTION_META = {
+    "media.play":           {"label": "Play specific video or image",
+                             "group": "Media"},
+    "media.play_loop":      {"label": "Play video or image (looping)",
+                             "group": "Media"},
+    "media.play_category":  {"label": "Play video by category",
+                             "group": "Media"},
+    "media.black":          {"label": "Show black frame",
+                             "group": "Media"},
+    "media.stop":           {"label": "Stop media playback",
+                             "group": "Media"},
+    "media.animation_state": {"label": "Set animation state",
+                              "group": "Media"},
+    "lighting.effect":      {"label": "Start lighting effect",
+                             "group": "Lighting"},
+    "lighting.zone":        {"label": "Set lighting zone scene",
+                             "group": "Lighting"},
+    "lighting.transition":  {"label": "Transition lighting",
+                             "group": "Lighting"},
+    "lighting.set":         {"label": "Set lighting brightness",
+                             "group": "Lighting"},
+    "lighting.fade":        {"label": "Fade lighting",
+                             "group": "Lighting"},
+    "lighting.off":         {"label": "Lights off",
+                             "group": "Lighting"},
+    "audio.play":           {"label": "Play audio asset",
+                             "group": "Audio"},
+    "audio.loop":           {"label": "Play audio asset (looping)",
+                             "group": "Audio"},
+    "audio.play_group":     {"label": "Play sound group",
+                             "group": "Audio"},
+    "audio.apply_preset":   {"label": "Apply audio preset",
+                             "group": "Audio"},
+    "audio.set_volume":     {"label": "Set bus volume",
+                             "group": "Audio"},
+    "audio.volume":         {"label": "Set bus volume",
+                             "group": "Audio"},
+    "audio.set_mute":       {"label": "Mute / unmute bus",
+                             "group": "Audio"},
+    "audio.fade":           {"label": "Fade audio",
+                             "group": "Audio"},
+    "audio.stop":           {"label": "Stop audio",
+                             "group": "Audio"},
+    "audio.stop_all":       {"label": "Stop all audio",
+                             "group": "Audio"},
+    "audio.pause":          {"label": "Pause audio",
+                             "group": "Audio"},
+    "audio.resume":         {"label": "Resume audio",
+                             "group": "Audio"},
+    "voice.dialogue":       {"label": "Character dialogue",
+                             "group": "Voice"},
+    "voice.listen":         {"label": "Listen for speech",
+                             "group": "Voice"},
+    "voice.think":          {"label": "Thinking state",
+                             "group": "Voice"},
+    "voice.speak":          {"label": "Speak response",
+                             "group": "Voice"},
+    "physical.effect":      {"label": "Physical effect",
+                             "group": "Physical"},
+    "physical.stop":        {"label": "Stop physical effect",
+                             "group": "Physical"},
+    "physical.reset":       {"label": "Reset physical effects",
+                             "group": "Physical"},
+    "control.wait_event":   {"label": "Wait for event",
+                             "group": "Experience control"},
+    "control.wait_cues":    {"label": "Wait for cues to finish",
+                             "group": "Experience control"},
+    "control.transition":   {"label": "Go to scene",
+                             "group": "Experience control"},
+    "control.branch":       {"label": "Conditional scene branch",
+                             "group": "Experience control"},
+    "control.random":       {"label": "Random scene choice",
+                             "group": "Experience control"},
+    "control.complete":     {"label": "End experience",
+                             "group": "Experience control"},
+}
+
+
+def cue_action_label(ctype):
+    return (CUE_ACTION_META.get(ctype) or {}).get("label") or ctype
+
 # ---------------------------------------------------------------- triggers
 TRIGGER_TYPES = [
     "immediate",       # fire on scene entry
@@ -42,6 +126,24 @@ TRIGGER_TYPES = [
     "manual",          # only via explicit operator action
     "timeout",         # fire at scene timeout
 ]
+
+# Human-facing trigger/completion labels for the visual cue editor.
+TRIGGER_META = {
+    "immediate":   {"label": "When the scene begins"},
+    "offset_ms":   {"label": "After a delay"},
+    "on_cue":      {"label": "After another cue completes"},
+    "on_event":    {"label": "When an event occurs"},
+    "on_condition": {"label": "When a condition is met"},
+    "scene_exit":  {"label": "As the scene exits"},
+    "manual":      {"label": "Manually (operator only)"},
+    "timeout":     {"label": "At scene timeout"},
+}
+COMPLETION_META = {
+    "ack":         {"label": "Continue once the action is accepted"},
+    "adapter":     {"label": "Wait until it actually finishes"},
+    "duration_ms": {"label": "Wait a fixed time"},
+    "event":       {"label": "Wait for an event"},
+}
 
 # ---------------------------------------------------------------- events
 # Normalized event types flowing into the Director. Sources tag themselves;
@@ -322,6 +424,94 @@ def validate_definition(defn, resolve=None):
             elif "event" not in tr and tr != s.get("transitions", [])[-1]:
                 warnings.append(f"{tp}: non-final transition without "
                                 f"condition/event is unreachable guard")
+
+    # -- choreography checks (Sprint 6.1): cycles, surface conflicts,
+    # required-cue completion, scene timeout vs known durations -------
+    for s in scenes:
+        sid = s.get("id")
+        cues = s.get("cues") or []
+        by_id = {c.get("id"): c for c in cues}
+
+        # circular on_cue dependencies (DFS over the dependency edges)
+        deps = {c.get("id"): (c.get("trigger") or {}).get("cue")
+                for c in cues
+                if (c.get("trigger") or {}).get("type") == "on_cue"}
+        WHITE, GREY, BLACK = 0, 1, 2
+        color = {}
+        def _visit(n):
+            color[n] = GREY
+            m = deps.get(n)
+            if m in deps:
+                if color.get(m) == GREY:
+                    return True
+                if color.get(m, WHITE) == WHITE and _visit(m):
+                    return True
+            color[n] = BLACK
+            return False
+        for n in deps:
+            if color.get(n, WHITE) == WHITE and _visit(n):
+                errors.append(f"scene {sid}: circular cue dependency "
+                              f"involving '{n}'")
+                break
+
+        # display-surface conflicts: cues that each exclusively own the
+        # display cannot be scheduled to overlap (director serializes,
+        # which would stall or starve a required cue).
+        disp = [c for c in cues if cue_resource(c) == "display"]
+        if len(disp) > 1:
+            def _tr_sig(c):
+                t = c.get("trigger") or {"type": "immediate"}
+                return (t.get("type", "immediate"), t.get("cue"),
+                        t.get("event"), t.get("offset_ms"))
+            sigs = {}
+            for c in disp:
+                sigs.setdefault(_tr_sig(c), []).append(c.get("id"))
+            for ids in sigs.values():
+                if len(ids) > 1:
+                    warnings.append(
+                        f"scene {sid}: cues {ids} request the playback "
+                        f"surface simultaneously — the runtime "
+                        f"serializes them; order with 'after another "
+                        f"cue completes' if a sequence is intended")
+            unordered = [c.get("id") for c in disp
+                         if deps.get(c.get("id")) is None
+                         and (c.get("trigger") or {}).get(
+                             "type", "immediate") in
+                         ("immediate", "offset_ms", "on_event",
+                          "on_condition")]
+            if len(unordered) > 1:
+                warnings.append(
+                    f"scene {sid}: multiple cues use the playback "
+                    f"surface without explicit ordering — they will "
+                    f"queue in dispatch order, not play together")
+
+        # required media cues that don't wait for real completion
+        for c in cues:
+            t = cue_type(c)
+            comp = (c.get("completion") or {}).get("type", "ack")
+            if c.get("required") and t in (
+                    "media.play", "media.play_loop",
+                    "media.play_category") and comp == "ack":
+                warnings.append(
+                    f"scene {sid} cue '{c.get('id')}': required "
+                    f"playback completes on acknowledgment, not when "
+                    f"the clip actually finishes")
+
+        # scene timeout vs known required durations
+        if s.get("timeout_s") and resolve.get("duration"):
+            est = 0.0
+            for c in cues:
+                if not c.get("required"):
+                    continue
+                d = resolve["duration"](c) or 0.0
+                if (c.get("trigger") or {}).get("type") == "on_cue":
+                    est += d                     # serial: adds up
+                else:
+                    est = max(est, d)            # parallel: longest
+            if est and s["timeout_s"] < est:
+                warnings.append(
+                    f"scene {sid}: timeout {s['timeout_s']}s may cut "
+                    f"off required playback (~{est:.0f}s)")
     caps_req = exp.get("capabilities_required") or []
     if resolve.get("capability"):
         for cap in caps_req:

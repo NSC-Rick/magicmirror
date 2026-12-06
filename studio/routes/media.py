@@ -9,7 +9,8 @@ from flask import (
 from ..extensions import db
 from ..models import Character, CharacterResponse, ExperienceStep, MediaAsset
 from ..services import media_inspect
-from ..services.adapter import get_adapter, default_device
+from ..services.adapter import (
+    get_adapter, default_device, resolve_runtime_device)
 from ..services.device_client import DeviceError
 from ..services.events import log_event
 from ..services.storage import get_storage, safe_filename, sha256_file
@@ -37,11 +38,15 @@ def _serialize(asset):
 
 @bp.route("/")
 def library_page():
+    from ..models import Device
     assets = MediaAsset.query.order_by(MediaAsset.uploaded_at.desc()).all()
     characters = Character.query.filter_by(status="active").all()
+    runtimes = [d for d in Device.query.order_by(Device.name).all()
+                if (d.device_type or "runtime") == "runtime"]
     return render_template(
         "media.html", assets=assets, characters=characters,
         categories=C.MEDIA_CATEGORIES, asset_types=C.ASSET_TYPES,
+        runtime_devices=runtimes,
     )
 
 
@@ -368,13 +373,9 @@ def api_transfer(asset_id):
     if not asset:
         return jsonify(err(C.ERR_NOT_FOUND, "asset not found")), 404
     p = request.get_json(force=True, silent=True) or {}
-    device = None
-    if p.get("device_id"):
-        from ..models import Device
-        device = db.session.get(Device, p["device_id"])
-    device = device or default_device()
-    if not device:
-        return jsonify(err(C.ERR_NOT_FOUND, "no target device")), 404
+    device, sel_err = resolve_runtime_device(p.get("device_id"))
+    if sel_err:
+        return jsonify(err(*sel_err)), 404 if sel_err[0] == "not_found" else 422
     path = get_storage().path_for(asset.storage_path)
     if not os.path.exists(path):
         return jsonify(err(C.ERR_ASSET_MISSING, "local file missing")), 410
@@ -391,12 +392,16 @@ def api_transfer(asset_id):
             "checksum_sha256": asset.checksum_sha256,
         })
     except DeviceError as e:
-        log_event("api_error", f"transfer failed: {e}", severity="error",
-                  device_id=device.id)
-        return jsonify(err(e.code, str(e))), 502
+        log_event("api_error",
+                  f"transfer to {device.name} failed: {e}",
+                  severity="error", device_id=device.id)
+        return jsonify(err(e.code,
+                           f"transfer to {device.name} failed: {e}")), 502
     log_event("checksum_verified", f"asset {asset.id} transferred to {device.name}",
               device_id=device.id, data={"asset_id": asset.id})
-    return jsonify(ok({"transferred": asset.id, "runtime": result.get("data", {})}))
+    return jsonify(ok({"transferred": asset.id,
+                       "device": {"id": device.id, "name": device.name},
+                       "runtime": result.get("data", {})}))
 
 
 @bp.route("/api/<asset_id>/play", methods=["POST"])
@@ -405,20 +410,19 @@ def api_play(asset_id):
     if not asset:
         return jsonify(err(C.ERR_NOT_FOUND, "asset not found")), 404
     p = request.get_json(force=True, silent=True) or {}
-    device = None
-    if p.get("device_id"):
-        from ..models import Device
-        device = db.session.get(Device, p["device_id"])
-    device = device or default_device()
-    if not device:
-        return jsonify(err(C.ERR_NOT_FOUND, "no target device")), 404
+    device, sel_err = resolve_runtime_device(p.get("device_id"))
+    if sel_err:
+        return jsonify(err(*sel_err)), 404 if sel_err[0] == "not_found" else 422
     try:
         result = get_adapter(device).play(
             asset_id=asset.id, loop=bool(p.get("loop", False)),
             media_type=asset.asset_type,
         )
     except DeviceError as e:
-        return jsonify(err(e.code, str(e))), 502
-    log_event("playback_started", f"remote play: {asset.name}",
+        return jsonify(err(e.code,
+                           f"play on {device.name} failed: {e}")), 502
+    log_event("playback_started", f"remote play on {device.name}: {asset.name}",
               device_id=device.id, data={"asset_id": asset.id})
-    return jsonify(ok({"played": asset.id, "runtime": result.get("data", {})}))
+    return jsonify(ok({"played": asset.id,
+                       "device": {"id": device.id, "name": device.name},
+                       "runtime": result.get("data", {})}))

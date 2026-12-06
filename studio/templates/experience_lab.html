@@ -1,31 +1,68 @@
 {% extends "base.html" %}
-{% block title %}{{ experience.name }} — Experience Lab{% endblock %}
+{% block title %}{{ experience.name }} — Experience Designer{% endblock %}
 {% block content %}
+<style>
+.cue-card{border:1px solid var(--border);border-radius:var(--radius);
+  padding:8px 12px;margin-bottom:8px;cursor:pointer;background:var(--bg-1)}
+.cue-card:hover{border-color:var(--cyan)}
+.cue-card .meta{font-size:12px;color:var(--text-dim)}
+.scene-row{border:1px solid var(--border);border-radius:var(--radius);
+  padding:8px 10px;margin-bottom:6px;cursor:pointer}
+.scene-row.sel{border-color:var(--cyan);background:var(--bg-2)}
+.tl-track{display:flex;align-items:center;gap:8px;margin:4px 0}
+.tl-label{width:110px;font-size:12px;color:var(--text-dim);text-align:right}
+.tl-lane{position:relative;flex:1;height:22px;background:var(--bg-1);
+  border-radius:4px}
+.tl-bar{position:absolute;top:3px;height:16px;border-radius:3px;
+  background:var(--cyan);opacity:.75;font-size:10px;overflow:hidden;
+  white-space:nowrap;padding:0 4px;line-height:16px;color:#000}
+.tl-bar.indet{background:var(--border);opacity:.6}
+.asset-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;
+  max-height:46vh;overflow-y:auto;margin-top:10px}
+.asset-tile{border:1px solid var(--border);border-radius:var(--radius);
+  padding:8px;cursor:pointer;font-size:12px}
+.asset-tile:hover,.asset-tile.sel{border-color:var(--cyan)}
+.asset-tile.unavail{opacity:.5}
+.asset-tile video,.asset-tile img{width:100%;border-radius:4px;
+  background:#000;aspect-ratio:16/9;object-fit:cover}
+.hdr-group{display:flex;gap:8px;align-items:center}
+.hdr-sep{border-left:1px solid var(--border);height:24px;margin:0 4px}
+</style>
+
 <div class="page-head flex-between">
   <div>
-    <h2>{{ experience.name }} <span class="badge info">directed</span>
+    <h2><input type="text" id="exp_name" value="{{ experience.name }}"
+        style="width:260px" onchange="saveMeta()">
       {% if experience.status == 'published' %}<span class="badge ok">published v{{ experience.version }}</span>
       {% elif experience.status == 'archived' %}<span class="badge danger">archived</span>
-      {% else %}<span class="badge">draft</span>{% endif %}</h2>
+      {% else %}<span class="badge">draft</span>{% endif %}
+      {% if experience.sync_state %}<span class="badge {{ 'ok' if experience.sync_state=='synced' else 'warn' }}">{{ experience.sync_state }}</span>{% endif %}
+    </h2>
     <div class="desc">
       <input type="text" id="exp_desc" value="{{ experience.description }}"
-        placeholder="Description…" style="width:300px">
-      <select id="exp_enabled">
+        placeholder="Description…" style="width:280px">
+      <select id="exp_char" onchange="saveMeta()"><option value="">— character —</option>
+        {% for c in characters %}<option value="{{ c.id }}"
+          {{ 'selected' if experience.character_id == c.id }}>{{ c.name }}</option>{% endfor %}
+      </select>
+      <select id="exp_enabled" onchange="saveMeta()">
         <option value="1" {{ 'selected' if experience.enabled }}>enabled</option>
         <option value="0" {{ 'selected' if not experience.enabled }}>disabled</option>
       </select>
-      <select id="exp_intensity">
+      <select id="exp_intensity" onchange="saveMeta()">
         {% for i in ['family','standard','intense'] %}
         <option value="{{ i }}" {{ 'selected' if experience.intensity==i }}>{{ i }}</option>
-        {% endfor %}
-      </select>
-      <button class="btn sm" onclick="saveMeta()">Save</button>
+        {% endfor %}</select>
       {% if errors %}<span class="badge err">{{ errors|length }} error(s)</span>
       {% else %}<span class="badge ok">valid</span>{% endif %}
-      {% if warnings %}<span class="badge">{{ warnings|length }} warning(s)</span>{% endif %}
+      {% if warnings %}<span class="badge warn">{{ warnings|length }} warning(s)</span>{% endif %}
     </div>
   </div>
-  <div class="btn-row">
+  <div class="hdr-group">
+    <button class="btn" onclick="save()">Save</button>
+    <button class="btn" onclick="validate()">Validate</button>
+    <button class="btn" onclick="rehearseScene()">Rehearse</button>
+    <span class="hdr-sep"></span>
     <button class="btn cyan" onclick="publish()">Publish</button>
     <button class="btn ok" onclick="launch()">Launch</button>
     <button class="btn" onclick="rollback()">Rollback</button>
@@ -41,90 +78,166 @@
 </div>
 {% endif %}
 
-<div class="grid cols-2">
+<div class="grid cols-3" style="grid-template-columns:280px 1fr 1fr">
+  <!-- ======================= scene navigator ======================= -->
   <div class="card">
     <h3>Scenes</h3>
     <div id="scenes"></div>
     <button class="btn sm primary mt" onclick="addScene()">+ Add Scene</button>
+    <div class="btn-row mt" id="sceneOps" style="display:none">
+      <button class="btn sm" onclick="mvScene(-1)">↑</button>
+      <button class="btn sm" onclick="mvScene(1)">↓</button>
+      <button class="btn sm" onclick="dupScene()">Duplicate</button>
+      <button class="btn sm danger" onclick="rmScene()">Delete</button>
+    </div>
+    <div class="dim" style="font-size:11px;margin-top:8px">
+      Reordering changes the list order only — scene links
+      (next / transitions) stay attached to each scene.</div>
   </div>
-  <div>
-    <div class="card" id="sceneEditor">
-      <h3 id="sceneTitle">Scene</h3>
+
+  <!-- ========================= scene editor ======================== -->
+  <div class="card" id="sceneEditor">
+    <div id="noScene" class="empty">Select a scene to edit it.</div>
+    <div id="sceneBody" style="display:none">
       <div class="form-row">
-        <div><label>Stage</label><select id="s_stage">
+        <div style="flex:2"><label>Scene name</label>
+          <input id="s_name" type="text" onchange="saveScene()"></div>
+        <div><label>Stage</label><select id="s_stage" onchange="saveScene()">
           {% for s in stages %}<option>{{ s }}</option>{% endfor %}</select></div>
-        <div><label>Completion</label><select id="s_completion">
-          <option>all_cues_done</option><option>manual</option></select></div>
-        <div><label>Next scene</label><select id="s_next"><option value="">—</option></select></div>
-        <div><label>Timeout (s)</label><input id="s_timeout" type="number" min="0"></div>
       </div>
       <div class="form-row">
-        <div><label>Timeout behavior</label><select id="s_tbehavior">
-          <option>abort</option><option>departure</option><option>next</option></select></div>
+        <div><label>When cues finish</label>
+          <select id="s_completion" onchange="saveScene()">
+            <option value="all_cues_done">Move on automatically</option>
+            <option value="manual">Wait for an event/operator</option></select></div>
+        <div><label>Then go to</label><select id="s_next" onchange="saveScene()">
+          <option value="">—</option></select></div>
+        <div><label>Max time (s)</label><input id="s_timeout" type="number"
+          min="0" onchange="saveScene()"></div>
+        <div><label>On timeout</label><select id="s_tbehavior" onchange="saveScene()">
+          <option value="abort">Abort safely</option>
+          <option value="departure">Go to departure</option>
+          <option value="next">Continue anyway</option></select></div>
       </div>
-      <h4>Cues</h4>
+      <div><label>Description</label>
+        <input id="s_desc" type="text" onchange="saveScene()"
+          placeholder="What happens in this scene…"></div>
+      <h4 class="mt">Cues</h4>
       <div id="cues"></div>
-      <div class="form-row mt">
-        <div><label>Type</label><select id="c_type">
-          {% for t in cue_types %}<option>{{ t }}</option>{% endfor %}</select></div>
-        <div><label>Trigger</label><select id="c_trigger" onchange="trigUI()">
-          {% for t in triggers %}<option>{{ t }}</option>{% endfor %}</select></div>
-        <div id="trigExtra"></div>
-      </div>
-      <div class="form-row" id="cueParams"></div>
-      <button class="btn sm primary" onclick="addCue()">+ Add Cue</button>
-      <h4 class="mt">Transitions</h4>
+      <button class="btn sm primary" onclick="newCue()">+ Add Cue</button>
+      <h4 class="mt">Event transitions</h4>
       <div id="transitions"></div>
       <div class="form-row mt">
-        <div><label>On event</label><select id="tr_event">
-          <option value="">—</option>
+        <div><label>When event</label><select id="tr_event">
+          <option value="">(otherwise)</option>
           {% for e in event_types %}<option>{{ e }}</option>{% endfor %}</select></div>
-        <div><label>To scene</label><select id="tr_to"></select></div>
+        <div><label>Go to</label><select id="tr_to"></select></div>
         <button class="btn sm" onclick="addTransition()">+ Add</button>
       </div>
-      <div class="btn-row mt">
-        <button class="btn sm primary" onclick="saveScene()">Save Scene</button>
-        <button class="btn sm" onclick="dupScene()">Duplicate</button>
-        <button class="btn sm danger" onclick="rmScene()">Delete Scene</button>
-      </div>
     </div>
+  </div>
+
+  <!-- ==================== choreography + rehearsal ================= -->
+  <div>
     <div class="card">
-      <h3>Choreography Preview <span class="dim">(read-only)</span></h3>
-      <div id="preview"></div>
+      <h3>Choreography <span class="dim">(estimated — not guaranteed)</span></h3>
+      <div id="preview"><div class="empty">Select a scene.</div></div>
+    </div>
+    <div class="card" id="rehearse">
+      <h3>Rehearsal <span class="badge info">simulated — no hardware</span></h3>
+      <div class="form-row">
+        <div><label>Start at</label><select id="r_scene">
+          <option value="">entry scene</option></select></div>
+        <div><label>Disable subsystems</label>
+          <select id="r_unavail" multiple size="3" style="min-width:140px">
+            <option>media</option><option>lighting</option><option>audio</option>
+            <option>voice</option><option>physical</option></select></div>
+        <button class="btn sm primary" onclick="rStart()">Start Rehearsal</button>
+      </div>
+      <div id="rPanel" style="display:none">
+        <div class="btn-row">
+          <button class="btn sm" onclick="rTick(500)">+0.5s</button>
+          <button class="btn sm" onclick="rTick(2000)">+2s</button>
+          <button class="btn sm" onclick="rTick(10000)">+10s</button>
+          <button class="btn sm" onclick="rPause()" id="rPauseBtn">Pause</button>
+          <select id="r_evt"><option value="">inject event…</option>
+            {% for e in event_types %}<option>{{ e }}</option>{% endfor %}</select>
+          <button class="btn sm cyan" onclick="rInject()">Inject</button>
+          <button class="btn sm danger" onclick="rAbort()">Abort</button>
+          <button class="btn sm" onclick="rStop()">Close</button>
+        </div>
+        <pre id="rState" class="mono dim" style="max-height:200px;overflow:auto"></pre>
+        <pre id="rLog" class="mono dim" style="max-height:200px;overflow:auto"></pre>
+      </div>
     </div>
   </div>
 </div>
 
-<div class="card" id="rehearse">
-  <h3>Rehearsal <span class="badge info">simulated — no hardware</span></h3>
+<!-- ==================== asset picker modal ========================= -->
+<div class="modal-back" id="assetModal"><div class="modal" style="width:760px">
+  <h3 id="am_title">Choose an asset</h3>
+  <div class="btn-row" style="gap:10px;align-items:end">
+    <div><label>Search</label><input id="am_q" type="text" oninput="renderAssets()" style="width:150px"></div>
+    <div><label>Character</label><select id="am_char" onchange="renderAssets()">
+      <option value="">any</option>
+      {% for c in characters %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
+    </select></div>
+    <div><label>Category</label><select id="am_cat" onchange="renderAssets()">
+      <option value="">any</option>
+      {% for c in categories %}<option>{{ c }}</option>{% endfor %}</select></div>
+    <div><label>Type</label><select id="am_type" onchange="renderAssets()">
+      <option value="">video+image</option><option value="video">video</option>
+      <option value="image">image</option><option value="audio">audio</option>
+      <option value="sound_effect">sound effect</option></select></div>
+    <div><label>Availability</label><select id="am_avail" onchange="renderAssets()">
+      <option value="">all</option><option value="ready">ready</option></select></div>
+  </div>
+  <div class="asset-grid" id="am_grid"></div>
+  <div class="btn-row mt">
+    <span class="dim" id="am_sel"></span>
+    <span style="flex:1"></span>
+    <button class="btn" onclick="amClose()">Cancel</button>
+    <button class="btn primary" onclick="amPick()">Use this asset</button>
+  </div>
+</div></div>
+
+<!-- ==================== cue editor modal =========================== -->
+<div class="modal-back" id="cueModal"><div class="modal" style="width:640px">
+  <h3 id="cm_title">Edit cue</h3>
   <div class="form-row">
-    <div><label>Start at scene</label><select id="r_scene"><option value="">entry</option></select></div>
-    <div><label>Disable subsystems</label><select id="r_unavail" multiple size="3" style="min-width:160px">
-      <option>media</option><option>lighting</option><option>audio</option>
-      <option>voice</option><option>physical</option></select></div>
-    <button class="btn sm primary" onclick="rStart()">Start Rehearsal</button>
+    <div style="flex:2"><label>Cue name</label><input id="ce_name" type="text"></div>
+    <div><label>Identifier</label><input id="ce_id" type="text" disabled class="mono"></div>
   </div>
-  <div id="rPanel" style="display:none">
-    <div class="btn-row">
-      <button class="btn sm" onclick="rTick(500)">+0.5s</button>
-      <button class="btn sm" onclick="rTick(2000)">+2s</button>
-      <button class="btn sm" onclick="rTick(10000)">+10s</button>
-      <button class="btn sm" onclick="rPause()" id="rPauseBtn">Pause</button>
-      <select id="r_evt"><option value="">inject event…</option>
-        <option>presence_detected</option><option>presence_confirmed</option>
-        <option>presence_lost</option><option>visitor_departing</option>
-        <option>motion_detected</option><option>manual_farewell</option>
-        <option>playback_completed</option><option>speech_completed</option>
-        <option>manual_override</option><option>manual_release</option>
-        <option>emergency_stop</option></select>
-      <button class="btn sm cyan" onclick="rInject()">Inject</button>
-      <button class="btn sm danger" onclick="rAbort()">Abort</button>
-      <button class="btn sm" onclick="rStop()">Close</button>
+  <div class="form-row">
+    <div style="flex:2"><label>Action</label><select id="ce_type" onchange="ceType()"></select></div>
+    <div><label>Required?</label><select id="ce_req">
+      <option value="0">Optional — skip on failure</option>
+      <option value="1">Required — must execute</option></select></div>
+  </div>
+  <div class="form-row">
+    <div style="flex:1"><label>Start</label><select id="ce_trig" onchange="ceTrig()"></select></div>
+    <div id="ce_trigextra"></div>
+    <div style="flex:1"><label>Completion</label><select id="ce_comp" onchange="ceComp()"></select></div>
+    <div id="ce_compextra"></div>
+  </div>
+  <div id="ce_params"></div>
+  <details class="mt"><summary class="dim">Advanced</summary>
+    <div class="form-row">
+      <div><label>Timeout (ms)</label><input id="ce_timeout" type="number" min="0"></div>
+      <div><label>On failure</label><select id="ce_onfail">
+        <option>continue</option><option>skip_scene</option><option>abort</option></select></div>
+      <div><label><input type="checkbox" id="ce_shared"> shares its resource</label></div>
+      <div><label>Retry count</label><input id="ce_retry" type="number" min="0" max="5"></div>
     </div>
-    <pre id="rState" class="mono dim" style="max-height:220px;overflow:auto"></pre>
-    <pre id="rLog" class="mono dim" style="max-height:220px;overflow:auto"></pre>
+    <label>Condition (JSON — optional)</label>
+    <input id="ce_cond" type="text" class="mono" placeholder='{"field":"presence","op":"eq","value":"present"}'>
+  </details>
+  <div class="btn-row mt">
+    <span id="ce_warn" class="dim"></span><span style="flex:1"></span>
+    <button class="btn" onclick="ceClose()">Cancel</button>
+    <button class="btn primary" onclick="ceSave()">Save Cue</button>
   </div>
-</div>
+</div></div>
 {% endblock %}
 
 {% block scripts %}
@@ -134,148 +247,541 @@ const ASSETS = {{ asset_dicts | tojson }};
 const EFFECTS = {{ effects | tojson }};
 const CATEGORIES = {{ categories | tojson }};
 const AUDIO_BUSES = {{ audio_buses | tojson }};
+const BUS_LABELS = {{ bus_labels | tojson }};
 const AUDIO_ASSETS = {{ audio_assets | tojson }};
+const ACTION_META = {{ action_meta | tojson }};
+const TRIGGER_META = {{ trigger_meta | tojson }};
+const COMPLETION_META = {{ completion_meta | tojson }};
+const EVENT_TYPES = {{ event_types | tojson }};
+const ZONES = {{ light_zones | tojson }};
+const L_PRESETS = {{ light_presets | tojson }};
+const L_SCENES = {{ light_scenes | tojson }};
+const A_PRESETS = {{ audio_presets | tojson }};
+const CHARACTERS = {{ characters | tojson }};
+const EXP_CHAR = {{ experience.character_id | tojson }};
 let defn = {{ defn | tojson }};
 let sel = null;
 
-function getScenes() { return defn.scenes || (defn.scenes = []); }
-function renderScenes() {
-  document.getElementById('scenes').innerHTML = getScenes().map((s,i) => `
-    <div class="card sm ${sel===i?'sel':''}" onclick="pick(${i})" style="cursor:pointer">
-      <b>${s.name||s.id}</b> <span class="badge">${s.stage||'—'}</span>
-      <span class="dim">${(s.cues||[]).length} cues</span>
+const $ = id => document.getElementById(id);
+const busLabel = b => BUS_LABELS[b] || b || '—';
+function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,
+  c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+
+// ------------------------------------------------------------ scenes
+function getScenes(){ return defn.scenes || (defn.scenes = []); }
+function renderScenes(){
+  $('scenes').innerHTML = getScenes().map((s,i)=>{
+    const cues=(s.cues||[]),est=estScene(s);
+    return `<div class="scene-row ${sel===i?'sel':''}" onclick="pick(${i})">
+      <b>${esc(s.name||s.id)}</b>
       ${defn.entry_scene===s.id?'<span class="badge ok">entry</span>':''}
-    </div>`).join('') || '<div class="empty">No scenes</div>';
+      <div class="meta"><span class="badge">${esc(s.stage||'—')}</span>
+      ${cues.length} cue${cues.length===1?'':'s'}
+      ${est!=null?` · ~${est.toFixed(0)}s`:' · duration varies'}
+      ${s.next?` · → ${esc(s.next)}`:''}</div></div>`;}).join('')
+    || '<div class="empty">No scenes yet.</div>';
   ['r_scene','s_next','tr_to'].forEach(id => {
-    const el=document.getElementById(id);
-    if(el) el.innerHTML='<option value="">—</option>'+
-      getScenes().map(s=>`<option value="${s.id}">${s.name||s.id}</option>`).join('');
-  });
+    const el=$(id); if(!el)return; const cur=el.value;
+    el.innerHTML=(id==='r_scene'?'<option value="">entry scene</option>':'<option value="">—</option>')
+      +getScenes().map(s=>`<option value="${s.id}">${esc(s.name||s.id)}</option>`).join('');
+    el.value=cur;});
+  $('sceneOps').style.display = sel===null ? 'none':'flex';
   renderPreview();
 }
 function pick(i){ sel=i; const s=getScenes()[i];
-  document.getElementById('sceneTitle').textContent='Scene: '+(s.name||s.id);
-  s_stage.value=s.stage||'dormant'; s_completion.value=s.completion||'all_cues_done';
-  s_next.value=s.next||''; s_timeout.value=s.timeout_s||''; s_tbehavior.value=s.timeout_behavior||'abort';
-  renderCues(); renderTransitions(); }
-function renderCues(){ const s=getScenes()[sel];
-  document.getElementById('cues').innerHTML='<table class="tbl"><tbody>'+
-    (s.cues||[]).map((c,i)=>`<tr>
-      <td class="mono dim">${c.id}</td><td><span class="badge cyan">${c.type}</span></td>
-      <td class="dim">${c.required?'<b>req</b>':''}</td>
-      <td class="dim mono">${(c.trigger||{}).type||'immediate'}${c.trigger&&c.trigger.offset_ms?' +'+c.trigger.offset_ms+'ms':''}${c.trigger&&c.trigger.event?' @'+c.trigger.event:''}${c.trigger&&c.trigger.cue?' after '+c.trigger.cue:''}</td>
-      <td class="dim mono">${JSON.stringify(c.params||{}).slice(0,60)}</td>
-      <td><div class="btn-row"><button class="btn sm" onclick="mvCue(${i},-1)">↑</button>
-      <button class="btn sm" onclick="mvCue(${i},1)">↓</button>
-      <button class="btn sm" onclick="dupCue(${i})">⧉</button>
-      <button class="btn sm danger" onclick="rmCue(${i})">×</button></div></td></tr>`).join('')+'</tbody></table>';}
-function renderTransitions(){ const s=getScenes()[sel];
-  document.getElementById('transitions').innerHTML=(s.transitions||[]).map((t,i)=>
-    `<div class="dim mono">${t.event?'@'+t.event:(t.condition?'if '+JSON.stringify(t.condition).slice(0,40):'(else)')} → ${t.to_scene}
-    <button class="btn sm danger" onclick="rmTr(${i})">×</button></div>`).join('');}
-function trigUI(){ const t=c_trigger.value; const el=document.getElementById('trigExtra');
-  if(t==='offset_ms') el.innerHTML='<label>offset ms</label><input id="tr_off" type="number" value="1000">';
-  else if(t==='on_event') el.innerHTML='<label>event</label><select id="tr_evt">'+{{ event_types|tojson }}.map(e=>`<option>${e}</option>`).join('')+'</select>';
-  else if(t==='on_cue'){const s=getScenes()[sel];el.innerHTML='<label>after cue</label><select id="tr_cue">'+(s.cues||[]).map(c=>`<option>${c.id}</option>`).join('')+'</select>';}
-  else el.innerHTML='';
-  renderCueParams();}
-function renderCueParams(){ const t=c_type.value; const el=document.getElementById('cueParams'); let h='';
-  if(t.startsWith('media.play')) h=`<div><label>asset (or category)</label><select id="p_asset"><option value="">—</option>${ASSETS.map(a=>`<option value="${a.id}">${a.name}</option>`).join('')}</select></div>
-    <div><label>category</label><select id="p_cat"><option value="">—</option>${CATEGORIES.map(c=>`<option>${c}</option>`).join('')}</select></div>`;
-  else if(t.startsWith('lighting.')) h=`<div><label>effect</label><select id="p_fx"><option value="">—</option>${EFFECTS.map(e=>`<option>${e}</option>`).join('')}</select></div>
-    <div><label>zone</label><input id="p_zone" value="perimeter"></div>
-    <div><label>color</label><input id="p_color" type="color" value="#dc2626"></div>`;
-  else if(t==='control.wait_event') h=`<div><label>event</label><select id="p_evt">${ {{ event_types|tojson }}.map(e=>`<option>${e}</option>`).join('')}</select></div>`;
-  else if(t==='control.transition'||t==='control.branch'||t==='control.random') h=`<div><label>to scene</label><select id="p_to">${getScenes().map(s=>`<option>${s.id}</option>`).join('')}</select></div>`;
-  else if(t.startsWith('audio.')) {
-    if(t==='audio.play'||t==='audio.loop'||t==='audio.play_group') h=`
-      <div><label>audio asset</label><select id="p_aasset"><option value="">—</option>${AUDIO_ASSETS.map(a=>`<option value="${a.id}">${a.name}</option>`).join('')}</select></div>
-      <div><label>clip name</label><input id="p_clip" placeholder="clip or group name"></div>
-      <div><label>bus</label><select id="p_bus">${AUDIO_BUSES.map(b=>`<option>${b}</option>`).join('')}</select></div>
-      <div><label>gain %</label><input id="p_gain" type="number" value="100" min="0" max="200"></div>
-      <div><label>fade in ms</label><input id="p_fadein" type="number" value="0"></div>
-      <div><label><input type="checkbox" id="p_dlg"> dialogue (ducks)</label></div>`;
-    else if(t==='audio.set_volume'||t==='audio.volume'||t==='audio.set_mute') h=`
-      <div><label>bus</label><select id="p_bus"><option>master</option>${AUDIO_BUSES.map(b=>`<option>${b}</option>`).join('')}</select></div>
-      <div><label>level %</label><input id="p_level" type="number" value="60" min="0" max="100"></div>
-      <div><label><input type="checkbox" id="p_muted"> muted</label></div>`;
-    else if(t==='audio.stop'||t==='audio.pause'||t==='audio.resume'||t==='audio.fade') h=`
-      <div><label>bus</label><select id="p_bus"><option value="">all</option>${AUDIO_BUSES.map(b=>`<option>${b}</option>`).join('')}</select></div>
-      <div><label>fade ms</label><input id="p_fms" type="number" value="0"></div>
-      <div><label>to %</label><input id="p_topct" type="number" value="0"></div>`;
-    else if(t==='audio.apply_preset') h=`<div><label>preset</label><input id="p_preset" placeholder="preset name"></div>`;
-  }
-  else if(t.startsWith('voice.')) h=`<div><label>clip/text</label><input id="p_clip" placeholder="clip name or text"></div>`;
-  h+='<div><label><input type="checkbox" id="p_req"> required</label></div><div><label>timeout ms</label><input id="p_to_ms" type="number"></div>';
-  el.innerHTML=h;}
-function addCue(){ if(sel===null){toast('select a scene','err');return;}
-  const s=getScenes()[sel]; const t=c_type.value;
-  const cue={id:'c'+Date.now().toString(36),type:t,params:{}};
-  const tr={type:c_trigger.value};
-  if(tr.type==='offset_ms')tr.offset_ms=parseInt(trigExtra.querySelector('#tr_off')?.value||0);
-  if(tr.type==='on_event')tr.event=document.getElementById('tr_evt')?.value;
-  if(tr.type==='on_cue')tr.cue=document.getElementById('tr_cue')?.value;
-  cue.trigger=tr;
-  if(t.startsWith('media.')){const a=p_asset?.value,cat=p_cat?.value;if(a)cue.params.asset_id=a;if(cat)cue.params.category=cat;cue.params.character_id={{experience.character_id|tojson}};}
-  if(t.startsWith('lighting.')){if(p_fx.value)cue.params.effect=p_fx.value;cue.params.zone=p_zone.value;cue.params.color=p_color.value;}
-  if(t==='control.wait_event')cue.params.event=p_evt.value;
-  if(t==='control.transition')cue.params.to_scene=p_to.value;
-  if(t==='control.branch')cue.params.then={to_scene:p_to.value},cue.params.condition={field:'presence',op:'eq',value:'present'};
-  if(t==='control.random')cue.params.options=[p_to.value];
-  if(t==='audio.play'||t==='audio.loop'||t==='audio.play_group'){
-    const a=document.getElementById('p_aasset');if(a&&a.value)cue.params.asset_id=a.value;
-    if(p_clip?.value)cue.params.clip=p_clip.value;
-    if(document.getElementById('p_bus'))cue.params.bus=p_bus.value;
-    if(document.getElementById('p_gain'))cue.params.gain=+p_gain.value;
-    if(document.getElementById('p_fadein'))cue.params.fade_in_ms=+p_fadein.value;
-    if(document.getElementById('p_dlg')?.checked)cue.params.dialogue=true;}
-  else if(t==='audio.set_volume'||t==='audio.volume'){cue.params.bus=p_bus.value;cue.params.level=+p_level.value;}
-  else if(t==='audio.set_mute'){cue.params.bus=p_bus.value;cue.params.muted=p_muted.checked;}
-  else if(t==='audio.stop'){if(p_bus.value)cue.params.bus=p_bus.value;if(+p_fms.value)cue.params.fade_out_ms=+p_fms.value;}
-  else if(t==='audio.pause'||t==='audio.resume'){if(p_bus.value)cue.params.bus=p_bus.value;}
-  else if(t==='audio.fade'){if(p_bus.value)cue.params.bus=p_bus.value;cue.params.to=+p_topct.value;cue.params.duration_ms=+p_fms.value||500;}
-  else if(t==='audio.apply_preset'){cue.params.preset=p_preset.value;}
-  else if(t.startsWith('voice.')&&p_clip?.value)cue.params.text=p_clip.value;
-  if(document.getElementById('p_req').checked)cue.required=true;
-  if(p_to_ms?.value)cue.timeout_ms=parseInt(p_to_ms.value);
-  s.cues=s.cues||[];s.cues.push(cue);save();}
-function mvCue(i,d){const s=getScenes()[sel];const j=i+d;if(j<0||j>=s.cues.length)return;[s.cues[i],s.cues[j]]=[s.cues[j],s.cues[i]];renderCues();}
-function dupCue(i){const s=getScenes()[sel];const c=JSON.parse(JSON.stringify(s.cues[i]));c.id+='_cp';s.cues.splice(i+1,0,c);renderCues();}
-function rmCue(i){getScenes()[sel].cues.splice(i,1);renderCues();}
-function addTransition(){if(sel===null)return;const s=getScenes()[sel];s.transitions=s.transitions||[];
-  if(tr_event.value)s.transitions.push({event:tr_event.value,to_scene:tr_to.value});else s.transitions.push({to_scene:tr_to.value});
-  renderTransitions();}
+  $('noScene').style.display='none'; $('sceneBody').style.display='block';
+  s_name.value=s.name||''; s_stage.value=s.stage||'engagement';
+  s_completion.value=s.completion||'all_cues_done';
+  s_next.value=s.next||''; s_timeout.value=s.timeout_s||'';
+  s_tbehavior.value=s.timeout_behavior||'abort';
+  s_desc.value=s.description||'';
+  renderCues(); renderTransitions(); renderPreview(); }
+function addScene(){
+  const id='scene_'+(Date.now().toString(36));
+  getScenes().push({id,name:'New scene',stage:'engagement',
+    completion:'all_cues_done',cues:[],transitions:[]});
+  if(!defn.entry_scene)defn.entry_scene=id;
+  pick(getScenes().length-1); renderScenes(); }
+function mvScene(d){ if(sel===null)return; const arr=getScenes(),j=sel+d;
+  if(j<0||j>=arr.length)return; [arr[sel],arr[j]]=[arr[j],arr[sel]];
+  sel=j; renderScenes(); }
+function dupScene(){ if(sel===null)return;
+  const s=JSON.parse(JSON.stringify(getScenes()[sel]));
+  s.id+='_copy'; s.name+=' (copy)';
+  (s.cues||[]).forEach(c=>c.id+='_cp');
+  getScenes().splice(sel+1,0,s); renderScenes(); }
+function rmScene(){ if(sel===null)return;
+  const s=getScenes()[sel];
+  if(!confirm(`Delete scene "${s.name||s.id}"? Transitions pointing to it will fail validation.`))return;
+  getScenes().splice(sel,1); sel=null;
+  $('noScene').style.display='block';$('sceneBody').style.display='none';
+  renderScenes(); }
+function saveScene(){ if(sel===null)return; const s=getScenes()[sel];
+  s.name=s_name.value; s.stage=s_stage.value; s.completion=s_completion.value;
+  s.next=s_next.value||undefined; s.description=s_desc.value||undefined;
+  s.timeout_s=s_timeout.value?parseInt(s_timeout.value):undefined;
+  s.timeout_behavior=s_tbehavior.value; renderScenes(); }
+
+// ---------------------------------------------------------- cue cards
+function cueTypeLabel(t){return (ACTION_META[t]||{}).label||t;}
+function trigDesc(c){
+  const t=c.trigger||{type:'immediate'};
+  const tt=t.type||'immediate';
+  if(tt==='immediate')return 'On scene entry';
+  if(tt==='offset_ms')return `After ${(t.offset_ms/1000).toFixed(1)}s`;
+  if(tt==='on_cue')return `After “${t.cue}” completes`;
+  if(tt==='on_event')return `On event “${t.event}”`;
+  if(tt==='on_condition')return 'When condition met';
+  if(tt==='scene_exit')return 'On scene exit';
+  if(tt==='manual')return 'Manually';
+  if(tt==='timeout')return 'At scene timeout';
+  return tt;}
+function compDesc(c){
+  const ct=(c.completion||{}).type||'ack';
+  if(ct==='ack')return 'accepted';
+  if(ct==='adapter')return 'waits for it to finish';
+  if(ct==='duration_ms')return `waits ${(c.completion.duration_ms/1000).toFixed(1)}s`;
+  if(ct==='event')return `waits for “${(c.completion||{}).event}”`;
+  return ct;}
+function assetOf(c){const p=c.params||{};return ASSETS.find(a=>a.id===p.asset_id);}
+function cueSummary(c){
+  const p=c.params||{},t=c.type||'';
+  if(t==='media.play'||t==='media.play_loop'){
+    const a=assetOf(c);
+    return a?`Video: ${esc(a.name)}${a.sync_state&&a.sync_state!=='synced'?' ⚠'+esc(a.sync_state):''}`
+      :(p.path?'Video: file '+esc(p.path):'<span class="err">No asset selected</span>');}
+  if(t==='media.play_category')
+    return `Category: ${esc(p.category||'?')}${p.character_id?' · '+esc(p.character_id):''}${p.asset_id?' · pinned: '+esc((assetOf(c)||{}).name||p.asset_id):''}`;
+  if(t==='media.black')return 'Black frame';
+  if(t==='media.stop')return 'Stop playback';
+  if(t==='media.animation_state')return `State: ${esc(p.state||'?')}`;
+  if(t.startsWith('lighting.')){
+    const pre=L_PRESETS.find(x=>x.name===p.effect);
+    if(t==='lighting.off')return 'All lights off';
+    let s='';
+    if(t==='lighting.zone'&&p.scene)s=`Scene: ${esc(p.scene)}`;
+    else s=`Effect: ${esc(pre?pre.name:(p.effect||'?'))}`;
+    if(p.zone)s+=` · ${esc(p.zone)}`;
+    if(p.color)s+=` · ${p.color}`;
+    if(p.brightness!=null)s+=` · ${p.brightness}%`;
+    return s;}
+  if(t.startsWith('audio.')){
+    const a=assetOf(c);
+    if(t==='audio.play'||t==='audio.loop')
+      return `${a?esc(a.name):(p.clip?'Clip: '+esc(p.clip):'<span class="err">No asset selected</span>')} · ${busLabel(p.bus)}${p.gain!=null?' · '+p.gain+'%':''}`;
+    if(t==='audio.play_group')return `Group: ${esc(p.group||'?')} · ${busLabel(p.bus)}`;
+    if(t==='audio.apply_preset')return `Preset: ${esc(p.preset||'?')}`;
+    if(t==='audio.stop_all')return 'Stop all audio';
+    return `${busLabel(p.bus)}${p.level!=null?' · '+p.level+'%':''}${p.muted?' · muted':''}`;}
+  if(t==='control.wait_event')return `Wait: ${esc(p.event||'?')}`;
+  if(t==='control.wait_cues')return `Wait for: ${esc((p.cues||[]).join(', ')||'?')}`;
+  if(t==='control.transition')return `→ ${esc(p.to_scene||'?')}`;
+  if(t==='control.complete')return 'End experience';
+  if(t.startsWith('voice.'))return esc(p.text||p.clip||'');
+  if(t.startsWith('physical.'))return `Effect: ${esc(p.effect||'?')}`;
+  return '';}
+function cueEst(c){
+  const p=c.params||{},comp=(c.completion||{}).type;
+  if(p.loop||comp==='event'||comp==='ack'&&c.type!=='media.play')return null;
+  if(comp==='duration_ms')return c.completion.duration_ms/1000;
+  if(p.sim_duration_ms)return p.sim_duration_ms/1000;
+  if(p.duration_s)return +p.duration_s;
+  const a=assetOf(c); if(a&&a.duration_sec)return a.duration_sec;
+  return null;}
+function estScene(s){
+  const cues=(s.cues||[]);
+  const est={},cname={};
+  cues.forEach(c=>cname[c.id]=c);
+  let tot=0,any=false;
+  cues.forEach(c=>{
+    const tr=c.trigger||{type:'immediate'},d=cueEst(c);
+    let start=0,indet=false;
+    if(tr.type==='offset_ms')start=tr.offset_ms/1000;
+    else if(tr.type==='on_cue'){
+      const pe=est[tr.cue];
+      if(pe==null)indet=true; else start=pe.end;}
+    else if(tr.type!=='immediate')indet=true;
+    const end=d==null?null:start+d;
+    est[c.id]={start,end:indet?null:end};
+    if(d!=null){any=true; if(end!=null)tot=Math.max(tot,end);}
+  });
+  return any?tot:null;}
+function renderCues(){
+  const s=getScenes()[sel];if(!s)return;
+  $('cues').innerHTML=(s.cues||[]).map((c,i)=>{
+    const est=cueEst(c);
+    return `<div class="cue-card" onclick="editCue(${i})">
+      <div class="flex-between"><b>${esc(c.name||c.id)}</b>
+        <span class="badge cyan">${esc(cueTypeLabel(c.type))}</span></div>
+      <div class="meta">${cueSummary(c)}</div>
+      <div class="meta">${trigDesc(c)} · ${compDesc(c)}
+        ${c.required?' · <b>required</b>':''}
+        ${est!=null?` · ~${est.toFixed(1)}s`:' · duration varies'}</div>
+      <div class="btn-row" onclick="event.stopPropagation()">
+        <button class="btn sm" onclick="editCue(${i})">Edit</button>
+        <button class="btn sm" onclick="mvCue(${i},-1)">↑</button>
+        <button class="btn sm" onclick="mvCue(${i},1)">↓</button>
+        <button class="btn sm" onclick="dupCue(${i})">Duplicate</button>
+        <button class="btn sm danger" onclick="rmCue(${i})">Delete</button>
+      </div></div>`;}).join('')
+    ||'<div class="empty">No cues — click “Add Cue”.</div>';}
+function mvCue(i,d){const s=getScenes()[sel],j=i+d;
+  if(j<0||j>=s.cues.length)return;[s.cues[i],s.cues[j]]=[s.cues[j],s.cues[i]];
+  renderCues();renderPreview();}
+function dupCue(i){const s=getScenes()[sel];
+  const c=JSON.parse(JSON.stringify(s.cues[i]));c.id+='_cp';
+  if(c.name)c.name+=' (copy)';s.cues.splice(i+1,0,c);renderCues();renderPreview();}
+function rmCue(i){const s=getScenes()[sel];
+  const c=s.cues[i];
+  if(!confirm(`Delete cue "${c.name||c.id}"?`))return;
+  s.cues.splice(i,1);renderCues();renderPreview();}
+
+// -------------------------------------------------------- transitions
+function renderTransitions(){const s=getScenes()[sel];if(!s)return;
+  $('transitions').innerHTML=(s.transitions||[]).map((t,i)=>
+    `<div class="dim">${t.event?'When “'+esc(t.event)+'”':'Otherwise'} → ${esc(t.to_scene)}
+    <button class="btn sm danger" onclick="rmTr(${i})">×</button></div>`).join('')
+    ||'<div class="dim">None — scene waits or follows its “then go to”.</div>';}
+function addTransition(){if(sel===null)return;const s=getScenes()[sel];
+  s.transitions=s.transitions||[];
+  const tr={to_scene:tr_to.value};if(tr_event.value)tr.event=tr_event.value;
+  if(!tr.to_scene)return;s.transitions.push(tr);renderTransitions();}
 function rmTr(i){getScenes()[sel].transitions.splice(i,1);renderTransitions();}
-function addScene(){const id='scene_'+(getScenes().length+1);getScenes().push({id,name:'Scene '+(getScenes().length+1),stage:'engagement',completion:'all_cues_done',cues:[],transitions:[]});
-  if(!defn.entry_scene)defn.entry_scene=id;pick(getScenes().length-1);save();}
-function dupScene(){if(sel===null)return;const s=JSON.parse(JSON.stringify(getScenes()[sel]));s.id+='_cp';s.name+=' (copy)';getScenes().splice(sel+1,0,s);renderScenes();}
-function rmScene(){if(sel===null)return;getScenes().splice(sel,1);sel=null;save();}
-function saveScene(){if(sel===null)return;const s=getScenes()[sel];
-  s.stage=s_stage.value;s.completion=s_completion.value;s.next=s_next.value||undefined;
-  s.timeout_s=s_timeout.value?parseInt(s_timeout.value):undefined;s.timeout_behavior=s_tbehavior.value;save();}
+
+// ---------------------------------------------------- cue editor modal
+let CE=null;   // {index|null, cue:draft}
+function ceTypes(){
+  const groups={};
+  Object.keys(ACTION_META).forEach(t=>{
+    const g=ACTION_META[t].group; (groups[g]=groups[g]||[]).push(t);});
+  ce_type.innerHTML=Object.entries(groups).map(([g,ts])=>
+    `<optgroup label="${g}">`+ts.map(t=>
+      `<option value="${t}">${ACTION_META[t].label}</option>`).join('')
+    +'</optgroup>').join('');}
+function ceTrigs(){
+  ce_trig.innerHTML=Object.entries(TRIGGER_META).map(([k,m])=>
+    `<option value="${k}">${m.label}</option>`).join('');}
+function ceComps(){
+  ce_comp.innerHTML=Object.entries(COMPLETION_META).map(([k,m])=>
+    `<option value="${k}">${m.label}</option>`).join('');}
+function newCue(){
+  if(sel===null){toast('Select a scene first','err');return;}
+  CE={index:null,cue:{id:'cue_'+Date.now().toString(36),type:'media.play',
+    name:'',params:{},trigger:{type:'immediate'},
+    completion:{type:'adapter'},required:false}};
+  ceOpen('New cue');}
+function editCue(i){
+  const c=getScenes()[sel].cues[i];
+  CE={index:i,cue:JSON.parse(JSON.stringify(c))};
+  ceOpen('Edit cue');}
+function ceOpen(title){
+  $('cm_title').textContent=title;
+  ceTypes();ceTrigs();ceComps();
+  const c=CE.cue;
+  ce_name.value=c.name||'';ce_id.value=c.id;
+  ce_type.value=c.type in ACTION_META?c.type:'media.play';
+  ce_req.value=c.required?'1':'0';
+  const tr=c.trigger||{type:'immediate'};
+  ce_trig.value=tr.type||'immediate';
+  const comp=(c.completion||{}).type||'ack';
+  ce_comp.value=comp;
+  ce_timeout.value=c.timeout_ms||'';
+  ce_onfail.value=c.on_failure||'continue';
+  ce_shared.checked=!!c.shared;
+  ce_retry.value=(c.retry||{}).count||0;
+  ce_cond.value=c.condition?JSON.stringify(c.condition):'';
+  ceTrig();ceComp();ceType();
+  ce_warn.textContent='';
+  cueModal.classList.add('open');}
+function ceClose(){cueModal.classList.remove('open');CE=null;}
+function ceTrig(){
+  const t=ce_trig.value,el=$('ce_trigextra'),s=getScenes()[sel];
+  if(t==='offset_ms')el.innerHTML='<label>delay (s)</label><input id="ce_off" type="number" step="0.1" min="0" value="'+(((CE.cue.trigger||{}).offset_ms||0)/1000)+'">';
+  else if(t==='on_cue')el.innerHTML='<label>after cue</label><select id="ce_oncue">'+(s.cues||[]).filter(c=>c.id!==CE.cue.id).map(c=>`<option value="${c.id}">${esc(c.name||c.id)}</option>`).join('')+'</select>';
+  else if(t==='on_event')el.innerHTML='<label>event</label><select id="ce_onevt">'+EVENT_TYPES.map(e=>`<option>${e}</option>`).join('')+'</select>';
+  else el.innerHTML='';
+  if(t==='on_cue'&&(CE.cue.trigger||{}).cue)$('ce_oncue').value=CE.cue.trigger.cue;
+  if(t==='on_event'&&(CE.cue.trigger||{}).event)$('ce_onevt').value=CE.cue.trigger.event;
+}
+function ceComp(){
+  const t=ce_comp.value,el=$('ce_compextra');
+  if(t==='duration_ms')el.innerHTML='<label>seconds</label><input id="ce_dur" type="number" step="0.1" min="0" value="'+(((CE.cue.completion||{}).duration_ms||0)/1000)+'">';
+  else if(t==='event')el.innerHTML='<label>event</label><select id="ce_cevt">'+EVENT_TYPES.map(e=>`<option>${e}</option>`).join('')+'</select>';
+  else el.innerHTML='';
+  if(t==='event'&&(CE.cue.completion||{}).event)$('ce_cevt').value=CE.cue.completion.event;
+}
+function ceType(){   // action-specific parameter fields
+  const t=ce_type.value,p=CE.cue.params||{};let h='';
+  const mediaTypes=['video','image'];
+  if(t==='media.play'||t==='media.play_loop'){
+    const a=ASSETS.find(x=>x.id===p.asset_id);
+    h=`<div class="form-row"><div><label>Selection</label>
+      <select id="cp_mode"><option value="asset" ${p.asset_id||!p.category?'selected':''}>This specific asset</option>
+      <option value="category" ${p.category&&!p.asset_id?'selected':''}>Let the runtime pick a category</option></select></div>
+      <div><label>Character</label><select id="cp_char">${CHARACTERS.map(c=>`<option value="${c.id}" ${p.character_id===c.id||(!p.character_id&&c.id===EXP_CHAR)?'selected':''}>${esc(c.name)}</option>`).join('')}</select></div></div>
+      <div class="form-row" id="cp_assetrow">
+        <div style="flex:2"><label>Asset</label><div class="btn-row">
+        <button class="btn sm" onclick="openPicker('video+image','cp_asset')">Browse &amp; preview…</button>
+        <span id="cp_assetname" class="dim">${a?esc(a.name):'<span class="err">none selected</span>'}</span>
+        </div></div></div>
+      <div class="form-row" id="cp_catrow">
+        <div><label>Category</label><select id="cp_cat"><option value="">—</option>${CATEGORIES.map(c=>`<option ${p.category===c?'selected':''}>${c}</option>`).join('')}</select></div>
+        <div><label>Pick rule</label><select id="cp_sel">
+          <option value="">default</option><option value="sequential" ${p.selection==='sequential'?'selected':''}>in order</option>
+          <option value="random" ${p.selection==='random'?'selected':''}>random</option>
+          <option value="avoid_recent" ${p.selection==='avoid_recent'?'selected':''}>avoid recent</option></select></div></div>
+      <div class="form-row"><div><label><input type="checkbox" id="cp_loop" ${p.loop||t==='media.play_loop'?'checked':''}> Loop</label></div>
+      <div><label><input type="checkbox" id="cp_dlg" ${p.dialogue?'checked':''}> Dialogue (ducks background)</label></div>
+      <div><label>Sim duration (ms, rehearsal)</label><input id="cp_simd" type="number" value="${p.sim_duration_ms||''}"></div></div>`;
+  } else if(t==='media.play_category'){
+    h=`<div class="form-row"><div><label>Category</label><select id="cp_cat">${CATEGORIES.map(c=>`<option ${p.category===c?'selected':''}>${c}</option>`).join('')}</select></div>
+    <div><label>Character</label><select id="cp_char">${CHARACTERS.map(c=>`<option value="${c.id}" ${p.character_id===c.id||(!p.character_id&&c.id===EXP_CHAR)?'selected':''}>${esc(c.name)}</option>`).join('')}</select></div>
+    <div><label>Pick rule</label><select id="cp_sel"><option value="">default</option><option value="sequential" ${p.selection==='sequential'?'selected':''}>in order</option><option value="random" ${p.selection==='random'?'selected':''}>random</option><option value="avoid_recent" ${p.selection==='avoid_recent'?'selected':''}>avoid recent</option></select></div></div>
+    <div class="form-row"><div><label><input type="checkbox" id="cp_loop" ${p.loop?'checked':''}> Loop</label></div>
+    <div><label><input type="checkbox" id="cp_dlg" ${p.dialogue?'checked':''}> Dialogue (ducks background)</label></div>
+    <div><label>Sim duration (ms)</label><input id="cp_simd" type="number" value="${p.sim_duration_ms||''}"></div></div>
+    <div class="dim">Optionally pin one asset: <button class="btn sm" onclick="openPicker('video+image','cp_asset')">Browse…</button>
+    <span id="cp_assetname" class="dim">${(ASSETS.find(x=>x.id===p.asset_id)||{}).name||'—'}</span></div>`;
+  } else if(t==='media.animation_state'){
+    h=`<div class="form-row"><div><label>State</label><select id="cp_state">${['DORMANT','IDLE','AWAKE','SPEAKING','LISTENING','THINKING','REACTING'].map(x=>`<option ${p.state===x?'selected':''}>${x}</option>`).join('')}</select></div></div>`;
+  } else if(t.startsWith('lighting.')){
+    const zones=[...new Set(ZONES.map(z=>z.name).concat(['perimeter','glass_leds','halo','all']))];
+    h=`<div class="form-row"><div><label>Preset (optional)</label><select id="cp_preset"><option value="">— build manually —</option>
+      ${L_PRESETS.map(x=>`<option value="${x.name}" ${p.effect===x.name?'selected':''}>${esc(x.name)}</option>`).join('')}</select></div>
+      <div><label>Zone</label><select id="cp_zone">${zones.map(z=>`<option ${p.zone===z?'selected':''}>${z}</option>`).join('')}</select></div></div>`;
+    if(t!=='lighting.off')
+      h+=`<div class="form-row"><div><label>Effect</label><select id="cp_fx"><option value="">—</option>
+        ${EFFECTS.map(e=>`<option ${p.effect===e?'selected':''}>${e}</option>`).join('')}</select></div>
+        <div><label>Color</label><input id="cp_color" type="color" value="${p.color||'#ffd166'}"></div>
+        <div><label>Brightness %</label><input id="cp_bright" type="number" min="0" max="100" value="${p.brightness!=null?p.brightness:''}"></div>
+        <div><label>Fade (ms)</label><input id="cp_tms" type="number" min="0" value="${p.transition_ms||p.duration_ms||''}"></div></div>`;
+    if(t==='lighting.zone')
+      h+=`<div class="form-row"><div><label>Lighting scene</label><select id="cp_scene"><option value="">—</option>${L_SCENES.map(x=>`<option ${p.scene===x.name?'selected':''}>${esc(x.name)}</option>`).join('')}</select></div></div>`;
+  } else if(t==='audio.play'||t==='audio.loop'||t==='audio.play_group'){
+    const a=ASSETS.find(x=>x.id===p.asset_id);
+    h=`<div class="form-row"><div style="flex:2"><label>Audio asset</label><div class="btn-row">
+      <button class="btn sm" onclick="openPicker('audio','cp_asset')">Browse…</button>
+      <span id="cp_assetname" class="dim">${a?esc(a.name):(p.clip?'clip: '+esc(p.clip):'<span class="err">none</span>')}</span></div></div>
+      <div><label>Bus</label><select id="cp_bus">${AUDIO_BUSES.map(b=>`<option value="${b}" ${p.bus===b?'selected':''}>${busLabel(b)}</option>`).join('')}</select></div></div>`;
+    if(t==='audio.play_group')
+      h+=`<div class="form-row"><div><label>Sound group</label><input id="cp_group" type="text" value="${esc(p.group||'')}" placeholder="group name (definition audio_groups)"></div></div>`;
+    h+=`<div class="form-row"><div><label>Volume %</label><input id="cp_gain" type="number" min="0" max="200" value="${p.gain!=null?p.gain:100}"></div>
+      <div><label>Fade in (ms)</label><input id="cp_fadein" type="number" min="0" value="${p.fade_in_ms||0}"></div>
+      <div><label>Duration (s, blank = full clip)</label><input id="cp_durs" type="number" step="0.5" min="0" value="${p.duration_s||''}"></div>
+      <div><label><input type="checkbox" id="cp_dlg" ${p.dialogue?'checked':''}> Dialogue</label>
+      <label><input type="checkbox" id="cp_loop" ${t==='audio.loop'||p.loop?'checked':''}> Loop</label></div></div>`;
+  } else if(t==='audio.apply_preset'){
+    h=`<div class="form-row"><div><label>Preset</label><select id="cp_apreset">${A_PRESETS.map(x=>`<option ${p.preset===x.name?'selected':''}>${esc(x.name)}</option>`).join('')}</select></div></div>`;
+  } else if(t==='audio.set_volume'||t==='audio.volume'||t==='audio.set_mute'||t==='audio.fade'||t==='audio.stop'||t==='audio.pause'||t==='audio.resume'||t==='audio.stop_all'){
+    h=`<div class="form-row"><div><label>Bus</label><select id="cp_bus"><option value="">all buses</option>${AUDIO_BUSES.map(b=>`<option value="${b}" ${p.bus===b?'selected':''}>${busLabel(b)}</option>`).join('')}</select></div>`;
+    if(t==='audio.set_volume'||t==='audio.volume')h+=`<div><label>Level %</label><input id="cp_level" type="number" min="0" max="100" value="${p.level!=null?p.level:60}"></div>`;
+    if(t==='audio.set_mute')h+=`<div><label><input type="checkbox" id="cp_muted" ${p.muted?'checked':''}> Muted</label></div>`;
+    if(t==='audio.fade')h+=`<div><label>To %</label><input id="cp_to" type="number" value="${p.to!=null?p.to:0}"></div><div><label>Over (ms)</label><input id="cp_fdur" type="number" value="${p.duration_ms||500}"></div>`;
+    if(t==='audio.stop')h+=`<div><label>Fade out (ms)</label><input id="cp_fout" type="number" value="${p.fade_out_ms||0}"></div>`;
+    h+='</div>';
+  } else if(t==='control.wait_event'){
+    h=`<div class="form-row"><div><label>Wait for event</label><select id="cp_evt">${EVENT_TYPES.map(e=>`<option ${p.event===e?'selected':''}>${e}</option>`).join('')}</select></div></div>`;
+  } else if(t==='control.wait_cues'){
+    const s=getScenes()[sel];
+    h=`<div class="form-row"><div><label>Wait for these cues</label><select id="cp_cues" multiple size="4" style="min-width:220px">${(s.cues||[]).filter(c=>c.id!==CE.cue.id).map(c=>`<option value="${c.id}" ${(p.cues||[]).includes(c.id)?'selected':''}>${esc(c.name||c.id)}</option>`).join('')}</select></div></div>`;
+  } else if(t==='control.transition'){
+    h=`<div class="form-row"><div><label>Go to scene</label><select id="cp_toscene">${getScenes().map(s=>`<option ${p.to_scene===s.id?'selected':''}>${esc(s.name||s.id)}</option>`).join('')}</select></div></div>`;
+  } else if(t==='control.branch'||t==='control.random'){
+    h=`<div class="dim">Branch/random rules stay in the definition JSON — ask for these via advanced editing. Current: <span class="mono">${esc(JSON.stringify(p).slice(0,160))}</span></div>`;
+  } else if(t.startsWith('voice.')){
+    h=`<div class="form-row"><div style="flex:2"><label>Text / clip</label><input id="cp_text" type="text" value="${esc(p.text||p.clip||'')}"></div>
+      <div><label>Sim duration (ms)</label><input id="cp_simd" type="number" value="${p.sim_duration_ms||''}"></div></div>`;
+  } else if(t.startsWith('physical.')){
+    h=`<div class="form-row"><div><label>Effect</label><input id="cp_fx2" type="text" value="${esc(p.effect||'')}"></div>
+      <div><label>Zone</label><input id="cp_zone2" type="text" value="${esc(p.zone||'')}"></div></div>`;
+  }
+  $('ce_params').innerHTML=h||'<div class="dim">No parameters for this action.</div>';
+  // media.play mode toggle
+  const mode=$('cp_mode');
+  if(mode){const upd=()=>{const cat=mode.value==='category';
+    $('cp_catrow').style.display=cat?'flex':'none';
+    $('cp_assetrow').style.display=cat?'none':'flex';};
+    mode.onchange=upd;upd();}
+}
+function ceSave(){
+  const c=CE.cue,t=ce_type.value;
+  c.type=t;c.name=ce_name.value||undefined;
+  c.required=ce_req.value==='1';
+  const tr={type:ce_trig.value};
+  if(tr.type==='offset_ms')tr.offset_ms=Math.round(parseFloat($('ce_off').value||0)*1000);
+  if(tr.type==='on_cue')tr.cue=$('ce_oncue')?.value;
+  if(tr.type==='on_event')tr.event=$('ce_onevt')?.value;
+  if(tr.type==='on_condition'&&c.trigger&&c.trigger.condition)tr.condition=c.trigger.condition;
+  c.trigger=tr;
+  const ct=ce_comp.value,comp={type:ct};
+  if(ct==='duration_ms')comp.duration_ms=Math.round(parseFloat($('ce_dur').value||0)*1000);
+  if(ct==='event')comp.event=$('ce_cevt')?.value;
+  c.completion=comp;
+  const p=c.params=c.params||{};
+  const gi=id=>$(id)?($(id).value||null):null;
+  if(t==='media.play'||t==='media.play_loop'){
+    const cat=$('cp_mode').value==='category';
+    if(cat){delete p.asset_id;p.category=gi('cp_cat');p.selection=gi('cp_sel')||undefined;}
+    else{delete p.category;delete p.selection;}
+    p.character_id=gi('cp_char');
+    p.loop=$('cp_loop').checked||t==='media.play_loop';
+    p.dialogue=$('cp_dlg').checked||undefined;
+    if(gi('cp_simd'))p.sim_duration_ms=+gi('cp_simd');
+  }else if(t==='media.play_category'){
+    p.category=gi('cp_cat');p.character_id=gi('cp_char');
+    p.selection=gi('cp_sel')||undefined;
+    p.loop=$('cp_loop').checked||undefined;
+    p.dialogue=$('cp_dlg').checked||undefined;
+    if(gi('cp_simd'))p.sim_duration_ms=+gi('cp_simd');
+  }else if(t==='media.animation_state'){p.state=gi('cp_state');}
+  else if(t.startsWith('lighting.')){
+    if($('cp_preset')&&$('cp_preset').value)p.effect=$('cp_preset').value;
+    else if($('cp_fx'))p.effect=gi('cp_fx')||p.effect;
+    p.zone=gi('cp_zone')||p.zone;
+    if($('cp_color'))p.color=$('cp_color').value;
+    if(gi('cp_bright')!=null)p.brightness=+gi('cp_bright');else delete p.brightness;
+    if(gi('cp_tms')){if(t==='lighting.fade')p.duration_ms=+gi('cp_tms');else p.transition_ms=+gi('cp_tms');}
+    if($('cp_scene'))p.scene=gi('cp_scene')||undefined;
+  }else if(t==='audio.play'||t==='audio.loop'||t==='audio.play_group'){
+    if($('cp_group'))p.group=gi('cp_group')||p.group;
+    p.bus=gi('cp_bus');p.gain=+gi('cp_gain');
+    if(+gi('cp_fadein'))p.fade_in_ms=+gi('cp_fadein');else delete p.fade_in_ms;
+    if(gi('cp_durs'))p.duration_s=+gi('cp_durs');else delete p.duration_s;
+    p.dialogue=$('cp_dlg').checked||undefined;
+    p.loop=$('cp_loop').checked||undefined;
+    if(p.clip&&!p.asset_id){}else delete p.clip;
+  }else if(t==='audio.apply_preset'){p.preset=gi('cp_apreset');}
+  else if(t==='audio.set_volume'||t==='audio.volume'){p.bus=gi('cp_bus')||undefined;p.level=+gi('cp_level');}
+  else if(t==='audio.set_mute'){p.bus=gi('cp_bus')||undefined;p.muted=$('cp_muted').checked;}
+  else if(t==='audio.fade'){p.bus=gi('cp_bus')||undefined;p.to=+gi('cp_to');p.duration_ms=+gi('cp_fdur');}
+  else if(t==='audio.stop'){p.bus=gi('cp_bus')||undefined;if(+gi('cp_fout'))p.fade_out_ms=+gi('cp_fout');else delete p.fade_out_ms;}
+  else if(t==='audio.pause'||t==='audio.resume'||t==='audio.stop_all'){p.bus=gi('cp_bus')||undefined;}
+  else if(t==='control.wait_event'){p.event=gi('cp_evt');}
+  else if(t==='control.wait_cues'){p.cues=[...$('cp_cues').selectedOptions].map(o=>o.value);}
+  else if(t==='control.transition'){p.to_scene=gi('cp_toscene');}
+  else if(t.startsWith('voice.')){if(gi('cp_text'))p.text=gi('cp_text');if(gi('cp_simd'))p.sim_duration_ms=+gi('cp_simd');}
+  else if(t.startsWith('physical.')){if(gi('cp_fx2'))p.effect=gi('cp_fx2');if(gi('cp_zone2'))p.zone=gi('cp_zone2');}
+  if(gi('ce_timeout'))c.timeout_ms=+gi('ce_timeout');else delete c.timeout_ms;
+  c.on_failure=ce_onfail.value==='continue'?undefined:ce_onfail.value;
+  c.shared=ce_shared.checked||undefined;
+  const rc=+ce_retry.value;c.retry=rc?{count:rc,delay_ms:500}:undefined;
+  if(ce_cond.value.trim()){try{c.condition=JSON.parse(ce_cond.value);}catch(e){toast('Condition JSON invalid','err');return;}}
+  else delete c.condition;
+  const s=getScenes()[sel];
+  if(CE.index===null)s.cues.push(c);else s.cues[CE.index]=c;
+  ceClose();renderCues();renderPreview();save();}
+
+// -------------------------------------------------------- asset picker
+let AM={field:null,selected:null};
+function openPicker(types,field){
+  AM={field,selected:null};
+  am_type.value=types==='audio'?'audio':(types==='video+image'?'video+image':types);
+  am_grid.innerHTML='';am_sel.textContent='';
+  renderAssets();assetModal.classList.add('open');}
+function amClose(){assetModal.classList.remove('open');}
+function renderAssets(){
+  const q=am_q.value.toLowerCase(),ch=am_char.value,cat=am_cat.value,
+        ty=am_type.value,av=am_avail.value;
+  const vis=ASSETS.filter(a=>{
+    if(ty==='audio'&&!['audio','sound_effect'].includes(a.asset_type))return false;
+    if(ty==='video'&&a.asset_type!=='video')return false;
+    if(ty==='image'&&a.asset_type!=='image')return false;
+    if(ty==='video+image'&&!['video','image'].includes(a.asset_type))return false;
+    if(ty==='sound_effect'&&a.asset_type!=='sound_effect')return false;
+    if(ch&&a.character_id!==ch)return false;
+    if(cat&&a.category!==cat)return false;
+    if(av==='ready'&&a.sync_state!=='synced'&&a.sync_state!=='local')return false;
+    if(q&&!(a.name||'').toLowerCase().includes(q)
+       &&!(a.tags||[]).join(' ').toLowerCase().includes(q))return false;
+    return true;});
+  am_grid.innerHTML=vis.map(a=>{
+    const meta=[a.duration_sec?a.duration_sec.toFixed(1)+'s':null,
+      a.width&&a.height?a.width+'×'+a.height:null,a.file_ext,
+      a.character_id,a.category].filter(Boolean).join(' · ');
+    const media=a.asset_type==='video'
+      ?`<video src="${a.preview_url}" preload="metadata" muted onmouseenter="this.play()" onmouseleave="this.pause()"></video>`
+      :a.asset_type==='image'
+      ?`<img src="${a.preview_url}" loading="lazy">`
+      :`<div class="dim" style="aspect-ratio:16/9;display:flex;align-items:center;justify-content:center">🔊 ${esc(a.audio_bus||'audio')}</div>`;
+    return `<div class="asset-tile ${a.enabled===false?'unavail':''} ${AM.selected===a.id?'sel':''}"
+      onclick="AM.selected='${a.id}';renderAssets();am_sel.textContent='${esc(a.name)}'">
+      ${media}<b>${esc(a.name)}</b><div class="meta">${esc(meta)}</div>
+      <div class="meta"><span class="badge ${a.sync_state==='synced'?'ok':'warn'}">${esc(a.sync_state||'local')}</span>
+      ${a.enabled===false?'<span class="badge err">disabled</span>':''}</div></div>`;}).join('')
+    ||'<div class="empty">No assets match these filters.</div>';}
+function amPick(){
+  if(!AM.selected){toast('Pick an asset first','err');return;}
+  const a=ASSETS.find(x=>x.id===AM.selected);
+  CE.cue.params=CE.cue.params||{};
+  CE.cue.params.asset_id=a.id;
+  const nameEl=$('cp_assetname');if(nameEl)nameEl.textContent=a.name;
+  amClose();}
+
+// ------------------------------------------------------------- preview
+function renderPreview(){
+  const s=getScenes()[sel];const el=$('preview');
+  if(!s){el.innerHTML='<div class="empty">Select a scene.</div>';return;}
+  const cues=s.cues||[];const est={};const tracks={};
+  cues.forEach(c=>{
+    const tr=c.trigger||{type:'immediate'};let start=0,indet=false;
+    if(tr.type==='offset_ms')start=(tr.offset_ms||0)/1000;
+    else if(tr.type==='on_cue'){const pe=est[tr.cue];start=pe&&pe.end!=null?pe.end:0;indet=!pe||pe.end==null;}
+    else if(tr.type!=='immediate')indet=true;
+    const d=cueEst(c);const end=d==null?null:start+d;
+    est[c.id]={start,end};
+    const trk=(c.type||'').split('.')[0];
+    (tracks[trk]=tracks[trk]||[]).push({c,start,end,indet});});
+  const maxEnd=Math.max(5,...Object.values(est).map(e=>e.end||0));
+  el.innerHTML=['media','lighting','audio','voice','physical','control']
+    .map(t=>{const items=tracks[t]||[];if(!items.length)return'';
+      return `<div class="tl-track"><div class="tl-label">${t}</div><div class="tl-lane">`+
+        items.map(x=>{
+          const l=(x.start/maxEnd*100).toFixed(1);
+          const w=x.end!=null?Math.max(3,(x.end-x.start)/maxEnd*100).toFixed(1):null;
+          const style=w?`left:${l}%;width:${w}%`:`left:${l}%;width:8%`;
+          const cls=x.end==null||x.indet?'tl-bar indet':'tl-bar';
+          return `<div class="${cls}" style="${style}" title="${esc(x.c.name||x.c.id)} — ${trigDesc(x.c)}">${esc(x.c.name||x.c.id)}</div>`;
+        }).join('')+'</div></div>';}).join('')
+    ||'<div class="empty">No cues.</div>';
+}
+
+// ----------------------------------------------------------- save/etc
 async function save(){try{const r=await api('/experiences/api/'+EXP_ID+'/definition',{method:'PUT',json:{definition:defn}});
-  if(r.errors?.length)toast('Errors: '+r.errors.join('; '),'err');else if(r.warnings?.length)toast('Warnings: '+r.warnings.length);renderScenes();}catch(e){toast(e.message,'err');}}
-function renderPreview(){const tracks={media:[],lighting:[],audio:[],voice:[],physical:[],control:[]};
-  getScenes().forEach(s=>{(s.cues||[]).forEach(c=>{const trk=c.type.split('.')[0];(tracks[trk]||tracks.control).push({s:s.id,c});});});
-  document.getElementById('preview').innerHTML=Object.entries(tracks).map(([t,items])=>`
-    <div class="dim"><b>${t}</b></div><div>${items.map(x=>`<span class="badge cyan" title="${x.s}">${x.c.id}:${x.c.type.split('.')[1]}${x.c.trigger&&x.c.trigger.offset_ms?' +'+x.c.trigger.offset_ms+'ms':''}${x.c.trigger&&x.c.trigger.event?' @'+x.c.trigger.event:''}</span>`).join(' ')||'<span class="dim">—</span>'}</div>`).join('<hr class="dim">');}
-async function saveMeta(){try{await api('/experiences/api/'+EXP_ID,{method:'PUT',json:{description:exp_desc.value,enabled:exp_enabled.value==='1',intensity:exp_intensity.value}});toast('Saved');}catch(e){toast(e.message,'err');}}
-async function publish(){try{const r=await post('/experiences/api/'+EXP_ID+'/publish');toast('Published v'+r.version+' — '+r.sync_state);location.reload();}catch(e){toast(e.message,'err');}}
-async function launch(){try{await post('/experiences/api/'+EXP_ID+'/launch');toast('Launched');}catch(e){toast(e.message,'err');}}
-async function rollback(){try{await post('/experiences/api/'+EXP_ID+'/rollback');toast('Rolled back');location.reload();}catch(e){toast(e.message,'err');}}
-// --- rehearsal -------------------------------------------------------------
+  if(r.errors?.length)toast('Errors: '+r.errors.join('; '),'err');
+  else if(r.warnings?.length)toast('Warnings: '+r.warnings.length);
+  else toast('Saved');}catch(e){toast(e.message,'err');}}
+async function validate(){try{const r=await api('/experiences/api/'+EXP_ID+'/validate');
+  if(r.valid)toast('Valid');else toast((r.problems||[]).join('; ')||'Invalid','err');location.reload();}catch(e){toast(e.message,'err');}}
+async function saveMeta(){try{await api('/experiences/api/'+EXP_ID,{method:'PUT',
+  json:{name:exp_name.value,description:exp_desc.value,character_id:exp_char.value||null,
+  enabled:exp_enabled.value==='1',intensity:exp_intensity.value}});toast('Saved');}catch(e){toast(e.message,'err');}}
+async function publish(){if(!confirm('Publish this draft to the selected runtime?'))return;
+  try{const r=await post('/experiences/api/'+EXP_ID+'/publish');toast('Published v'+r.version+' — '+r.sync_state);location.reload();}catch(e){toast(e.message,'err');}}
+async function launch(){if(!confirm('Launch the published experience on the runtime?'))return;
+  try{await post('/experiences/api/'+EXP_ID+'/launch');toast('Launched');}catch(e){toast(e.message,'err');}}
+async function rollback(){if(!confirm('Roll back to the previous published version?'))return;
+  try{await post('/experiences/api/'+EXP_ID+'/rollback');toast('Rolled back');location.reload();}catch(e){toast(e.message,'err');}}
+function rehearseScene(){if(sel===null){toast('Select a scene to rehearse','err');return;}
+  r_scene.value=getScenes()[sel].id;rStart();}
+
+// --- rehearsal ---------------------------------------------------------
 let RS=null;
-async function rStart(){const un=[...r_unavail.selectedOptions].map(o=>o.value);
-  try{const r=await post('/experiences/api/rehearse',{experience_id:EXP_ID,scene_id:r_scene.value||undefined,unavailable:un});RS=r.session;rPanel.style.display='block';rRefresh();}catch(e){toast(e.message,'err');}}
+async function rStart(){
+  if(sel!==null&&!r_scene.value)r_scene.value=getScenes()[sel].id;
+  const un=[...r_unavail.selectedOptions].map(o=>o.value);
+  try{const r=await post('/experiences/api/rehearse',{experience_id:EXP_ID,scene_id:r_scene.value||undefined,unavailable:un});
+    RS=r.session;rPanel.style.display='block';rRefresh();}catch(e){toast(e.message,'err');}}
 async function rTick(ms){if(!RS)return;await post(`/experiences/api/rehearse/${RS}/tick`,{dt_ms:ms});rRefresh();}
 async function rInject(){if(!RS||!r_evt.value)return;await post(`/experiences/api/rehearse/${RS}/inject`,{event:{type:r_evt.value,data:{}}});rRefresh();}
 async function rPause(){if(!RS)return;const st=await api(`/experiences/api/rehearse/${RS}/state`);await post(`/experiences/api/rehearse/${RS}/${st.paused?'resume':'pause'}`);rPauseBtn.textContent=st.paused?'Pause':'Resume';}
 async function rAbort(){if(!RS)return;await post(`/experiences/api/rehearse/${RS}/abort`);rRefresh();}
 async function rStop(){if(!RS)return;await post(`/experiences/api/rehearse/${RS}/stop`);RS=null;rPanel.style.display='none';}
 async function rRefresh(){if(!RS)return;const st=await api(`/experiences/api/rehearse/${RS}/state`);
-  rState.textContent=JSON.stringify(st.snapshot,null,1);const lg=await api(`/experiences/api/rehearse/${RS}/log?limit=60`);
-  rLog.textContent=(lg.events||[]).map(e=>`[${(e.timestamp||'').slice(11,19)}] ${e.event_type||e.type}: ${e.message||''}`).join('\n');
-  rLog.scrollTop=rLog.scrollHeight;}
-renderScenes();trigUI();
+  rState.textContent=JSON.stringify(st.snapshot,null,1);
+  const lg=await api(`/experiences/api/rehearse/${RS}/log?limit=60`);
+  rLog.textContent=(lg.events||[]).map(e=>`[${(e.timestamp||'').slice(11,19)}] ${e.event_type||e.type}: ${e.message||''}`).join('\n');}
+
+renderScenes();
+if(getScenes().length)pick({{ scene_index | default(0) }});
 </script>
 {% endblock %}

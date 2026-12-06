@@ -9,7 +9,8 @@ from flask import Blueprint, jsonify, request
 
 from ..extensions import db
 from ..models import Character, Device, EventLog, MediaAsset
-from ..services.adapter import get_adapter, default_device
+from ..services.adapter import (
+    get_adapter, default_device, resolve_runtime_device)
 from ..services.device_client import DeviceError
 from ..services.events import log_event
 from shared import constants as C
@@ -21,17 +22,27 @@ bp = Blueprint("control", __name__)
 def _device():
     device_id = (request.get_json(silent=True) or {}).get("device_id") \
         or request.args.get("device_id")
-    if device_id:
-        device = db.session.get(Device, device_id)
-        if device:
-            return device
-    return default_device()
+    device, sel_err = resolve_runtime_device(device_id)
+    return device, sel_err
+
+
+def _device_or_err():
+    device, sel_err = _device()
+    if sel_err:
+        code, msg = sel_err
+        return None, (jsonify(err(code, msg)),
+                      404 if code == "not_found" else 422)
+    if not device:
+        return None, (jsonify(err(C.ERR_NOT_FOUND, "no device")), 404)
+    return device, None
 
 
 def _call(fn, **kwargs):
-    device = _device()
-    if not device:
-        return None, (jsonify(err(C.ERR_NOT_FOUND, "no device registered")), 404)
+    device, sel_err = _device()
+    if sel_err:
+        code, msg = sel_err
+        status = 404 if code == "not_found" else 422
+        return None, (jsonify(err(code, msg)), status)
     try:
         result = fn(get_adapter(device), **kwargs)
     except DeviceError as e:
@@ -51,7 +62,7 @@ def _pick_asset(character_id, category):
 
 @bp.route("/status")
 def status():
-    device = _device()
+    device, _ = _device()
     if not device:
         return jsonify(ok({"device": None, "status": {}, "diagnostics": {}}))
     out = {"device": device.to_dict(), "status": {}, "diagnostics": {}}
@@ -75,9 +86,9 @@ def status():
 
 @bp.route("/control/awaken", methods=["POST"])
 def awaken():
-    device = _device()
-    if not device:
-        return jsonify(err(C.ERR_NOT_FOUND, "no device")), 404
+    device, derr = _device_or_err()
+    if derr:
+        return derr
     adapter = get_adapter(device)
     try:
         adapter.simulate_event("presence")
@@ -97,9 +108,9 @@ def awaken():
 
 @bp.route("/control/greeting", methods=["POST"])
 def greeting():
-    device = _device()
-    if not device:
-        return jsonify(err(C.ERR_NOT_FOUND, "no device")), 404
+    device, derr = _device_or_err()
+    if derr:
+        return derr
     asset = _pick_asset(device.active_character_id, C.MEDIA_CATEGORY_GREETING)
     if not asset:
         return jsonify(err(C.ERR_ASSET_MISSING,
@@ -212,7 +223,7 @@ def control_categories():
     with presentation metadata, per-character asset counts and per-category
     state. Generated from shared MEDIA_CATEGORIES — new categories appear
     automatically."""
-    device = _device()
+    device, _ = _device()
     char_id = request.args.get("character_id") or \
         (device.active_character_id if device else None)
 
@@ -280,7 +291,7 @@ def control_category_assets(category):
     distinguishes 'on device' from 'library only'."""
     if category not in C.MEDIA_CATEGORIES:
         return jsonify(err(C.ERR_VALIDATION, "unknown category")), 400
-    device = _device()
+    device, _ = _device()
     char_id = request.args.get("character_id") or \
         (device.active_character_id if device else None)
     q = MediaAsset.query.filter_by(category=category, enabled=True)
@@ -316,9 +327,9 @@ def trigger_category():
                             the active character + category (no silent
                             substitution)."""
     p = request.get_json(force=True, silent=True) or {}
-    device = _device()
-    if not device:
-        return jsonify(err(C.ERR_NOT_FOUND, "no device")), 404
+    device, derr = _device_or_err()
+    if derr:
+        return derr
     category = p.get("category")
     if category not in C.MEDIA_CATEGORIES:
         return jsonify(err(C.ERR_VALIDATION, "unknown category")), 400
@@ -384,9 +395,9 @@ def events():
 
 @bp.route("/runtime-events")
 def runtime_events():
-    device = _device()
-    if not device:
-        return jsonify(err(C.ERR_NOT_FOUND, "no device")), 404
+    device, derr = _device_or_err()
+    if derr:
+        return derr
     try:
         data = get_adapter(device).events().get("data", {})
         return jsonify(ok(data))

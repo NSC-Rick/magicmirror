@@ -1,0 +1,64 @@
+# Magic Mirror — structured capability contract (v0.6.1)
+# Machine-readable summary for tooling/MERLIN ingestion. Authored to
+# match implementation — update alongside code changes.
+release: "0.6.1"
+domain: experience_authoring
+
+contract:
+  source: shared/experience_contract.py
+  additions:
+    CUE_ACTION_META: per-cue-type human labels + picker group; picker
+      can only offer contract-supported actions
+    TRIGGER_META: human labels for the 8 trigger types
+    COMPLETION_META: human labels for ack|adapter|duration_ms|event
+  validation_new:
+    errors: [circular_on_cue]
+    warnings: [simultaneous_display_requests (runtime serializes
+               safely — advisory by design), unordered_display_cues,
+               required_ack_completion,
+               scene_timeout_shorter_than_required]
+    resolvers: resolve["duration"](cue) -> seconds|None (optional)
+
+designer:
+  surface: Studio > Experiences > directed experience
+  workflow: no JSON editing for normal authoring; Advanced section
+    preserves untouched params verbatim
+  scenes: [navigate, add, rename, duplicate, reorder, delete-confirm]
+    note: reorder never rewrites next/transition references
+  cues: [cards, edit-modal, duplicate, reorder, delete-confirm]
+  actions_grouped: [Media, Lighting, Audio, Voice, Physical,
+                    Experience control]
+  starts: [scene entry, delay, after cue completes, on event,
+           on condition, scene exit, manual, at timeout]
+  completions: [acknowledged, until it actually finishes, fixed time,
+                on event]
+  media_modes: [specific asset, category pick (selection rule)]
+  asset_picker: filters [search, character, category, type,
+                         availability]; inline preview via
+    /media/file/{id}; Studio-local only
+  lighting: presets + zones from Lighting Lab; effect/color/
+    brightness/fade manual build
+  audio: asset browser | clip | group; labeled buses; gain; fades;
+    loop; dialogue flag; presets
+  choreography: read-only per-subsystem tracks; sequential vs
+    parallel; durations marked estimated
+  rehearsal: scene-scoped; simulated subsystems only; never hardware
+
+execution:
+  sequential: trigger on_cue + completion adapter = real playback
+    completion (not estimated duration)
+  parallel: identical triggers dispatch together
+  resources: director serializes conflicting surfaces; editor flags
+    provable overlaps as publish-blocking errors
+
+backward_compat:
+  - existing definitions load unchanged; unknown params preserved
+  - media.play/play_loop/play_category already accepted asset_id —
+    exposed, not re-implemented
+  - publish/rollback/launch/monitor/rehearsal APIs unchanged
+  - new validation adds warnings/errors; ONP seed stays clean
+
+deferred:
+  - drag-and-drop multitrack timeline editor
+  - live-runtime scene rehearsal (sim-only today)
+  - Experience Director SHDE provider (Sprint 6.1 keeps §16 events)

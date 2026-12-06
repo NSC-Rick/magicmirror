@@ -5,6 +5,85 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-12-05
+
+### Fixed — Runtime device routing & dependency declaration (Pi 5 commissioning)
+
+- **`default_device()`** (`studio/services/adapter.py`) selected the
+  alphabetically-first *live* device of any type — an ESP32 named
+  earlier than the mirror could win runtime traffic (media transfers
+  routed to a lighting controller). Now restricted to
+  `device_type == "runtime"` (NULL/blank treated as runtime), live
+  preferred, simulated fallback.
+- **New `resolve_runtime_device()`**: explicit `device_id` selections
+  are type-checked — choosing an ESP32 for a runtime operation returns
+  `422 unsupported_device` with a named message instead of silently
+  targeting it. Applied to media transfer/play, Control Center calls,
+  and experience deploy/execute/publish/launch/monitor paths. The
+  old "explicit id → silent fallback to default" behavior in
+  `control.py` is gone.
+- **Media Library**: explicit target-runtime picker (live vs
+  simulated labeled); transfer/play responses and toasts now name
+  the destination device; failure logs include the target name.
+- **`requests==2.32.3` added to `runtime/requirements.txt`** — the
+  Sprint 6 ESP32 health provider imports it; a fresh Pi 5 install of
+  v0.6.0 crashed at startup (manually installing `requests` was the
+  field workaround). New `tests/test_device_routing.py` walks every
+  third-party import in `runtime/` and asserts it's declared —
+  clean-environment coverage, not just a string check.
+- Tests: 15 routing/dependency regression tests; suite 386.
+
+### Changed — Experience Designer: visual authoring & cue choreography
+
+- **Experience Designer rebuilt** (`experience_lab.html`) as a creative
+  authoring surface — no JSON editing for normal work:
+  - Scene navigator: ordered list with stage, cue count, entry badge,
+    estimated duration, next-scene link, validation; add / rename /
+    duplicate / reorder / delete-with-confirm. Reordering never rewrites
+    explicit `next`/transition references.
+  - Human-readable cue cards: name, action label, asset/effect/bus
+    summary, start condition ("On scene entry", "After 2.0s", "After
+    'x' completes"), completion ("waits for it to finish"), required,
+    estimated duration; edit/duplicate/reorder/delete.
+  - Cue editor modal: categorized action picker (human labels derived
+    from `CUE_ACTION_META`, so unsupported actions can't appear),
+    human trigger + completion pickers, action-specific structured
+    fields, required flag, and an Advanced section (timeout, on_failure,
+    shared, retry, condition JSON) that preserves untouched params.
+  - Media cue editor: specific-asset vs category modes with character +
+    pick-rule controls; visual asset browser (search, character,
+    category, type, availability filters) with inline video/image
+    preview via `/media/file/{id}` — Studio-side only, never activates
+    hardware.
+  - Lighting cues: preset, zone (from Lighting Lab zones), effect,
+    color, brightness, transition; audio cues: asset/clip, bus labels,
+    gain, fades, loop, dialogue, presets and sound groups.
+  - Read-only choreography overview per scene: per-subsystem tracks
+    (media/lighting/audio/voice/physical/control) showing sequential
+    vs parallel layout, estimated durations and indeterminate marks —
+    labeled as estimates.
+  - Scene-level rehearsal: "Rehearse" jumps straight into the selected
+    scene against simulated subsystems (existing rehearsal engine —
+    still no hardware path).
+  - Header groups draft actions (Save/Validate/Rehearse) vs live
+    actions (Publish/Launch/Monitor/Rollback) with confirms on the
+    live ones.
+- **Shared contract** (`experience_contract.py`): `CUE_ACTION_META`,
+  `TRIGGER_META`, `COMPLETION_META` human-facing metadata (picker
+  contents are contract-derived — fakes impossible). New validation:
+  circular `on_cue` dependencies (error), simultaneous display-surface
+  requests (warning — the runtime already serializes them safely;
+  kept advisory so existing definitions stay deployable), unordered
+  display cues (warning), required media
+  cue completing on ack (warning), scene timeout vs known required
+  durations (warning, via new optional `resolve["duration"]`).
+- **Tests**: 22 new in `tests/test_experience_designer.py` — meta
+  coverage, all new validation rules, editor param preservation,
+  specific/category asset persistence, sequential `on_cue` +
+  adapter-completion playback, parallel dispatch, scene rehearsal,
+  sim-only rehearsal, publish blocking, ONP + stable-id compat.
+  Suite: 370.
+
 ## [0.6.0] — 2026-12-30
 
 ### Added — System Health & Diagnostics Engine (SHDE) + Studio Health Center

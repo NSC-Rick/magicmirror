@@ -36,6 +36,17 @@ Studio + Runtime foundation, media pipeline, experiences, simulated mode.
   `/api/v1/sensors`
 - Physical bench procedure: commissioning Tests A–H (pending hardware)
 
+## v0.6.1 — Experience Designer (shipped)
+- Visual cue authoring: action picker, human-readable cue cards,
+  structured per-action editors — no JSON editing for normal work
+- Asset browser + preview (specific-asset and category selection)
+- Sequential/parallel choreography via triggers + adapter completion;
+  read-only choreography overview per scene
+- New shared validation: circular deps, display-surface conflicts,
+  timeout-vs-duration, required-cue completion
+- Deferred: drag-and-drop multitrack timeline (read-only overview
+  shipped instead), live-runtime scene rehearsal
+
 ## v0.6.x — Diagnostics growth
 - Health providers for audio engine, media engine, experience
   director, network, asset store (placeholder cards today)

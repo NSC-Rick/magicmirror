@@ -37,6 +37,11 @@
     <select id="f_type" onchange="load()"><option value="">All types</option>
       {% for t in asset_types %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
     </select>
+    <select id="f_device" title="Transfer / playback target">
+      {% for d in runtime_devices %}
+      <option value="{{ d.id }}">{{ d.name }} — {{ 'live' if d.mode == 'live' else 'simulated' }}</option>
+      {% endfor %}
+    </select>
   </div>
   <table class="tbl"><thead><tr>
     <th>Preview</th><th>Name</th><th>Type</th><th>Category</th><th>Character</th>
@@ -185,11 +190,19 @@ function preview(id, type, name) {
 }
 
 async function transfer(id) {
-  try { const r = await post('/media/api/' + id + '/transfer'); toast('Transferred to runtime'); }
+  const dev = document.getElementById('f_device').value;
+  const devName = document.getElementById('f_device')
+    .selectedOptions[0]?.textContent || 'runtime';
+  try { const r = await post('/media/api/' + id + '/transfer',
+      {device_id: dev || undefined});
+    toast('Transferred to ' + ((r.device && r.device.name) || devName)); }
   catch (e) { toast('Transfer failed: ' + e.message, 'err'); }
 }
 async function play(id) {
-  try { await post('/media/api/' + id + '/play'); toast('Playback acknowledged by runtime'); }
+  const dev = document.getElementById('f_device').value;
+  try { const r = await post('/media/api/' + id + '/play',
+      {device_id: dev || undefined});
+    toast('Playback on ' + ((r.device && r.device.name) || 'runtime')); }
   catch (e) { toast('Play failed: ' + e.message, 'err'); }
 }
 async function del(id) {
