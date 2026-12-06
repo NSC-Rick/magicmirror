@@ -148,10 +148,25 @@ def api_diagnostics(device_id):
         return jsonify(err(e.code, str(e))), 502
 
 
-def _validate_display_cfg(payload):
-    """Studio-side validation of display config (mirrors runtime rules)."""
+def _validate_display_cfg(payload, display_size=None):
+    """Studio-side validation of display config (mirrors runtime rules).
+    display_size {w,h} drives the dynamic per-axis offset limits."""
     from runtime.display import validate_display_config
-    return validate_display_config(payload)
+    return validate_display_config(payload, display_size)
+
+
+def _display_size_for(device, payload):
+    """Best-known logical display dims for offset-limit validation:
+    incoming resolution wins, then the device's saved resolution."""
+    for src in (payload or {}, device.display_config_dict or {}):
+        res = src.get("resolution")
+        if res:
+            try:
+                w, h = str(res).lower().split("x")
+                return {"w": int(w), "h": int(h)}
+            except (ValueError, AttributeError):
+                pass
+    return None
 
 
 @bp.route("/api/<device_id>/display", methods=["GET"])
@@ -177,7 +192,7 @@ def api_display_save(device_id):
         return jsonify(err(C.ERR_NOT_FOUND, "device not found")), 404
     p = request.get_json(force=True, silent=True) or {}
     apply_to_device = bool(p.pop("apply", True))
-    cfg, problems = _validate_display_cfg(p)
+    cfg, problems = _validate_display_cfg(p, _display_size_for(device, p))
     if problems:
         return jsonify(err(C.ERR_VALIDATION, "; ".join(problems))), 400
     device.display_config_dict = cfg

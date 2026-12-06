@@ -5,6 +5,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.5] — 2026-12-05
+
+### Changed — dynamic offset limits
+
+- The fixed ±500 px offset cap is replaced by dynamic per-axis limits:
+  `offset_x` may span ±display-width and `offset_y` ±display-height of
+  the logical display — e.g. ±1080/±1920 on the 1080×1920 portrait
+  mirror. Content-visibility clamping (≥1px kept) is unchanged.
+- Applies everywhere offsets are handled: runtime API validation
+  (`display.offset_limits`, used by `validate_display_config`), Studio
+  sliders/numeric inputs/nudge bounds (set from detected dims on page
+  load), Studio-side validation, persisted `.display.json`, the VLC
+  canvas filter and the ffmpeg baked-canvas path.
+- Resolution changes land before offset validation — a payload carrying
+  a new resolution plus wide offsets clamps against the new dims.
+- Unknown-dimension fallback is now a wide sanity bound (±8192), so
+  detection failures never silently restrict calibration.
+- Tests: dynamic-limit validation, engine API boundary, same-request
+  resolution+offset, fallback bounds; suite green.
+
 ## [0.6.4] — 2026-12-05
 
 ### Fixed — display positioning validation failure (physical Pi 5)

@@ -16,16 +16,35 @@ are unknown (asset metadata absent), offsets are skipped and reported.
 from shared import constants as C
 
 
-def validate_display_config(cfg):
+def offset_limits(display_size):
+    """Per-axis offset bounds from the logical display dimensions:
+    ((-w, +w), (-h, +h)) — an offset larger than the display axis can only
+    ever push content fully off-screen (visibility clamping keeps ≥1px,
+    but values beyond the bound are meaningless). Falls back to the
+    absolute DISPLAY_LIMITS sanity bound when dims are unknown."""
+    ds = display_size or {}
+    try:
+        w, h = int(ds.get("w") or 0), int(ds.get("h") or 0)
+    except (TypeError, ValueError):
+        w = h = 0
+    if w and h:
+        return (-w, w), (-h, h)
+    return C.DISPLAY_LIMITS["offset_x"], C.DISPLAY_LIMITS["offset_y"]
+
+
+def validate_display_config(cfg, display_size=None):
     """Normalize + validate a display config dict.
 
     Returns (config, problems). Unknown keys are dropped; out-of-range
-    numbers are clamped into DISPLAY_LIMITS; bad enums are flagged.
+    numbers are clamped into dynamic per-axis display limits
+    (offset_limits(display_size)) or the DISPLAY_LIMITS fallback; bad
+    enums are flagged.
     """
     out = dict(C.DISPLAY_DEFAULTS)
     problems = []
     if not isinstance(cfg, dict):
         return out, ["display config must be an object"]
+    (ox_lo, ox_hi), (oy_lo, oy_hi) = offset_limits(display_size)
 
     if "scaling_mode" in cfg:
         if cfg["scaling_mode"] in C.SCALING_MODES:
@@ -41,9 +60,15 @@ def validate_display_config(cfg):
                 problems.append("orientation_degrees must be 0/90/180/270")
         except (TypeError, ValueError):
             problems.append("orientation_degrees must be an integer")
-    for key in ("scale_percent", "offset_x", "offset_y"):
+    if "scale_percent" in cfg:
+        lo, hi = C.DISPLAY_LIMITS["scale_percent"]
+        try:
+            out["scale_percent"] = max(lo, min(hi, int(cfg["scale_percent"])))
+        except (TypeError, ValueError):
+            problems.append("scale_percent must be an integer")
+    for key, (lo, hi) in (("offset_x", (ox_lo, ox_hi)),
+                          ("offset_y", (oy_lo, oy_hi))):
         if key in cfg:
-            lo, hi = C.DISPLAY_LIMITS[key]
             try:
                 out[key] = max(lo, min(hi, int(cfg[key])))
             except (TypeError, ValueError):

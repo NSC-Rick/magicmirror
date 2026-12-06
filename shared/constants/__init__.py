@@ -434,8 +434,12 @@ DISPLAY_DEFAULTS = {
 
 DISPLAY_LIMITS = {
     "scale_percent": (50, 150),
-    "offset_x": (-500, 500),
-    "offset_y": (-500, 500),
+    # Offsets are dynamically limited to ±display dimension per axis when
+    # the logical resolution is known (see display.offset_limits). These
+    # are the absolute sanity bounds for unknown-dimension cases only —
+    # wide enough for any real display (8K).
+    "offset_x": (-8192, 8192),
+    "offset_y": (-8192, 8192),
 }
 
 # ---------------------------------------------------------------------------
@@ -564,7 +568,7 @@ RENDERING_MODES = [
 APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
-VERSION = "0.6.4"
+VERSION = "0.6.5"
 
 
 # ---------------------------------------------------------------------------

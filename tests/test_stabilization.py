@@ -1200,3 +1200,49 @@ def test_filter_mode_still_attaches_video_filter(monkeypatch, tmp_path):
     assert plan is None
     filt = [o for o in media.options if o.startswith("video-filter")]
     assert filt and "croppadd" in filt[0]
+
+
+def test_dynamic_offset_limits_at_engine(monkeypatch, tmp_path):
+    """API boundary: offsets up to ±display-dimension accepted and stored;
+    beyond clamps to the dimension — the fixed ±500 cap is gone."""
+    monkeypatch.setitem(sys.modules, "vlc", _fake_vlc_module())
+    from runtime.media_engine import MediaEngine
+    from runtime.config import Config as RuntimeConfig
+
+    cfg = RuntimeConfig({
+        "device_id": "t", "api_token": "t",
+        "media_dir": str(tmp_path / "m"),
+        "log_file": str(tmp_path / "l" / "r.log"),
+        "player": "libvlc", "state_timeouts": {},
+        "display": {"resolution": "1080x1920"},
+    })
+    eng = MediaEngine(cfg)
+    problems, _ = eng.set_display_config(
+        {"offset_x": 1080, "offset_y": -1920})
+    assert not problems
+    assert eng.display_cfg["offset_x"] == 1080
+    assert eng.display_cfg["offset_y"] == -1920
+    # beyond the display dims -> clamped to the axis limit, not rejected
+    eng.set_display_config({"offset_x": 1500, "offset_y": -5000})
+    assert eng.display_cfg["offset_x"] == 1080
+    assert eng.display_cfg["offset_y"] == -1920
+
+
+def test_resolution_change_expands_limits_same_request(monkeypatch, tmp_path):
+    """A payload that sets a bigger resolution AND a wide offset must
+    validate against the NEW dims, not the previous ones."""
+    monkeypatch.setitem(sys.modules, "vlc", _fake_vlc_module())
+    from runtime.media_engine import MediaEngine
+    from runtime.config import Config as RuntimeConfig
+
+    cfg = RuntimeConfig({
+        "device_id": "t", "api_token": "t",
+        "media_dir": str(tmp_path / "m"),
+        "log_file": str(tmp_path / "l" / "r.log"),
+        "player": "libvlc", "state_timeouts": {},
+        "display": {"resolution": "600x1024"},
+    })
+    eng = MediaEngine(cfg)
+    eng.set_display_config({"resolution": "1080x1920",
+                            "offset_y": 1500})
+    assert eng.display_cfg["offset_y"] == 1500  # within ±1920 now

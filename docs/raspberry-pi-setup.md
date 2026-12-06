@@ -46,8 +46,8 @@ screenshot_enabled: true
 display:
   scaling_mode: fit         # fit | fill | stretch
   scale_percent: 100        # 50–150
-  offset_x: 0               # ±500 px
-  offset_y: 0
+  offset_x: 0               # ±display-width px (dynamic limit)
+  offset_y: 0               # ±display-height px
   fullscreen: true
   hide_cursor: true
   background_color: "#000000"

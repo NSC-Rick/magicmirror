@@ -166,6 +166,12 @@ async function load() {
     const det = rt.detected || {};
     if (det.width) { DISP = {w: det.width, h: det.height}; }
     else if (rt.size) { DISP = {w: rt.size.w, h: rt.size.h}; }
+    // Dynamic offset limits: ±display dimension per axis (not a fixed cap)
+    OX_LIM = [-DISP.w, DISP.w]; OY_LIM = [-DISP.h, DISP.h];
+    for (const [el, lim] of [[c_ox, OX_LIM], [ox_v, OX_LIM],
+                             [c_oy, OY_LIM], [oy_v, OY_LIM]]) {
+      el.min = lim[0]; el.max = lim[1];
+    }
     document.getElementById('det_res').textContent = det.width ? `${det.width} × ${det.height}` : 'unavailable';
     document.getElementById('det_orient').textContent = det.orientation || '—';
     document.getElementById('det_hz').textContent = det.refresh_hz ? det.refresh_hz + ' Hz' : '—';
@@ -193,7 +199,7 @@ function setCfg(c) {
   c_bg.value = c.background_color || '#000000';
 }
 
-const OX_LIM = {{ limits.offset_x | tojson }}, OY_LIM = {{ limits.offset_y | tojson }};
+let OX_LIM = {{ limits.offset_x | tojson }}, OY_LIM = {{ limits.offset_y | tojson }};
 function nudge(axis, d) {
   const el = axis === 'x' ? c_ox : c_oy, lim = axis === 'x' ? OX_LIM : OY_LIM;
   el.value = Math.max(lim[0], Math.min(lim[1], parseInt(el.value || 0) + d));

@@ -30,8 +30,8 @@ display:
   # resolution: "600x1024"   # optional override; detected automatically
   scaling_mode: fit          # fit | fill | stretch
   scale_percent: 100         # 50-150
-  offset_x: 0                # -500..500 px
-  offset_y: 0
+  offset_x: 0                # ±display-width px (dynamic limit)
+  offset_y: 0                # ±display-height px
   orientation_degrees: 0     # informational; OS owns actual rotation
   fullscreen: true
   hide_cursor: true

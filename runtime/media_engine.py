@@ -672,19 +672,6 @@ class LibVlcBackend(PlayerBackend):
         self._player.set_media(media)
         self._player.play()
 
-    @staticmethod
-    def _image_dims(path):
-        """IHDR dims for PNG sources — offsets work for image assets even
-        when asset meta was never probed (no ffprobe at upload)."""
-        try:
-            if str(path).lower().endswith(".png"):
-                ok, info = dmod.validate_png(Path(path).read_bytes())
-                if ok and info.get("width") and info.get("height"):
-                    return int(info["width"]), int(info["height"])
-        except Exception:
-            pass
-        return 0, 0
-
     def play(self, path, loop=False, media_type=None, meta=None, start_ms=None):
         self.ensure_underlay()
         player = self._ensure_player()
@@ -1012,13 +999,15 @@ class NullBackend(PlayerBackend):
 class MediaEngine:
     def __init__(self, config, on_event=None):
         self.config = config
-        self.display_cfg, problems = dmod.validate_display_config(
-            getattr(config, "display", {}) or {})
-        if problems:
-            log.warning("display config problems: %s", problems)
         # Always a dict (empty when undetected) so the backend's shared
         # reference can be mutated in place when geometry is learned later.
         self.display_size = self._detect_display_size(config) or {}
+        # Detected/configured dims are needed BEFORE validation — offset
+        # limits are ±display-dimension dynamic, not the old fixed ±500.
+        self.display_cfg, problems = dmod.validate_display_config(
+            getattr(config, "display", {}) or {}, self.display_size)
+        if problems:
+            log.warning("display config problems: %s", problems)
         self.tracker = PlaybackTracker(backend_name="pending")
         self._on_event_cb = on_event
         self.backend = self._select_backend(config)
@@ -1142,12 +1131,10 @@ class MediaEngine:
         backend holds references to these exact dicts. Rebinding them was
         the v0.2.0 defect that made every calibration control a no-op.
         """
-        merged = {**self.display_cfg, **(cfg or {})}
-        new_cfg, problems = dmod.validate_display_config(merged)
-        self.display_cfg.clear()
-        self.display_cfg.update(new_cfg)
+        # Resolution changes must land before validation — offset limits
+        # are ±display-dimension and must clamp against the NEW dims.
         applied = {"applied_now": [], "pending": [], "unsupported": []}
-
+        problems = []
         disp = (cfg or {}).get("resolution")
         if disp:
             try:
@@ -1159,6 +1146,12 @@ class MediaEngine:
                 applied["applied_now"].append("resolution")
             except (ValueError, AttributeError):
                 problems.append("resolution must be like 600x1024")
+        merged = {**self.display_cfg, **(cfg or {})}
+        new_cfg, val_problems = dmod.validate_display_config(
+            merged, self.display_size)
+        problems.extend(val_problems)
+        self.display_cfg.clear()
+        self.display_cfg.update(new_cfg)
 
         # Non-black background is outside libvlc's letterbox colour control —
         # stored for Studio preview/test pattern but reported honestly.

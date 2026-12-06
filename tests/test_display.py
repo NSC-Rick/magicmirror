@@ -16,7 +16,21 @@ def test_validate_clamps_ranges():
     cfg, problems = validate_display_config(
         {"scale_percent": 500, "offset_x": -9999, "offset_y": 9999})
     assert cfg["scale_percent"] == 150
-    assert cfg["offset_x"] == -500 and cfg["offset_y"] == 500
+    # no display dims -> absolute sanity fallback bound
+    assert cfg["offset_x"] == -8192 and cfg["offset_y"] == 8192
+
+
+def test_validate_dynamic_offset_limits():
+    """Offset bounds follow the logical display dims: a 1080x1920 portrait
+    display accepts ±1080 X / ±1920 Y, clamping only beyond that."""
+    disp = {"w": 1080, "h": 1920}
+    cfg, problems = validate_display_config(
+        {"offset_x": 1080, "offset_y": -1920}, disp)
+    assert not problems
+    assert cfg["offset_x"] == 1080 and cfg["offset_y"] == -1920
+    cfg, _ = validate_display_config(
+        {"offset_x": 1081, "offset_y": -1921}, disp)
+    assert cfg["offset_x"] == 1080 and cfg["offset_y"] == -1920
 
 
 def test_validate_rejects_bad_values():
