@@ -46,6 +46,11 @@
         <select id="c_trans">
           {% for t in transitions %}<option value="{{ t }}">{{ t.replace('_',' ') }}</option>{% endfor %}
         </select></div>
+      <div><label>Positioning</label>
+        <select id="c_pos">
+          <option value="filter">VLC filter (instant)</option>
+          <option value="bake">Baked canvas (ffmpeg — reliable)</option>
+        </select></div>
       <div><label>Horizontal offset (px): <input type="number" id="ox_v" value="0"
           style="width:70px" min="{{ limits.offset_x[0] }}" max="{{ limits.offset_x[1] }}"
           oninput="c_ox.value=this.value;preview()"></label>
@@ -183,6 +188,7 @@ function setCfg(c) {
   c_ox.value = c.offset_x ?? 0; ox_v.value = c_ox.value;
   c_oy.value = c.offset_y ?? 0; oy_v.value = c_oy.value;
   c_trans.value = c.transition || 'direct_cut';
+  c_pos.value = c.positioning_mode || 'filter';
   c_cursor.value = String(c.hide_cursor !== false);
   c_bg.value = c.background_color || '#000000';
 }
@@ -206,6 +212,7 @@ function cfg() {
     offset_x: parseInt(c_ox.value),
     offset_y: parseInt(c_oy.value),
     transition: c_trans.value,
+    positioning_mode: c_pos.value,
     hide_cursor: c_cursor.value === 'true',
     background_color: c_bg.value,
   };

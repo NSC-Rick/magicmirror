@@ -200,6 +200,36 @@ on hardware**. Simulated paths are covered by automated tests
   → departure → recovery → `experience_completed`, cooldown set.
 - Reproduce any run from `/experiences/log?exec_id=…`.
 
+## v0.6.4 — Positioning validation fix (Pi 5)
+
+v0.6.3's VLC-filter canvas produced no visible movement on the
+physical mirror. v0.6.4 removes both candidate failure surfaces:
+runtime-side ffprobe for missing asset dims, and a `positioning_mode`
+setting — `"bake"` renders each clip onto a display-resolution canvas
+via ffmpeg (deterministic pixels, no VLC filters involved), `"filter"`
+keeps the v0.6.3 approach.
+
+**Physical validation — perform on the Pi 5 (owner: Rick)**:
+
+1. Deploy v0.6.4 (`git pull`, restart `magicmirror-runtime`).
+2. **Run the standalone diagnostic first** (no Studio needed):
+   `bash scripts/display_diagnostics.sh` — watch each timed test and
+   answer its y/n prompts; it tells you which mechanism works and
+   writes `/tmp/mm_display_diag.log` (send it back if anything fails).
+3. If test B/C fail but D passes → in Studio → Devices → Pi → Display,
+   set **Positioning = Baked canvas (ffmpeg)** → Apply.
+4. Re-run the v0.6.3 checks: `offset_y +100` during playback → content
+   down ~100 px; `-100` up; offsets+scale combined; Center resets;
+   restart persists geometry; image asset positions identically.
+   NOTE: first play of each asset+geometry transcodes for a few seconds
+   (status shows `starting`); subsequent plays are instant (cached in
+   `media/.canvas/`).
+5. Diagnostics: `backend_geometry` now reports `positioning` (bake or
+   filter), `dim_source` (meta/ffprobe/ihdr), and `offsets_skipped`
+   with real reasons — "applied" is never claimed for skipped geometry.
+6. Regression sweep: no desktop frames at any transition; mixer still
+   controls baked clips (audio track is preserved into the canvas file).
+
 ## v0.6.3 — Display geometry & content positioning (Pi 5 re-verification)
 
 **Defect**: Studio offset controls reported applied but produced no

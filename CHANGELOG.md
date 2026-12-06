@@ -5,6 +5,45 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.4] — 2026-12-05
+
+### Fixed — display positioning validation failure (physical Pi 5)
+
+v0.6.3's canvas-filter approach passed all geometry tests but produced
+no visible movement on the physical mirror. Root cause could not be
+confirmed without hardware evidence (two candidates: video dimensions
+absent → filter never attached but still reported "applied"; or VLC's
+`video-filter` chain being silently dropped on the Pi's decode/vout
+path). This release removes both failure surfaces:
+
+- **Runtime-side ffprobe fallback**: video dimensions are now probed on
+  the Runtime itself when asset meta lacks width/height (assets uploaded
+  while Studio had no ffprobe) — offsets can no longer be silently
+  skipped for unprobed MP4s. (`dim_source` now reports meta/ffprobe/ihdr.)
+- **`positioning_mode` display setting**: `"filter"` (existing VLC
+  video-filter canvas) or `"bake"` — ffmpeg pre-renders each clip onto a
+  display-resolution black canvas, cached per asset+geometry. The baked
+  file needs no VLC filters at all, so positioning cannot be dropped by
+  the decode/vout path. Works identically on libvlc and cvlc backends
+  (gives cvlc offset support it never had), preserves audio for the
+  mixer, and never touches original assets. First play per
+  asset+geometry transcodes asynchronously; cached plays are instant.
+- **Internal frames fixed**: black surface / test pattern no longer
+  carry calibration filters (a stray bake of `.black.png` would have
+  stalled the surface).
+- **Play-time dims leak fixed**: the previous clip's vout size is no
+  longer usable as source dims for the new media.
+- **Diagnostics**: `last_geometry` reports `positioning`
+  (filter/bake), `dim_source`, `offsets_skipped` (now also carries bake
+  failures — a failed bake falls back to the original clip with an
+  honest diagnostic, never a hard error).
+- **Standalone diagnostic**: `scripts/display_diagnostics.sh` runs a
+  timed A/B/C/D/E sequence on the Pi (baseline → VLC filter → SW decode
+  → ffmpeg-baked → verbose chain verdict) proving which mechanism
+  works, with a shareable log.
+- Tests: 15 new (bake spec/argv, ffprobe fallback, internal guard,
+  async bake flow, failure fallback, config validation); suite 444.
+
 ## [0.6.3] — 2026-12-05
 
 ### Fixed — display geometry & content positioning (Pi 5 commissioning)

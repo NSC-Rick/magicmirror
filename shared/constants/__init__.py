@@ -411,6 +411,7 @@ ANIMATION_FALLBACKS = {
 
 SCALING_MODES = ["fit", "fill", "stretch"]
 ORIENTATION_DEGREES = [0, 90, 180, 270]
+POSITIONING_MODES = ["filter", "bake"]
 
 DISPLAY_DEFAULTS = {
     "scaling_mode": "fit",
@@ -423,6 +424,12 @@ DISPLAY_DEFAULTS = {
     "background_color": "#000000",
     "transition": TRANSITION_DIRECT,
     "persistent_underlay": True,  # black underlay window covers vout gaps
+    # "filter": VLC video-filter canvas (instant, depends on the VLC filter
+    # chain executing — v0.6.3 proved unreliable on the physical Pi).
+    # "bake": pre-render each clip onto a display-res canvas via ffmpeg
+    # (deterministic pixels, immune to VLC filter-chain issues; first play
+    # per asset+geometry transcodes — cached afterwards).
+    "positioning_mode": "filter",
 }
 
 DISPLAY_LIMITS = {
@@ -557,7 +564,7 @@ RENDERING_MODES = [
 APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
-VERSION = "0.6.3"
+VERSION = "0.6.4"
 
 
 # ---------------------------------------------------------------------------

@@ -1047,3 +1047,156 @@ def test_last_geometry_reports_offset_diagnostics(monkeypatch, tmp_path):
     assert g["offset_requested"] == [0, 30]
     assert g["content_rect"][1] == 30       # display-px position
     assert g["canvas"] == [750, 1280]       # 600/0.8 x 1024/0.8
+
+
+# ---------------------------------------------------------------------------
+# Canvas bake path — positioning_mode="bake" (v0.6.3 physical failure fix)
+# ---------------------------------------------------------------------------
+
+def _bake_backend(monkeypatch, tmp_path, extra_cfg=None):
+    cfg = {"hide_cursor": False, "fullscreen": True,
+           "positioning_mode": "bake", "offset_y": 100}
+    cfg.update(extra_cfg or {})
+    return _libvlc_backend(monkeypatch, display_cfg=cfg,
+                           display_size={"w": 1080, "h": 1920}), cfg
+
+
+def test_bake_plan_produced_when_enabled(monkeypatch, tmp_path):
+    """bake mode + offsets + known dims => async bake plan, no video-filter."""
+    (backend, tracker), _ = _bake_backend(monkeypatch, tmp_path)
+    backend._canvas_dir = tmp_path / ".canvas"
+    clip = tmp_path / "c.mp4"; clip.write_bytes(b"\x00")
+    meta = {"width": 720, "height": 1280}
+    media, plan = backend._media_with_options(
+        clip, False, meta, media_type="video")
+    assert plan is not None and "skipped" not in plan
+    assert plan["spec"]["canvas"] == [1080, 1920]
+    assert plan["spec"]["y"] == 100
+    assert plan["dst"].parent == tmp_path / ".canvas"
+    assert not any(o.startswith("video-filter") for o in media.options)
+
+
+def test_bake_plan_none_without_need(monkeypatch, tmp_path):
+    """bake mode but zero offsets + defaults => no bake, plain media."""
+    (backend, _), _ = _bake_backend(
+        monkeypatch, tmp_path,
+        {"offset_y": 0, "offset_x": 0, "scale_percent": 100,
+         "scaling_mode": "fit"})
+    clip = tmp_path / "c.mp4"; clip.write_bytes(b"\x00")
+    media, plan = backend._media_with_options(
+        clip, False, {"width": 720, "height": 1280}, media_type="video")
+    assert plan is None
+    assert not any(o.startswith("video-filter") for o in media.options)
+
+
+def test_bake_plan_skips_when_dims_unknown(monkeypatch, tmp_path):
+    """No meta + no ffprobe + non-PNG => honest skip diagnostic."""
+    (backend, _), _ = _bake_backend(monkeypatch, tmp_path)
+    monkeypatch.setattr("runtime.media_engine.dmod.ffprobe_dims",
+                        lambda p: (0, 0))
+    clip = tmp_path / "c.mp4"; clip.write_bytes(b"\x00")
+    media, plan = backend._media_with_options(clip, False, {},
+                                              media_type="video")
+    assert plan is None   # bake collapsed to honest skip diagnostic
+    assert "dimensions unknown" in backend._offsets_skipped
+
+
+def test_source_dims_ffprobe_fallback(monkeypatch, tmp_path):
+    """The v0.6.3 silent-skip fix: empty meta falls back to runtime ffprobe."""
+    monkeypatch.setattr("runtime.media_engine.dmod.ffprobe_dims",
+                        lambda p: (720, 1280))
+    w, h, src = backend_dims(tmp_path / "c.mp4", {})
+    assert (w, h, src) == (720, 1280, "ffprobe")
+
+
+def backend_dims(path, meta):
+    from runtime.media_engine import _source_dims
+    return _source_dims(path, meta)
+
+
+def test_internal_frames_skip_positioning(monkeypatch, tmp_path):
+    """Internal surfaces (black frame / test pattern) must never carry
+    filters or bakes — a stray bake of .black.png would stall the surface."""
+    (backend, tracker), _ = _bake_backend(monkeypatch, tmp_path)
+    tracker.internal = True
+    img = tmp_path / ".black.png"
+    img.write_bytes(__import__("runtime.display", fromlist=["dmod"])
+                    .black_png_bytes(64, 64))
+    media, plan = backend._media_with_options(img, True, {},
+                                              media_type="image")
+    assert plan is None
+    assert not any(o.startswith("video-filter") for o in media.options)
+
+
+def test_bake_then_play_swaps_canvas(monkeypatch, tmp_path):
+    """Full async bake flow: play() -> bake thread -> baked file plays,
+    geometry apply neutralized (scale 0)."""
+    (backend, tracker), _ = _bake_backend(monkeypatch, tmp_path)
+    backend._canvas_dir = tmp_path / ".canvas"
+    clip = tmp_path / "c.mp4"; clip.write_bytes(b"\x00")
+
+    class _Proc:
+        returncode = 0
+        def __init__(self, args, **kw):
+            # simulate ffmpeg writing the dst file
+            args[-1] and open(args[-1], "wb").write(b"baked")
+        def communicate(self, timeout=None):
+            return "", ""
+        def poll(self):
+            return self.returncode
+    monkeypatch.setattr("runtime.media_engine.subprocess.Popen", _Proc)
+
+    handle = backend.play(clip, media_type="video",
+                          meta={"width": 720, "height": 1280})
+    for _ in range(100):          # let the bake thread run
+        if backend._player.played and backend._baked:
+            break
+        __import__("time").sleep(0.02)
+    assert backend._baked == (1080, 1920)
+    played_path = backend._inst.medias[-1].path
+    assert ".canvas" in str(played_path)
+
+    # geometry apply on a baked file: scale 0 (autoscale), no filter
+    backend._apply_geometry_now()
+    g = backend.last_geometry
+    assert g["positioning"] == "bake"
+    assert backend._player.scale == 0
+    assert g["offset_requested"] == [0, 100]
+
+
+def test_bake_failure_falls_back_to_original(monkeypatch, tmp_path):
+    (backend, tracker), _ = _bake_backend(monkeypatch, tmp_path)
+    backend._canvas_dir = tmp_path / ".canvas"
+    clip = tmp_path / "c.mp4"; clip.write_bytes(b"\x00")
+
+    class _BadProc:
+        returncode = 1
+        def __init__(self, *a, **kw): pass
+        def communicate(self, timeout=None):
+            return "", "encode exploded"
+        def poll(self):
+            return self.returncode
+    monkeypatch.setattr("runtime.media_engine.subprocess.Popen", _BadProc)
+
+    backend.play(clip, media_type="video",
+                 meta={"width": 720, "height": 1280})
+    for _ in range(100):
+        if "bake failed" in str(backend._offsets_skipped or ""):
+            break
+        __import__("time").sleep(0.02)
+    assert "bake failed" in backend._offsets_skipped
+    assert backend._baked is None
+    assert backend._player.played  # original played unpositioned
+
+
+def test_filter_mode_still_attaches_video_filter(monkeypatch, tmp_path):
+    """positioning_mode=filter (default) keeps the video-filter path."""
+    cfg = {"hide_cursor": False, "fullscreen": True, "offset_y": 100}
+    backend, _ = _libvlc_backend(monkeypatch, display_cfg=cfg,
+                                 display_size={"w": 1080, "h": 1920})
+    clip = tmp_path / "c.mp4"; clip.write_bytes(b"\x00")
+    media, plan = backend._media_with_options(
+        clip, False, {"width": 720, "height": 1280}, media_type="video")
+    assert plan is None
+    filt = [o for o in media.options if o.startswith("video-filter")]
+    assert filt and "croppadd" in filt[0]

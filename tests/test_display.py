@@ -149,3 +149,115 @@ def test_render_geometry_shape():
 def test_canvas_no_dims_no_apply():
     g = canvas_geometry("fit", 0, 0, 1080, 1920, offset_y=100)
     assert g["applied"] is False and g["filter"] == ""
+
+
+# ---------------------------------------------------------------------------
+# Canvas bake (positioning_mode="bake") — display.py spec + argv
+# ---------------------------------------------------------------------------
+
+from runtime.display import (canvas_bake_spec, bake_ffmpeg_args,  # noqa: E402
+                             bake_cache_key, ffprobe_dims)
+
+
+def test_bake_spec_centered_fit():
+    # 720x1280 on 1080x1920, fit @100%: fills the canvas exactly.
+    s = canvas_bake_spec("fit", 720, 1280, 1080, 1920, 100, 0, 0)
+    assert s["canvas"] == [1080, 1920]
+    assert (s["sw"], s["sh"]) == (1080, 1920)
+    assert (s["x"], s["y"]) == (0, 0)
+
+
+def test_bake_spec_offset_down_commissioning_geometry():
+    # Rick's geometry: 720x1280 asset on 1080x1920, offset_y +100.
+    s = canvas_bake_spec("fit", 720, 1280, 1080, 1920, 100, 0, 100)
+    assert s["y"] == 100
+    assert s["x"] == 0
+    assert (s["sw"], s["sh"]) == (1080, 1920)   # content overflows bottom
+
+
+def test_bake_spec_offset_up_negative_origin():
+    s = canvas_bake_spec("fit", 720, 1280, 1080, 1920, 100, 0, -100)
+    assert s["y"] == -100   # negative overlay origin — ffmpeg clips
+
+
+def test_bake_spec_scale_and_offset():
+    # 90% of 1080x1920 content centered then +50y
+    s = canvas_bake_spec("fit", 720, 1280, 1080, 1920, 90, 0, 50)
+    assert s["sw"] == 972 and s["sh"] == 1728   # even dims for yuv420p
+    assert s["x"] == (1080 - 972) // 2          # centered horizontally
+    assert s["y"] == (1920 - 1728) // 2 + 50
+
+
+def test_bake_spec_stretch_ignores_aspect():
+    s = canvas_bake_spec("stretch", 720, 1280, 1080, 1920, 100, 0, 0)
+    assert (s["sw"], s["sh"]) == (1080, 1920)
+
+
+def test_bake_spec_even_dims_enforced():
+    # 1080/720 = 1.5 -> odd intermediate must round to even
+    s = canvas_bake_spec("fit", 720, 1280, 1080, 1920, 95, 0, 0)
+    assert s["sw"] % 2 == 0 and s["sh"] % 2 == 0
+
+
+def test_bake_spec_clamped_to_visible():
+    # huge offset — at least 1px stays on the canvas
+    s = canvas_bake_spec("fit", 720, 1280, 1080, 1920, 100, 9999, 0)
+    assert s["x"] <= 1080 - 1
+    s = canvas_bake_spec("fit", 720, 1280, 1080, 1920, 100, -9999, 0)
+    assert s["x"] >= -s["sw"] + 1
+
+
+def test_bake_spec_no_dims():
+    assert canvas_bake_spec("fit", 0, 0, 1080, 1920) is None
+    assert canvas_bake_spec("fit", 720, 1280, 0, 0) is None
+
+
+def test_bake_ffmpeg_args_video():
+    spec = {"sw": 1080, "sh": 1920, "x": 0, "y": 100, "canvas": [1080, 1920]}
+    a = bake_ffmpeg_args("in.mp4", "out.mp4", spec)
+    assert a[:2] == ["ffmpeg", "-y"]
+    fc = a[a.index("-filter_complex") + 1]
+    assert "scale=1080:1920" in fc and "overlay=0:100:shortest=1" in fc
+    assert "-map" in a and "1:a?" in a       # audio preserved -> mixer works
+    assert "libx264" in a and "yuv420p" in a
+
+
+def test_bake_ffmpeg_args_image_single_frame():
+    spec = {"sw": 972, "sh": 1728, "x": 54, "y": 146, "canvas": [1080, 1920]}
+    a = bake_ffmpeg_args("in.png", "out.png", spec, is_image=True)
+    assert "-frames:v" in a
+    fc = a[a.index("-filter_complex") + 1]
+    assert "scale=972:1728" in fc and "overlay=54:146" in fc
+
+
+def test_bake_cache_key_stable_and_sensitive(tmp_path):
+    f = tmp_path / "a.mp4"; f.write_bytes(b"x")
+    spec = {"sw": 1080, "sh": 1920, "x": 0, "y": 100, "canvas": [1080, 1920]}
+    k1 = bake_cache_key(f, spec, "fit", 100, 0, 100)
+    assert bake_cache_key(f, spec, "fit", 100, 0, 100) == k1
+    assert bake_cache_key(f, spec, "fit", 100, 0, 200) != k1   # offset change
+    assert bake_cache_key(f, spec, "fit", 90, 0, 100) != k1    # scale change
+
+
+def test_ffprobe_dims_parses_stream(monkeypatch):
+    import json as _json
+    import subprocess
+    monkeypatch.setattr("runtime.display.shutil.which", lambda x: "/bin/ffprobe")
+
+    class _R:
+        returncode = 0
+        stdout = _json.dumps({"streams": [{"width": 720, "height": 1280}]})
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _R())
+    assert ffprobe_dims("x.mp4") == (720, 1280)
+
+
+def test_ffprobe_dims_missing_binary(monkeypatch):
+    monkeypatch.setattr("runtime.display.shutil.which", lambda x: None)
+    assert ffprobe_dims("x.mp4") == (0, 0)
+
+
+def test_validate_positioning_mode():
+    cfg, problems = validate_display_config({"positioning_mode": "bake"})
+    assert not problems and cfg["positioning_mode"] == "bake"
+    cfg, problems = validate_display_config({"positioning_mode": "nope"})
+    assert problems and cfg["positioning_mode"] == "filter"  # default kept

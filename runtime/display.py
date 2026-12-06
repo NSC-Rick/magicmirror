@@ -62,6 +62,12 @@ def validate_display_config(cfg):
             out["transition"] = cfg["transition"]
         else:
             problems.append(f"invalid transition '{cfg['transition']}'")
+    if "positioning_mode" in cfg:
+        if cfg["positioning_mode"] in C.POSITIONING_MODES:
+            out["positioning_mode"] = cfg["positioning_mode"]
+        else:
+            problems.append(
+                f"invalid positioning_mode '{cfg['positioning_mode']}'")
     return out, problems
 
 
@@ -195,6 +201,117 @@ def render_geometry(mode, vid_w, vid_h, disp_w, disp_h,
         out["displayed"] = {"w": round(vid_w * g["scale"]),
                             "h": round(vid_h * g["scale"])}
     return out
+
+
+# ---------------------------------------------------------------------------
+# Canvas bake (ffmpeg pre-render) — positioning independent of VLC's filter
+# chain. A display-resolution canvas file is rendered once per
+# (asset, geometry) and cached; playback then needs no video-filter at all,
+# so the result cannot be silently dropped by the decoder/vout path.
+# ---------------------------------------------------------------------------
+
+import hashlib  # noqa: E402
+import json     # noqa: E402
+import shutil   # noqa: E402
+import subprocess  # noqa: E402
+
+
+def canvas_bake_spec(mode, vid_w, vid_h, disp_w, disp_h,
+                     scale_percent=100, offset_x=0, offset_y=0):
+    """Placement for a baked canvas, all in *display* pixels:
+    {"sw","sh" (scaled content size, even), "x","y" (origin, may be
+    negative — ffmpeg overlay clips), "canvas" [W,H]}. None if no dims."""
+    if not all([vid_w, vid_h, disp_w, disp_h]):
+        return None
+    pct = max(1, int(scale_percent or 100)) / 100.0
+    if mode == "stretch":
+        sw, sh = disp_w * pct, disp_h * pct
+    else:
+        base = (min if mode != "fill" else max)(
+            disp_w / vid_w, disp_h / vid_h)
+        sw, sh = vid_w * base * pct, vid_h * base * pct
+    sw = max(2, int(round(sw)) // 2 * 2)   # even — yuv420p/x264
+    sh = max(2, int(round(sh)) // 2 * 2)
+    x = (disp_w - sw) / 2 + offset_x       # centered origin + offset
+    y = (disp_h - sh) / 2 + offset_y
+    x = min(max(int(round(x)), -sw + 1), disp_w - 1)   # keep ≥1px on canvas
+    y = min(max(int(round(y)), -sh + 1), disp_h - 1)
+    return {"sw": sw, "sh": sh, "x": x, "y": y,
+            "canvas": [int(disp_w), int(disp_h)]}
+
+
+def bake_cache_key(src, spec, mode, scale_percent, offset_x, offset_y):
+    """Stable cache name for a baked canvas (includes source identity so a
+    re-uploaded asset rebakes)."""
+    import os
+    try:
+        st = os.stat(src)
+        ident = f"{os.path.abspath(src)}|{st.st_mtime}|{st.st_size}"
+    except OSError:
+        ident = os.path.abspath(src)
+    c = spec["canvas"]
+    raw = (f"{ident}|{mode}|{scale_percent}|{offset_x}|{offset_y}|"
+           f"{c[0]}x{c[1]}|{spec['sw']}x{spec['sh']}|{spec['x']},{spec['y']}")
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def bake_ffmpeg_args(src, dst, spec, is_image=False, fps=30, crf=20):
+    """ffmpeg argv rendering src onto a black canvas-sized frame.
+    overlay handles negative origins (off-canvas content clipped)."""
+    W, H = spec["canvas"]
+    sw, sh, x, y = spec["sw"], spec["sh"], spec["x"], spec["y"]
+    if is_image:
+        return ["ffmpeg", "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", f"color=c=black:s={W}x{H}",
+                "-i", str(src),
+                "-filter_complex",
+                f"[1:v]scale={sw}:{sh}[fg];[0:v][fg]overlay={x}:{y}",
+                "-frames:v", "1", str(dst)]
+    return ["ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"color=c=black:s={W}x{H}:r={fps}",
+            "-i", str(src),
+            "-filter_complex",
+            f"[1:v]scale={sw}:{sh},fps={fps}[fg];"
+            f"[0:v][fg]overlay={x}:{y}:shortest=1[out]",
+            "-map", "[out]", "-map", "1:a?",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", str(crf),
+            "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-movflags", "+faststart", str(dst)]
+
+
+def bake_canvas(src, dst, spec, is_image=False, timeout=300):
+    """Run the bake. Returns (ok, error_or_None)."""
+    if not shutil.which("ffmpeg"):
+        return False, "ffmpeg not installed"
+    args = bake_ffmpeg_args(src, dst, spec, is_image=is_image)
+    try:
+        r = subprocess.run(args, capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, "ffmpeg bake timed out"
+    except OSError as e:
+        return False, str(e)
+    if r.returncode != 0:
+        return False, (r.stderr or "ffmpeg failed").strip()[-400:]
+    return True, None
+
+
+def ffprobe_dims(path):
+    """(width, height) of the first video stream via ffprobe, or (0, 0).
+    Runtime-side probe so offsets work even when Studio uploaded assets
+    without metadata (ffprobe absent on the Studio host)."""
+    if not shutil.which("ffprobe"):
+        return 0, 0
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json",
+             "-show_streams", "-select_streams", "v:0", str(path)],
+            capture_output=True, text=True, timeout=15)
+        streams = json.loads(r.stdout or "{}").get("streams") or []
+        st = streams[0] if streams else {}
+        return int(st.get("width") or 0), int(st.get("height") or 0)
+    except Exception:
+        return 0, 0
 
 
 # ---------------------------------------------------------------------------

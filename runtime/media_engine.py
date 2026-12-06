@@ -36,6 +36,93 @@ _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp",
 _AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a", ".opus"}
 
 
+def _png_dims(path):
+    """IHDR dims for PNG sources — works even when asset meta was never
+    probed (no ffprobe at upload)."""
+    try:
+        if str(path).lower().endswith(".png"):
+            ok, info = dmod.validate_png(Path(path).read_bytes())
+            if ok and info.get("width") and info.get("height"):
+                return int(info["width"]), int(info["height"])
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _source_dims(path, meta):
+    """(w, h, source) for canvas math — asset meta wins, then a
+    runtime-side ffprobe (covers assets uploaded before Studio had
+    ffprobe — a v0.6.3 'no visible movement' cause), then PNG IHDR.
+    The vout's dims are deliberately NOT used at play time: the vout
+    still reports the PREVIOUS clip's size then."""
+    try:
+        vw = int(meta.get("width") or 0) if meta else 0
+        vh = int(meta.get("height") or 0) if meta else 0
+    except (TypeError, ValueError):
+        vw = vh = 0
+    if vw and vh:
+        return vw, vh, "meta"
+    vw, vh = dmod.ffprobe_dims(path)
+    if vw and vh:
+        return vw, vh, "ffprobe"
+    vw, vh = _png_dims(path)
+    if vw and vh:
+        return vw, vh, "ihdr"
+    return 0, 0, "none"
+
+
+def canvas_bake_plan(display_cfg, display_size, canvas_dir, path, meta,
+                     media_type):
+    """Bake plan {"spec","dst","src","is_image","content_rect","dim_src"}
+    or {"skipped": reason} or None (bake not needed/not configured)."""
+    cfg = display_cfg
+    if cfg.get("positioning_mode", "filter") != "bake":
+        return None
+    ox, oy = cfg.get("offset_x", 0), cfg.get("offset_y", 0)
+    mode = cfg.get("scaling_mode", "fit")
+    pct = cfg.get("scale_percent", 100)
+    if not (ox or oy or pct != 100 or mode != "fit"):
+        return None
+    vw, vh, src = _source_dims(path, meta)
+    if not (vw and vh):
+        return {"skipped": "video dimensions unknown"}
+    disp = display_size or {}
+    spec = dmod.canvas_bake_spec(mode, vw, vh, disp.get("w"),
+                                 disp.get("h"), pct, ox, oy)
+    if not spec:
+        return {"skipped": "display dimensions unknown"}
+    is_image = (media_type == "image")
+    ext = ".png" if is_image else ".mp4"
+    key = dmod.bake_cache_key(path, spec, mode, pct, ox, oy)
+    return {"spec": spec, "dst": canvas_dir / f"{key}{ext}",
+            "src": str(path), "is_image": is_image, "dim_src": src,
+            "content_rect": [spec["x"], spec["y"], spec["sw"], spec["sh"]]}
+
+
+def run_bake_sync(plan, timeout=300):
+    """Synchronous bake for subprocess-style backends. Returns
+    (ok, error_or_None)."""
+    dst = plan["dst"]
+    if dst.exists():
+        return True, None
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return False, str(e)
+    args = dmod.bake_ffmpeg_args(plan["src"], dst, plan["spec"],
+                                 is_image=plan["is_image"])
+    try:
+        r = subprocess.run(args, capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, "ffmpeg bake timed out"
+    except OSError as e:
+        return False, str(e)
+    if r.returncode != 0:
+        return False, (r.stderr or "ffmpeg failed").strip()[-400:]
+    return True, None
+
+
 def infer_media_type(path, meta=None):
     """MM-011: media_type must never silently default. Explicit argument
     wins (handled by callers), then asset meta, then file extension.
@@ -193,6 +280,10 @@ class LibVlcBackend(PlayerBackend):
         self._geometry_pending = False
         self._last_filter = None           # video-filter spec on last play
         self._offsets_skipped = None       # why offsets couldn't apply
+        self._baked = None                 # (W,H) when content is a baked canvas
+        self._bake_proc = None             # in-flight ffmpeg subprocess
+        self._canvas_dir = Path(
+            getattr(config, "media_dir", ".")) / ".canvas"
         # Persistent black underlay (see PlayerBackend.set_underlay_source).
         self._u_inst = None
         self._u_player = None
@@ -334,6 +425,29 @@ class LibVlcBackend(PlayerBackend):
             100 if internal else cfg.get("scale_percent", 100),
             0 if internal else cfg.get("offset_x", 0),
             0 if internal else cfg.get("offset_y", 0))
+        if self._baked:
+            # Baked canvas: the file itself is display-resolution with the
+            # content already positioned — autoscale maps it 1:1. Applying
+            # the ORIGINAL clip's scale/offsets here would double-transform.
+            try:
+                self._player.video_set_aspect_ratio(None)
+                self._player.video_set_scale(0)
+                applied = True
+            except Exception as e:
+                applied = False
+                log.warning("geometry apply failed: %s", e)
+            self.last_geometry = {
+                "positioning": "bake", "canvas": list(self._baked),
+                "video": list(self._baked), "display": [dw, dh],
+                "dim_source": "bake", "backend_ok": applied,
+                "internal": internal,
+                "offset_requested": [
+                    cfg.get("offset_x", 0), cfg.get("offset_y", 0)],
+                "filter": None, "offsets_skipped": self._offsets_skipped}
+            self._geometry_pending = False
+            log.info("geometry applied (baked canvas): %s",
+                     self.last_geometry)
+            return
         try:
             if geom["aspect"]:
                 self._player.video_set_aspect_ratio(geom["aspect"])
@@ -347,6 +461,7 @@ class LibVlcBackend(PlayerBackend):
         geom.update({"video": [vw, vh], "display": [dw, dh],
                      "dim_source": dim_src, "backend_ok": applied,
                      "internal": internal,
+                     "positioning": "filter" if self._last_filter else None,
                      "offset_requested": [
                          cfg.get("offset_x", 0), cfg.get("offset_y", 0)],
                      "filter": self._last_filter,
@@ -441,7 +556,7 @@ class LibVlcBackend(PlayerBackend):
     # -- surface --------------------------------------------------------------
 
     def _media_with_options(self, path, loop, meta, start_ms=None,
-                            media_type=None):
+                            media_type=None, _skip_positioning=False):
         media = self._inst.media_new(str(path))
         if loop:
             media.add_option("input-repeat=-1")
@@ -452,43 +567,110 @@ class LibVlcBackend(PlayerBackend):
             media.add_option(f"start-time={max(0, start_ms) / 1000.0}")
         cfg = self._display_cfg
         ox, oy = cfg.get("offset_x", 0), cfg.get("offset_y", 0)
-        if ox or oy:
-            vw, vh, src = self._video_size()
-            if not vw or not vh:
-                try:
-                    vw = int(meta.get("width")) if meta else 0
-                    vh = int(meta.get("height")) if meta else 0
-                except (TypeError, ValueError):
-                    vw = vh = 0
-                src = "meta" if vw and vh else "none"
-            if not vw or not vh:
-                vw, vh = self._image_dims(path)
-                if vw and vh:
-                    src = "ihdr"
-            if vw and vh:
-                disp = self._display_size or {}
-                geom = dmod.render_geometry(
-                    cfg.get("scaling_mode", "fit"), vw, vh,
-                    disp.get("w"), disp.get("h"),
-                    cfg.get("scale_percent", 100), ox, oy)
-                if geom["filter"]:
-                    # crop+pad canvas in *video* px — the fullscreen
-                    # surface never moves; content is positioned inside
-                    # it. See display.canvas_geometry for the math.
-                    media.add_option(f"video-filter={geom['filter']}")
-                    self._last_filter = geom["filter"]
-                    log.info("offsets via %s (src=%s rect=%s)",
-                             geom["filter"], src, geom["content_rect"])
-                else:
-                    log.info("offsets (%s,%s) resolve to identity — "
-                             "content already fills the canvas", ox, oy)
-            else:
-                # Honest diagnostics: offsets requested but inapplicable.
+        # Internal frames (black surface, test pattern) never carry
+        # calibration — skip positioning work for them entirely.
+        if self._tracker.internal or _skip_positioning:
+            return media, None
+        if cfg.get("positioning_mode", "filter") == "bake":
+            plan = canvas_bake_plan(cfg, self._display_size,
+                                    self._canvas_dir, path, meta,
+                                    media_type)
+            if plan and "skipped" not in plan:
+                return media, plan
+            if plan:
                 self._offsets_skipped = (
-                    "video dimensions unknown — offsets not applied")
+                    f"{plan['skipped']} — offsets not applied")
                 log.warning("offsets (%s,%s) skipped: %s",
                             ox, oy, self._offsets_skipped)
-        return media
+            return media, None
+        need = (ox or oy or cfg.get("scale_percent", 100) != 100
+                or cfg.get("scaling_mode", "fit") != "fit")
+        if not need:
+            return media, None
+        vw, vh, src = self._source_dims(path, meta)
+        if not (vw and vh):
+            # Honest diagnostics: calibration requested but inapplicable.
+            self._offsets_skipped = (
+                "video dimensions unknown — offsets not applied")
+            log.warning("offsets (%s,%s) skipped: %s",
+                        ox, oy, self._offsets_skipped)
+            return media, None
+        self._offsets_skipped = None
+        disp = self._display_size or {}
+        mode = cfg.get("scaling_mode", "fit")
+        pct = cfg.get("scale_percent", 100)
+        geom = dmod.render_geometry(
+            mode, vw, vh, disp.get("w"), disp.get("h"), pct, ox, oy)
+        if geom["filter"]:
+            # crop+pad canvas in *video* px — the fullscreen
+            # surface never moves; content is positioned inside
+            # it. See display.canvas_geometry for the math.
+            media.add_option(f"video-filter={geom['filter']}")
+            self._last_filter = geom["filter"]
+            log.info("offsets via %s (src=%s rect=%s)",
+                     geom["filter"], src, geom["content_rect"])
+        else:
+            log.info("offsets (%s,%s) resolve to identity — "
+                     "content already fills the canvas", ox, oy)
+        return media, None
+
+    def _source_dims(self, path, meta):
+        return _source_dims(path, meta)
+
+    def _bake_then_play(self, handle, plan, loop, media_type, start_ms):
+        """Bake the canvas file with ffmpeg, then swap it in for playback.
+        Async so play() doesn't block the API/scene thread on a transcode.
+        If this play was superseded (stop/new play), the handle is already
+        done and we abandon the bake result."""
+        try:
+            self._canvas_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            log.warning("canvas dir unavailable: %s", e)
+        dst = plan["dst"]
+        ok = dst.exists()
+        err = None
+        if not ok:
+            args = dmod.bake_ffmpeg_args(
+                plan["src"], dst, plan["spec"], is_image=plan["is_image"])
+            log.info("canvas bake start: %s", " ".join(args))
+            try:
+                self._bake_proc = subprocess.Popen(
+                    args, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE, text=True)
+                _, serr = self._bake_proc.communicate(timeout=300)
+                ok = self._bake_proc.returncode == 0
+                err = (serr or "").strip()[-400:] or None
+            except Exception as e:
+                ok, err = False, str(e)
+            finally:
+                self._bake_proc = None
+        if self._handle is not handle or handle.done.is_set():
+            return  # superseded while baking — drop the result
+        if self._player is None:
+            return  # released (maintenance) during bake
+        if not ok:
+            self._offsets_skipped = (
+                f"canvas bake failed: {err or 'unknown'} — "
+                "playing original unpositioned")
+            log.warning(self._offsets_skipped)
+            media, _ = self._media_with_options(
+                plan["src"], loop, None, start_ms,
+                media_type=media_type, _skip_positioning=True)
+            self._player.set_media(media)
+            self._player.play()
+            return
+        self._baked = (plan["spec"]["canvas"][0],
+                       plan["spec"]["canvas"][1])
+        log.info("canvas baked -> %s rect=%s", dst, plan["content_rect"])
+        media = self._inst.media_new(str(dst))
+        if loop:
+            media.add_option("input-repeat=-1")
+        if media_type == "image":
+            media.add_option("image-duration=-1")
+        if start_ms:
+            media.add_option(f"start-time={max(0, start_ms) / 1000.0}")
+        self._player.set_media(media)
+        self._player.play()
 
     @staticmethod
     def _image_dims(path):
@@ -509,18 +691,27 @@ class LibVlcBackend(PlayerBackend):
         self.stop()
         self._last_filter = None
         self._offsets_skipped = None
+        self._baked = None
         self._last_play = (str(path), loop, media_type, meta or {})
         t = self._tracker
         t.status = C.PB_STARTING
         t.position_ms = None
         t.duration_ms = None
         handle = PlaybackHandle()
-        media = self._media_with_options(path, loop, meta, start_ms,
-                                         media_type=media_type)
-        player.set_media(media)
+        media, bake = self._media_with_options(
+            path, loop, meta, start_ms, media_type=media_type)
         self._handle = handle
         self._geometry_pending = True
-        player.play()
+        if bake:
+            # Async transcode onto the canvas; playback starts when done.
+            # Status stays 'starting' — Studio sees the delay honestly.
+            threading.Thread(
+                target=self._bake_then_play,
+                args=(handle, bake, loop, media_type, start_ms),
+                daemon=True).start()
+        else:
+            player.set_media(media)
+            player.play()
         if self._display_cfg.get("fullscreen", True):
             try:
                 player.set_fullscreen(True)
@@ -531,6 +722,12 @@ class LibVlcBackend(PlayerBackend):
         return handle
 
     def stop(self):
+        p = self._bake_proc
+        if p and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
         try:
             if self._player is not None:
                 self._player.stop()
@@ -594,6 +791,8 @@ class CvlcBackend(PlayerBackend):
         self._underlay_path = None
         self._underlay_enabled = bool(
             display_cfg.get("persistent_underlay", True))
+        self._canvas_dir = Path(
+            getattr(config, "media_dir", ".")) / ".canvas"
 
     # Persistent black underlay — a dedicated cvlc process looping the black
     # frame fullscreen. Its window outlives every per-clip process, so the
@@ -645,6 +844,21 @@ class CvlcBackend(PlayerBackend):
         self.stop()
         self._tracker.status = C.PB_STARTING
         handle = PlaybackHandle()
+        # positioning_mode=bake: pre-render the canvas via ffmpeg — gives
+        # this backend offset support and removes any dependence on VLC's
+        # filter chain (the v0.6.3 physical failure mode).
+        if not self._tracker.internal:
+            plan = canvas_bake_plan(self._display_cfg, self._display_size,
+                                    self._canvas_dir, path, meta, media_type)
+            if plan and "skipped" not in plan:
+                ok, err = run_bake_sync(plan)
+                if ok:
+                    path = plan["dst"]
+                else:
+                    log.warning("canvas bake failed (%s) — "
+                                "playing original", err)
+            elif plan:
+                log.warning("offsets skipped: %s", plan["skipped"])
         vol = int(self.volume * 256 / 100)
         cmd = ["cvlc", "--play-and-exit", "--no-video-title-show", "--quiet",
                f"--volume={vol}", "--mouse-hide-timeout=500"]
