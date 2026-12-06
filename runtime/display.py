@@ -48,7 +48,7 @@ def validate_display_config(cfg):
                 out[key] = max(lo, min(hi, int(cfg[key])))
             except (TypeError, ValueError):
                 problems.append(f"{key} must be an integer")
-    for key in ("fullscreen", "hide_cursor"):
+    for key in ("fullscreen", "hide_cursor", "persistent_underlay"):
         if key in cfg:
             out[key] = bool(cfg[key])
     if "background_color" in cfg:

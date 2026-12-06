@@ -7,6 +7,32 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.6.1] — 2026-12-05
 
+### Fixed — display stabilization (Pi 5 desktop flicker)
+
+- **Root cause**: libvlc destroys its video window on every `stop()`,
+  and `LibVlcBackend.play()` always stopped first — every transition
+  (idle→video, video→idle, video→video, errors/interruption) passed
+  through a window-less gap where the compositor exposed the desktop.
+  A 0.2 s end-of-media timer widened the gap.
+- **Persistent black underlay**: a second libvlc media_player on its own
+  Instance loops the black frame fullscreen for the Runtime's entire
+  lifetime. It maps once at engine start, before any content window, so
+  every content vout maps/unmaps above it — gaps now show black, never
+  the desktop, and the fullscreen layer stays occupied so the
+  panel/taskbar can't resurface mid-transition. cvlc fallback gets a
+  persistent underlay subprocess for parity.
+- **End-of-media delay removed**: return-to-black now fires immediately
+  off the libvlc event thread; terminal playback status (`completed`/
+  `failed`) is preserved on the tracker so Studio still observes the
+  outcome after the surface returns to black.
+- **New display config key** `persistent_underlay` (default `true`,
+  applies live via `POST /display/config`); underlay follows the
+  `fullscreen` setting (skipped in windowed mode) and drops during
+  maintenance so the desktop remains intentionally reachable.
+- Tests: 9 underlay regressions against the real LibVlcBackend with a
+  stub vlc module; suite 395. Physical 50-cycle validation procedure in
+  docs/commissioning.md — pending hardware.
+
 ### Fixed — Runtime device routing & dependency declaration (Pi 5 commissioning)
 
 - **`default_device()`** (`studio/services/adapter.py`) selected the

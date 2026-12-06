@@ -129,6 +129,7 @@ class PlayerBackend(ABC):
     supports_offsets = False
     reports_position = False
     supports_hold_frame = False  # retains last frame after clip end
+    _underlay_enabled = True
 
     def __init__(self, config):
         self.config = config
@@ -148,6 +149,17 @@ class PlayerBackend(ABC):
         that only read config at play time)."""
     def reapply_offsets(self, position_ms):
         return False
+    # Persistent black underlay — a fullscreen black surface owned by the
+    # Runtime that lives for its whole lifetime, sitting UNDER the content
+    # vout. libvlc destroys the video window on every stop(), so every
+    # transition (clip→idle, clip→clip, error) had a window-less gap that
+    # exposed the desktop. The underlay fills those gaps with black.
+    def set_underlay_source(self, path):
+        """Register the black frame used to build the underlay surface."""
+    def ensure_underlay(self):
+        """Create the underlay surface if enabled and absent (idempotent)."""
+    def drop_underlay(self):
+        """Destroy the underlay surface (maintenance / fullscreen-off)."""
     def set_volume(self, level):
         self.volume = max(0, min(100, int(level)))
     def tracker_position(self):
@@ -179,6 +191,12 @@ class LibVlcBackend(PlayerBackend):
         self._handle = None
         self._last_play = None             # (path, loop, media_type, meta)
         self._geometry_pending = False
+        # Persistent black underlay (see PlayerBackend.set_underlay_source).
+        self._u_inst = None
+        self._u_player = None
+        self._underlay_path = None
+        self._underlay_enabled = bool(
+            display_cfg.get("persistent_underlay", True))
         self.last_geometry = None          # observability: last applied calc
         for k, v in (config.display_env or {}).items():
             os.environ.setdefault(k, str(v))
@@ -335,13 +353,18 @@ class LibVlcBackend(PlayerBackend):
     def reapply_geometry(self):
         """Called by MediaEngine when display config changes."""
         self._schedule_geometry(internal=self._tracker.internal)
-        # fullscreen can change live too
+        # fullscreen can change live too — the underlay follows it (a
+        # fullscreen underlay would cover a deliberately windowed player)
+        fs = bool(self._display_cfg.get("fullscreen", True))
         try:
             if self._player is not None:
-                self._player.set_fullscreen(
-                    bool(self._display_cfg.get("fullscreen", True)))
+                self._player.set_fullscreen(fs)
         except Exception:
             pass
+        if fs:
+            self.ensure_underlay()
+        else:
+            self.drop_underlay()
 
     def reapply_offsets(self, position_ms):
         """Offsets live in media options (croppadd) — they can only change
@@ -355,6 +378,59 @@ class LibVlcBackend(PlayerBackend):
         self.play(path, loop=loop, media_type=media_type, meta=meta,
                   start_ms=position_ms)
         return True
+
+    # -- persistent black underlay ------------------------------------------
+    #
+    # libvlc tears down its video window on every stop(), leaving a gap where
+    # the desktop shows. A second media_player on its own Instance plays the
+    # looping black frame fullscreen for the runtime's lifetime — it maps
+    # once, before any content window, so every content vout maps/unmaps
+    # above it. Transitions then expose black, never the desktop. The
+    # fullscreen underlay also keeps the compositor's fullscreen layer
+    # occupied, so panels/taskbars don't resurface mid-transition.
+
+    def set_underlay_source(self, path):
+        self._underlay_path = str(path) if path else None
+
+    def ensure_underlay(self):
+        if not self._underlay_enabled or self._u_player is not None:
+            return
+        if not self._underlay_path:
+            return
+        if not self._display_cfg.get("fullscreen", True):
+            return  # windowed mode — a fullscreen underlay would cover it
+        try:
+            inst = self._vlc.Instance(
+                "--no-video-title-show", "--quiet", "--no-audio")
+            player = inst.media_player_new()
+            media = inst.media_new(self._underlay_path)
+            media.add_option("image-duration=-1")
+            media.add_option("input-repeat=-1")
+            player.set_media(media)
+            player.play()
+            try:
+                player.set_fullscreen(True)
+            except Exception:
+                pass
+            self._u_inst, self._u_player = inst, player
+            log.info("black underlay surface active")
+        except Exception as e:
+            log.warning("black underlay unavailable: %s", e)
+            self._u_inst = self._u_player = None
+
+    def drop_underlay(self):
+        p, self._u_player, self._u_inst = self._u_player, None, None
+        if p is None:
+            return
+        try:
+            p.stop()
+        except Exception:
+            pass
+        try:
+            p.release()
+        except Exception:
+            pass
+        log.info("black underlay surface dropped")
 
     # -- surface --------------------------------------------------------------
 
@@ -397,6 +473,7 @@ class LibVlcBackend(PlayerBackend):
         return media
 
     def play(self, path, loop=False, media_type=None, meta=None, start_ms=None):
+        self.ensure_underlay()
         player = self._ensure_player()
         self.stop()
         self._last_play = (str(path), loop, media_type, meta or {})
@@ -431,7 +508,9 @@ class LibVlcBackend(PlayerBackend):
 
     def release(self):
         """Release the video surface — destroys the media_player so its
-        window closes and the desktop becomes accessible (maintenance)."""
+        window closes and the desktop becomes accessible (maintenance).
+        The underlay must go too or maintenance would still show black."""
+        self.drop_underlay()
         self.stop()
         try:
             if self._player is not None:
@@ -478,6 +557,49 @@ class CvlcBackend(PlayerBackend):
         self._on_event = on_event
         self._proc = None
         self._handle = None
+        self._u_proc = None
+        self._underlay_path = None
+        self._underlay_enabled = bool(
+            display_cfg.get("persistent_underlay", True))
+
+    # Persistent black underlay — a dedicated cvlc process looping the black
+    # frame fullscreen. Its window outlives every per-clip process, so the
+    # desktop is never exposed between clips (same role as the libvlc
+    # underlay; see LibVlcBackend.ensure_underlay).
+    def set_underlay_source(self, path):
+        self._underlay_path = str(path) if path else None
+
+    def ensure_underlay(self):
+        if (not self._underlay_enabled or self._u_proc is not None
+                or not self._underlay_path
+                or not self._display_cfg.get("fullscreen", True)):
+            return
+        cmd = ["cvlc", "--no-video-title-show", "--quiet", "--no-audio",
+               "--mouse-hide-timeout=500"]
+        if self._display_cfg.get("fullscreen", True):
+            cmd.append("--fullscreen")
+        cmd += ["--loop", str(self._underlay_path)]
+        try:
+            self._u_proc = subprocess.Popen(
+                cmd, env=self._env(),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log.info("black underlay surface active (cvlc)")
+        except OSError as e:
+            log.warning("black underlay unavailable: %s", e)
+            self._u_proc = None
+
+    def drop_underlay(self):
+        p, self._u_proc = self._u_proc, None
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    def release(self):
+        self.drop_underlay()
+        self.stop()
 
     def _env(self):
         env = dict(os.environ)
@@ -486,6 +608,7 @@ class CvlcBackend(PlayerBackend):
         return env
 
     def play(self, path, loop=False, media_type=None, meta=None):
+        self.ensure_underlay()
         self.stop()
         self._tracker.status = C.PB_STARTING
         handle = PlaybackHandle()
@@ -662,6 +785,10 @@ class MediaEngine:
         self._end_black = False      # auto-return to black on clip end/error
         self._test_timer = None
         self._ensure_black_frame()
+        # Persistent black underlay below every content vout — the first
+        # window mapped, before any playback can expose the desktop.
+        self.backend.set_underlay_source(self.black_frame)
+        self.backend.ensure_underlay()
         log.info("media engine: backend=%s display=%s cfg=%s",
                  self.backend.name, self.display_size, self.display_cfg)
 
@@ -753,7 +880,9 @@ class MediaEngine:
         # _end_black=False; the animation engine owns those transitions.)
         if name in ("ended", "error") and self._end_black:
             log.info("playback %s — returning to black surface", name)
-            threading.Timer(0.2, self.black).start()
+            # Off the libvlc event thread (reentrancy), but without the old
+            # 0.2s delay that widened the window-less gap at clip end.
+            threading.Thread(target=self.black, daemon=True).start()
         if self._on_event_cb:
             self._on_event_cb(name, snapshot)
 
@@ -792,6 +921,17 @@ class MediaEngine:
 
         if "hide_cursor" in cfg:
             applied["pending"].append("hide_cursor (applies on restart)")
+
+        # Underlay applies live — it's a separate surface, not tied to the
+        # content vout's lifecycle.
+        if "persistent_underlay" in cfg:
+            self.backend._underlay_enabled = bool(
+                self.display_cfg.get("persistent_underlay", True))
+            if self.backend._underlay_enabled:
+                self.backend.ensure_underlay()
+            else:
+                self.backend.drop_underlay()
+            applied["applied_now"].append("persistent_underlay")
 
         # Geometry + fullscreen apply live on libvlc; cvlc reads config only
         # at process spawn → next play.
@@ -871,8 +1011,13 @@ class MediaEngine:
         t = self.tracker
         t.internal = True
         self._end_black = False
+        prev_status = t.status
         self.backend.play(path, loop=True, media_type="image")
-        t.status = C.PB_STOPPED
+        # Preserve terminal states — Studio must still observe 'completed'
+        # after the surface has already returned to black (backends set
+        # ACTIVE for the internal frame; restore the outcome status).
+        t.status = (prev_status if prev_status in (C.PB_COMPLETED, C.PB_FAILED)
+                    else C.PB_STOPPED)
         t.position_ms = None
         t.duration_ms = None
 

@@ -422,6 +422,7 @@ DISPLAY_DEFAULTS = {
     "hide_cursor": True,
     "background_color": "#000000",
     "transition": TRANSITION_DIRECT,
+    "persistent_underlay": True,  # black underlay window covers vout gaps
 }
 
 DISPLAY_LIMITS = {

@@ -200,6 +200,47 @@ on hardware**. Simulated paths are covered by automated tests
   → departure → recovery → `experience_completed`, cooldown set.
 - Reproduce any run from `/experiences/log?exec_id=…`.
 
+## v0.6.1 — Display stabilization (Pi 5 re-verification)
+
+**Defect**: the Raspberry Pi desktop briefly appeared when a clip ended
+and the Runtime returned to black. Root cause: libvlc destroys its video
+window on every `stop()`, and every transition (`clip→idle`, `clip→clip`,
+`black→clip`, errors) stopped the player first — leaving a window-less
+gap where the compositor showed the desktop. The 0.2 s end-of-media
+timer widened that gap.
+
+**Fix**: a persistent black underlay — a second libvlc player on its own
+instance, looping the black frame fullscreen for the Runtime's entire
+lifetime. It maps once at engine start, before any content window, so
+every content vout maps/unmaps above it. Transition gaps now expose
+black, never the desktop; the fullscreen underlay also keeps the
+compositor's fullscreen layer occupied so the panel/taskbar cannot
+resurface mid-transition. New display config key `persistent_underlay`
+(default on, applies live via `POST /display/config`).
+
+**Physical validation — perform on the Pi 5 (owner: Rick)**:
+
+1. Deploy v0.6.1 to the Pi (`git pull`, restart `magicmirror-runtime`).
+2. From Studio, play 50 consecutive clips against the live Runtime
+   (Media Library → play each, or script `POST /api/v1/media/play` with
+   alternating clips; mix short and long clips, include at least one
+   image and one deliberate bad path):
+   - **Idle→video**: no desktop frame visible at clip start.
+   - **Video→idle**: at each clip end, screen goes black — no desktop,
+     no taskbar, no wallpaper flash.
+   - **Video→video**: between consecutive plays, only black.
+   - **Error/interruption**: bad path and mid-clip `media/stop` return
+     to black cleanly.
+   - Pass = 0 visible desktop frames across all 50 cycles.
+3. Check `journalctl -u magicmirror-runtime` for
+   `black underlay surface active` at startup; no underlay warnings.
+4. Maintenance still works: System → Maintenance shows the desktop;
+   Resume restores black. `display.status` reports normally.
+5. If ANY desktop frame appears: check
+   `POST /display/config {"persistent_underlay": false}` then `true`
+   re-establishes coverage, and capture `grim` screenshots at transition
+   boundaries to isolate which edge still leaks.
+
 ## v0.2.1 — Stabilization (hardware defect re-verification)
 
 The v0.2.0 field test found defects MM-001…MM-010. v0.2.1 fixes them in

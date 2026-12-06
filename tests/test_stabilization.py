@@ -824,3 +824,159 @@ def test_runtime_client_test_sends_seconds():
                side_effect=fake_request):
         client.display_test(seconds=9)
     assert seen["json"] == {"seconds": 9}
+
+
+# --------------------------------------------------------------------------
+# v0.6.1 display stabilization — persistent black underlay
+#
+# Root cause of the Pi 5 desktop flash: libvlc destroys its video window on
+# every stop(), and play() always stops first — every transition had a
+# window-less gap exposing the desktop. The underlay is a second player on
+# its own Instance looping the black frame fullscreen for the runtime's
+# lifetime, so gaps show black, never the desktop.
+# --------------------------------------------------------------------------
+
+def _black(tmp_path):
+    p = tmp_path / ".black.png"
+    p.write_bytes(b"\x89PNG")
+    return p
+
+
+def test_underlay_created_on_first_play(monkeypatch, tmp_path):
+    """Underlay must exist before the first content window can unmap —
+    a fullscreen looping black image on a SEPARATE instance/player."""
+    backend, _ = _libvlc_backend(monkeypatch)
+    backend.set_underlay_source(_black(tmp_path))
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video")
+    assert backend._u_player is not None
+    assert backend._u_inst is not backend._inst       # isolated instance
+    opts = backend._u_inst.medias[-1].options
+    assert "image-duration=-1" in opts
+    assert "input-repeat=-1" in opts                  # loops forever
+    assert str(backend._u_inst.medias[-1].path).endswith(".black.png")
+    assert backend._u_player.played is True
+    assert backend._u_player.fullscreen == [True]
+
+
+def test_underlay_maps_before_content(monkeypatch, tmp_path):
+    """The underlay must be created before the content player plays —
+    otherwise the first clip's window could sit under it."""
+    order = []
+    backend, _ = _libvlc_backend(monkeypatch)
+    backend.set_underlay_source(_black(tmp_path))
+    orig = backend.ensure_underlay
+    backend.ensure_underlay = lambda: (order.append("u"), orig())[1]
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video")
+    assert order == ["u"]
+
+
+def test_underlay_persists_across_transitions(monkeypatch, tmp_path):
+    """play→black→play: the underlay surface is created once and never
+    torn down with the content vout."""
+    backend, _ = _libvlc_backend(monkeypatch)
+    backend.set_underlay_source(_black(tmp_path))
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video")
+    u = backend._u_player
+    backend.play(clip, media_type="video")
+    backend.play(tmp_path / ".black.png", loop=True, media_type="image")
+    assert backend._u_player is u                    # same surface
+    assert len(backend._u_inst.medias) == 1          # never re-created
+
+
+def test_underlay_released_in_maintenance(monkeypatch, tmp_path):
+    """Maintenance mode intentionally exposes the desktop — the underlay
+    must drop too, and come back on the next play/black."""
+    backend, _ = _libvlc_backend(monkeypatch)
+    backend.set_underlay_source(_black(tmp_path))
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video")
+    u = backend._u_player
+    backend.release()
+    assert u.released is True
+    assert backend._u_player is None
+    backend.play(clip, media_type="video")           # rebuilt on resume
+    assert backend._u_player is not None
+
+
+def test_underlay_disabled_by_config(monkeypatch, tmp_path):
+    backend, _ = _libvlc_backend(
+        monkeypatch, display_cfg={"persistent_underlay": False})
+    backend.set_underlay_source(_black(tmp_path))
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video")
+    assert backend._u_player is None
+
+
+def test_underlay_skipped_when_windowed(monkeypatch, tmp_path):
+    """fullscreen=False means deliberate windowed playback — a fullscreen
+    underlay would cover it."""
+    backend, _ = _libvlc_backend(
+        monkeypatch, display_cfg={"fullscreen": False})
+    backend.set_underlay_source(_black(tmp_path))
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video")
+    assert backend._u_player is None
+    # Re-enabling fullscreen live must restore the underlay.
+    backend._display_cfg["fullscreen"] = True
+    backend.reapply_geometry()
+    assert backend._u_player is not None
+
+
+def test_engine_startup_underlay(monkeypatch, tmp_path):
+    """MediaEngine wires the black frame as the underlay source at boot —
+    the underlay exists before the first play/black command."""
+    monkeypatch.setitem(sys.modules, "vlc", _fake_vlc_module())
+    from runtime.media_engine import MediaEngine
+    from runtime.config import Config as RuntimeConfig
+
+    cfg = RuntimeConfig({
+        "device_id": "t", "api_token": "t",
+        "media_dir": str(tmp_path / "m"),
+        "log_file": str(tmp_path / "l" / "r.log"),
+        "player": "libvlc", "state_timeouts": {},
+        "display": {"resolution": "600x1024"},
+    })
+    eng = MediaEngine(cfg)
+    assert eng.backend._u_player is not None
+    assert str(eng.backend._u_inst.medias[-1].path).endswith(".black.png")
+
+
+def test_underlay_live_toggle(monkeypatch, tmp_path):
+    """set_display_config persistent_underlay applies immediately."""
+    monkeypatch.setitem(sys.modules, "vlc", _fake_vlc_module())
+    from runtime.media_engine import MediaEngine
+    from runtime.config import Config as RuntimeConfig
+
+    cfg = RuntimeConfig({
+        "device_id": "t", "api_token": "t",
+        "media_dir": str(tmp_path / "m"),
+        "log_file": str(tmp_path / "l" / "r.log"),
+        "player": "libvlc", "state_timeouts": {},
+        "display": {"resolution": "600x1024"},
+    })
+    eng = MediaEngine(cfg)
+    assert eng.backend._u_player is not None
+    problems, applied = eng.set_display_config({"persistent_underlay": False})
+    assert not problems
+    assert "persistent_underlay" in applied["applied_now"]
+    assert eng.backend._u_player is None
+    eng.set_display_config({"persistent_underlay": True})
+    assert eng.backend._u_player is not None
+
+
+def test_display_config_validates_underlay_key():
+    from runtime.display import validate_display_config
+    cfg, problems = validate_display_config({"persistent_underlay": False})
+    assert cfg["persistent_underlay"] is False
+    assert not problems
+    cfg, _ = validate_display_config({})
+    assert cfg["persistent_underlay"] is True     # default on
