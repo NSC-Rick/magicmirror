@@ -277,6 +277,10 @@ class RuntimeClient:
         return self._request("POST", "/audio/mute",
                              json={"bus": bus, "muted": muted})
 
+    def audio_solo(self, bus=None, soloed=True):
+        return self._request("POST", "/audio/solo",
+                             json={"bus": bus, "soloed": soloed})
+
     def audio_ducking(self, policy):
         return self._request("POST", "/audio/ducking", json=policy)
 

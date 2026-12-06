@@ -304,7 +304,7 @@ class AudioEngine:
                                             C.AUDIO_DEFAULT_MASTER)),
                        "muted": False}
         self.ceiling = int(cfg.get("max_output", C.AUDIO_MAX_OUTPUT))
-        self.buses = {b: {"volume": 80, "muted": False}
+        self.buses = {b: {"volume": 80, "muted": False, "soloed": False}
                       for b in C.AUDIO_BUSES if b != C.AUDIO_BUS_MASTER}
         self.duck_policy = dict(cfg.get("ducking") or {
             "enabled": True,
@@ -323,6 +323,7 @@ class AudioEngine:
         self._stop = threading.Event()
         self._thread = None
         self._media_cb = media_volume_cb    # character_media -> video vol
+        self._media_pushed = None           # last pct sent to the player
         if auto_thread:
             self._ensure_thread()
 
@@ -370,6 +371,10 @@ class AudioEngine:
                 if inst.ramp:
                     self._step_ramp(inst, now)
             self._apply_ducking(now)
+            # Media-bus effective volume converges to the mixer state —
+            # covers duck ramps on character_media and keeps the player
+            # level current for media started later.
+            self._push_media_volume()
 
     def _step_ramp(self, inst, now):
         r = inst.ramp
@@ -387,14 +392,58 @@ class AudioEngine:
     def _duck_pct(self, bus):
         return self._bus_duck_pct.get(bus, 0.0)
 
+    def _solo_active(self):
+        return any(b.get("soloed") for b in self.buses.values())
+
+    def _audible(self, bus):
+        """Mute + solo gate for a bus (master is never solo-gated)."""
+        if bus == C.AUDIO_BUS_MASTER:
+            return not self.master["muted"]
+        b = self.buses[bus]
+        if b["muted"]:
+            return False
+        if self._solo_active() and not b.get("soloed"):
+            return False
+        return True
+
     def effective_volume(self, inst):
         """master * bus * duck * instance gain, ceiling-capped."""
-        if self.master["muted"] or self.buses[inst.bus]["muted"]:
+        if self.master["muted"] or not self._audible(inst.bus):
             return 0
         bus_v = self.buses[inst.bus]["volume"]
         duck = 1.0 - self._duck_pct(inst.bus) / 100.0
         v = (self.master["volume"] * bus_v * duck * inst.gain) / 1e4
         return min(self.ceiling, max(0, v))
+
+    def _media_effective(self):
+        """Bus-level media-player volume (embedded video audio) in %.
+        v0.6.2: this was previously computed ONLY when a standalone
+        audio-file instance sat on character_media — video playback has
+        no such instance, so mixer changes never reached the content
+        player. It also divided by 1e4 (yielding 0..1 into a 0-100
+        setter, i.e. ~mute). Bus-level result is 0-100."""
+        if self.master["muted"] or not self._audible(C.AUDIO_BUS_MEDIA):
+            return 0
+        duck = 1.0 - self._duck_pct(C.AUDIO_BUS_MEDIA) / 100.0
+        v = (self.master["volume"]
+             * self.buses[C.AUDIO_BUS_MEDIA]["volume"] * duck) / 1e2
+        return min(self.ceiling, max(0, round(v)))
+
+    def _push_media_volume(self):
+        """Push the media-bus effective volume to the content player —
+        value-diffed so pump()/reapply can call it freely. Keeps the
+        persistent player at the current level, so media started later
+        inherits the live mixer state."""
+        if not self._media_cb:
+            return
+        v = self._media_effective()
+        if v == self._media_pushed:
+            return
+        self._media_pushed = v
+        try:
+            self._media_cb(v)
+        except Exception:
+            pass
 
     def _push_volume(self, inst):
         v = inst.effective_override \
@@ -402,14 +451,8 @@ class AudioEngine:
             else self.effective_volume(inst)
         inst.cur_vol = v
         self.backend.set_volume(inst, v)
-        if inst.bus == C.AUDIO_BUS_MEDIA and self._media_cb:
-            try:
-                self._media_cb(self.master["volume"]
-                               * self.buses[inst.bus]["volume"]
-                               * (1.0 - self._duck_pct(inst.bus) / 100.0)
-                               / 1e4)
-            except Exception:
-                pass
+        if inst.bus == C.AUDIO_BUS_MEDIA:
+            self._push_media_volume()
 
     # ------------------------------------------------------------ ducking
     def _duck_sources(self):
@@ -600,6 +643,14 @@ class AudioEngine:
                 raise AudioError(f"unknown bus '{bus}'")
             self._reapply(bus)
 
+    def set_solo(self, bus, soloed):
+        """Solo a bus: every other non-master bus is gated silent."""
+        with self._lock:
+            if bus == C.AUDIO_BUS_MASTER or bus not in self.buses:
+                raise AudioError(f"cannot solo bus '{bus}'")
+            self.buses[bus]["soloed"] = bool(soloed)
+            self._reapply(None)   # solo gates ALL buses, not just this one
+
     def set_ducking(self, policy):
         with self._lock:
             self.duck_policy.update(policy or {})
@@ -612,16 +663,14 @@ class AudioEngine:
             if inst.state == "playing" and \
                     (bus in (None, C.AUDIO_BUS_MASTER) or inst.bus == bus):
                 self._push_volume(inst)
+        self._push_media_volume()
 
     def _finish(self, inst, outcome, why=None):
         inst.state = outcome
         self._instances.pop(inst.id, None)
         self.backend.stop(inst)
-        if inst.bus == C.AUDIO_BUS_MEDIA and self._media_cb:
-            try:
-                self._media_cb(self.master["volume"])
-            except Exception:
-                pass
+        if inst.bus == C.AUDIO_BUS_MEDIA:
+            self._push_media_volume()   # restore bus-level media volume
         etype = {"completed": "audio_completed",
                  "stopped": "audio_stopped",
                  "failed": "audio_failed"}[outcome]
@@ -638,6 +687,16 @@ class AudioEngine:
             "master": dict(self.master),
             "ceiling": self.ceiling,
             "buses": {b: dict(v) for b, v in self.buses.items()},
+            "solo_active": self._solo_active(),
+            # Media-link diagnostics (v0.6.2) — verifies the Studio→player
+            # path: bus-level effective %, what was last pushed to the
+            # content player, and whether the link exists at all.
+            "media_link": {
+                "bus": C.AUDIO_BUS_MEDIA,
+                "effective_pct": self._media_effective(),
+                "pushed_pct": self._media_pushed,
+                "linked": bool(self._media_cb),
+            },
             "duck_pct": dict(self._bus_duck_pct),
             "duck_policy": dict(self.duck_policy),
             "instances": [

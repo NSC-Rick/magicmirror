@@ -43,6 +43,11 @@
           <button class="btn sm astrip-mute" id="mut_{{ b }}"
                   onclick="muteBus('{{ b }}')"
                   title="Mute {{ bus_labels.get(b, b) }}">M</button>
+          {% if b != 'master' %}
+          <button class="btn sm astrip-solo" id="sol_{{ b }}"
+                  onclick="soloBus('{{ b }}')"
+                  title="Solo {{ bus_labels.get(b, b) }} — silence all other buses">S</button>
+          {% endif %}
           <div class="astrip-act" id="act_{{ b }}">—</div>
         </div>
         {% endfor %}
@@ -147,6 +152,7 @@ function busState(b) {
 function effVol(b) {
   const s = busState(b);
   if (!s || s.muted) return 0;
+  if (b !== 'master' && SNAP.solo_active && !s.soloed) return 0;
   const duck = (SNAP.duck_pct || {})[b] || 0;
   const master = SNAP.master.muted ? 0 : SNAP.master.volume;
   const v = b === 'master' ? master
@@ -172,6 +178,10 @@ function muteBus(b) {
   const s = busState(b);
   if (s) mixerCmd('mute', {bus: b, muted: !s.muted});
 }
+function soloBus(b) {
+  const s = busState(b);
+  if (s) mixerCmd('solo', {bus: b, soloed: !s.soloed});
+}
 
 function updateStrip(b) {
   const s = busState(b), duck = (SNAP.duck_pct || {})[b] || 0;
@@ -183,6 +193,11 @@ function updateStrip(b) {
   const m = $('mut_' + b);
   m.textContent = s && s.muted ? 'M×' : 'M';
   m.classList.toggle('danger', !!(s && s.muted));
+  const so = $('sol_' + b);
+  if (so) {
+    so.textContent = s && s.soloed ? 'S×' : 'S';
+    so.classList.toggle('cyan', !!(s && s.soloed));
+  }
   $('duck_' + b).innerHTML =
     duck > 0 ? `<span class="badge cyan">ducked ${Math.round(duck)}%</span>` : '';
   const n = (SNAP.instances || []).filter(
@@ -214,10 +229,14 @@ async function refresh() {
   backendBadge.innerHTML =
     `<span class="badge ${a.simulated ? 'warn' : 'ok'}">${a.backend || '?'}` +
     `${a.simulated ? '' : ' · live'}</span>`;
+  const ml = a.media_link || {};
   devState.innerHTML =
     `backend <b>${a.backend || '?'}</b>${a.simulated ? ' (simulated)' : ''} · ` +
     `outputs: ${(a.output_devices || []).join(', ') || 'default'} · ` +
-    `ceiling ${a.ceiling}%${a.available === false ? ' · <span class="err">backend unavailable</span>' : ''}`;
+    `ceiling ${a.ceiling}%${a.available === false ? ' · <span class="err">backend unavailable</span>' : ''}` +
+    (ml.linked === false ? '' :
+     ` · media link eff <b>${ml.effective_pct ?? '—'}%</b> → player ` +
+     `<b>${ml.player_pct ?? ml.pushed_pct ?? '—'}%</b>`);
   try { BUSES.forEach(updateStrip); }
   catch (e) { devState.innerHTML = '<span class="err">render error: ' +
     e.message + '</span>'; }

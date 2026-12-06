@@ -115,6 +115,9 @@ def api_mixer():
         elif action == "mute":
             r = ad.audio_mute(bus=p.get("bus"),
                               muted=bool(p.get("muted", True)))
+        elif action == "solo":
+            r = ad.audio_solo(bus=p.get("bus"),
+                              soloed=bool(p.get("soloed", True)))
         elif action == "stop":
             r = ad.audio_stop(instance=p.get("instance"),
                               bus=p.get("bus"),

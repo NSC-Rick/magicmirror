@@ -435,3 +435,137 @@ def test_character_acoustic_profile(client):
     prof = r.get_json()["data"]["character"]["acoustic_profile"]
     assert prof["max_output"] == 70
     assert prof["ducking"]["amount_pct"] == 50
+
+
+# --------------------------------------------------------------------------
+# v0.6.2 — media-link: mixer → embedded video audio (Pi 5 commissioning)
+#
+# Root cause: media_volume_cb only ran when a standalone audio-file
+# instance sat on character_media (never during video playback), and its
+# math divided by 1e4 — a 0..1 value into a 0-100 setter (~mute).
+# --------------------------------------------------------------------------
+
+@pytest.fixture()
+def eng_media():
+    """Engine wired like runtime/main.py — media_volume_cb → player."""
+    clk = Clock()
+    pushed = []
+    e = AudioEngine(
+        SimAudioBackend(now=clk),
+        now=clk, auto_thread=False,
+        media_volume_cb=pushed.append)
+    e.clock = clk
+    e.pushed = pushed
+    return e
+
+
+def test_mixer_reaches_player_without_audio_instance(eng_media):
+    """set_volume with NO audio instance must still reach the player —
+    embedded video audio has no instance on the media bus."""
+    eng_media.set_volume("master", 50)
+    assert eng_media.pushed[-1] == 40       # 50 * 80 / 100 — 0-100 scale
+
+
+def test_media_bus_slider(eng_media):
+    eng_media.set_volume(C.AUDIO_BUS_MEDIA, 50)
+    assert eng_media.pushed[-1] == 30       # 60 * 50 / 100
+
+
+def test_master_mute_zero_then_restore(eng_media):
+    eng_media.set_mute("master", True)
+    assert eng_media.pushed[-1] == 0
+    eng_media.set_mute("master", False)
+    assert eng_media.pushed[-1] == 48       # 60 * 80
+
+
+def test_media_bus_mute(eng_media):
+    eng_media.set_mute(C.AUDIO_BUS_MEDIA, True)
+    assert eng_media.pushed[-1] == 0
+    eng_media.set_mute(C.AUDIO_BUS_MEDIA, False)
+    assert eng_media.pushed[-1] == 48
+
+
+def test_unrelated_bus_does_not_repush_same_value(eng_media):
+    eng_media.pump()
+    n = len(eng_media.pushed)
+    eng_media.set_volume(C.AUDIO_BUS_SFX, 10)
+    assert len(eng_media.pushed) == n   # value-diffed: no change, no push
+    assert eng_media.pushed[-1] == eng_media._media_effective()
+
+
+def test_duck_converges_via_pump(eng_media):
+    """Ducking ramps move the media volume WITHOUT an audio instance —
+    pump() pushes the converging bus-level value."""
+    eng_media._bus_duck_pct[C.AUDIO_BUS_MEDIA] = 50.0
+    eng_media.pump()
+    assert eng_media.pushed[-1] == 24       # 60*80*0.5/100
+
+
+def test_new_media_inherits_mixer_state(eng_media):
+    """The pushed value is the player's persistent level — set before
+    any media starts, so new clips inherit current mixer state."""
+    eng_media.set_volume("master", 30)
+    eng_media.set_volume(C.AUDIO_BUS_MEDIA, 50)
+    assert eng_media.pushed[-1] == 15       # 30*50/100 — applied at play
+
+
+def test_snapshot_media_link_diagnostics(eng_media):
+    eng_media.set_volume("master", 50)
+    snap = eng_media.snapshot()["media_link"]
+    assert snap["bus"] == C.AUDIO_BUS_MEDIA
+    assert snap["effective_pct"] == 40
+    assert snap["pushed_pct"] == 40
+    assert snap["linked"] is True
+
+
+def test_no_cb_is_safe():
+    e = AudioEngine(SimAudioBackend(), auto_thread=False)
+    e.set_volume("master", 10)              # no media cb — must not raise
+
+
+def test_media_instance_finish_restores_bus_level(eng_media):
+    """A standalone media-bus audio file finishing restores the bus
+    level (previously restored master-only, ignoring bus/mute/duck)."""
+    eng_media.set_volume(C.AUDIO_BUS_MEDIA, 50)
+    inst = eng_media.play(source="sim://v", bus=C.AUDIO_BUS_MEDIA,
+                          duration_s=0.1)
+    drive(eng_media, 0.5)
+    assert eng_media.pushed[-1] == 30       # 80*50 — bus level, not 80
+
+
+# --------------------------------------------------------------- solo
+def test_solo_gates_other_buses(eng):
+    eng.set_solo(C.AUDIO_BUS_MUSIC, True)
+    assert eng.snapshot()["solo_active"] is True
+    a = eng.play(source="sim://a", bus=C.AUDIO_BUS_AMBIENCE)
+    m = eng.play(source="sim://m", bus=C.AUDIO_BUS_MUSIC)
+    assert eng.effective_volume(a) == 0
+    assert eng.effective_volume(m) > 0
+    eng.set_solo(C.AUDIO_BUS_MUSIC, False)
+    assert eng.effective_volume(a) > 0
+
+
+def test_solo_master_rejected(eng):
+    with pytest.raises(AudioError):
+        eng.set_solo("master", True)
+
+
+def test_solo_reaches_media_link(eng_media):
+    eng_media.set_solo(C.AUDIO_BUS_SFX, True)
+    assert eng_media.pushed[-1] == 0        # media bus gated → player 0
+    eng_media.set_solo(C.AUDIO_BUS_SFX, False)
+    assert eng_media.pushed[-1] == 48
+
+
+def test_runtime_audio_solo_endpoint(runtime_client):
+    r = runtime_client.post("/api/v1/audio/solo",
+                            json={"bus": "music", "soloed": True},
+                            headers=AUTH)
+    assert r.status_code == 200
+    snap = runtime_client.get("/api/v1/audio/status",
+                              headers=AUTH).get_json()
+    assert snap["data"]["audio"]["solo_active"] is True
+    assert snap["data"]["audio"]["buses"]["music"]["soloed"] is True
+    ml = snap["data"]["audio"]["media_link"]
+    assert ml["linked"] is True and ml["effective_pct"] == 0
+    assert "player_pct" in ml               # applied-level diagnostic

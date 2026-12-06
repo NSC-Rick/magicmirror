@@ -256,6 +256,7 @@ class SimulatedRuntime:
         self.audio = AudioEngine(
             SimAudioBackend(),
             on_event=self._on_audio_event,
+            media_volume_cb=lambda pct: self.set_volume(pct),
             auto_thread=False)
         self._audio_ctx = _SimAudioCtx(self)
         self._sim_subs = {
@@ -677,6 +678,13 @@ class SimulatedRuntime:
             return err("audio_error", str(e))
         return ok({"bus": bus or "master", "muted": muted,
                    "simulated": True})
+
+    def audio_solo(self, bus=None, soloed=True):
+        try:
+            self.audio.set_solo(bus, soloed)
+        except Exception as e:
+            return err("audio_error", str(e))
+        return ok({"bus": bus, "soloed": soloed, "simulated": True})
 
     def audio_ducking(self, policy):
         self.audio.set_ducking(policy or {})

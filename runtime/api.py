@@ -447,7 +447,15 @@ def create_api(runtime):
 
     @bp.route("/audio/status", methods=["GET"])
     def audio_status():
-        return respond({"audio": runtime.audio.snapshot()})
+        snap = runtime.audio.snapshot()
+        # Applied player volume — closes the diagnostics loop
+        # (requested → bus → effective → applied).
+        try:
+            snap.setdefault("media_link", {})["player_pct"] = \
+                runtime.media.volume
+        except Exception:
+            pass
+        return respond({"audio": snap})
 
     @bp.route("/audio/play", methods=["POST"])
     def audio_play():
@@ -507,6 +515,17 @@ def create_api(runtime):
             return fail(C.ERR_VALIDATION, str(e))
         return respond({"bus": p.get("bus", C.AUDIO_BUS_MASTER),
                         "muted": bool(p.get("muted", True))})
+
+    @bp.route("/audio/solo", methods=["POST"])
+    def audio_solo():
+        p = request.get_json(force=True, silent=True) or {}
+        try:
+            runtime.audio.set_solo(p.get("bus"),
+                                   bool(p.get("soloed", True)))
+        except Exception as e:
+            return fail(C.ERR_VALIDATION, str(e))
+        return respond({"bus": p.get("bus"),
+                        "soloed": bool(p.get("soloed", True))})
 
     @bp.route("/audio/ducking", methods=["POST"])
     def audio_ducking():

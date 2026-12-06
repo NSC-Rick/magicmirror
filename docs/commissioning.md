@@ -200,6 +200,47 @@ on hardware**. Simulated paths are covered by automated tests
   → departure → recovery → `experience_completed`, cooldown set.
 - Reproduce any run from `/experiences/log?exec_id=…`.
 
+## v0.6.2 — Audio mixer integration (Pi 5 re-verification)
+
+**Defect**: Studio Audio Lab mixer controls had no effect on audible
+Runtime output. Root cause: the `character_media` → content-player
+volume callback only ran when a standalone audio-file instance existed
+on the media bus — video playback creates no such instance, so
+`set_volume`/`set_mute` never reached the content player. The callback
+also divided by 1e4, producing a 0–1 value into a 0–100 setter (~mute).
+
+**Fix**: bus-level `_media_effective()`/`_push_media_volume()` — the
+engine pushes `master × character_media × duck` (0–100, ceiling-capped)
+to the content player whenever it changes (`_reapply` + `pump`
+convergence), so mixer changes land immediately and media started
+later inherits the live mixer state. Added bus solo (`soloed` flag,
+`POST /audio/solo`, Studio S buttons) and `media_link` diagnostics in
+`/audio/status` (effective % → pushed % → applied player %).
+
+**Physical validation — perform on the Pi 5 (owner: Rick)**:
+
+1. Deploy v0.6.2 (`git pull`, restart `magicmirror-runtime`), connect
+   Studio to the live Runtime, open Audio Lab → Mixer.
+2. Play a video with audible audio from Media Library, then while it
+   plays:
+   - Drag **Master** → volume changes within ~1 s. Master at **0%** =
+     silence; restore.
+   - Drag **Character Media** → only the video's audio changes.
+   - **M** on Character Media → video silent; unmute restores.
+   - **S** on Music (or any bus) → everything except that bus goes
+     silent, including the video (solo gates `character_media`);
+     un-solo restores.
+3. Start a second clip → it inherits the current mixer level (no reset
+   to a fixed volume).
+4. Play a standalone audio asset on another bus (Sound Effects) → its
+   fader controls it independently; video unaffected.
+5. Diagnostics row under the mixer shows
+   `media link eff X% → player Y%` — verify player % follows mixer
+   within ~1 s of each change; `/api/v1/audio/status` → `media_link`
+   shows `effective_pct`, `pushed_pct`, `player_pct`.
+6. Regression: black underlay unchanged — no desktop flash during any
+   audio adjustment; underlay is `--no-audio` (silent by construction).
+
 ## v0.6.1 — Display stabilization (Pi 5 re-verification)
 
 **Defect**: the Raspberry Pi desktop briefly appeared when a clip ended

@@ -5,6 +5,37 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.2] — 2026-12-05
+
+### Fixed — audio mixer integration (Pi 5 commissioning)
+
+- **Root cause**: the `character_media` → content-player volume link
+  (`media_volume_cb → media.set_volume`) only ran inside
+  `_push_volume(inst)` when a standalone audio-file *instance* existed
+  on the media bus, and in `_finish`. Video playback creates no such
+  instance, so `set_volume`/`set_mute` → `_reapply` iterated instances
+  only — **mixer changes never reached the content player**, the one
+  audible source on the mirror. The callback also computed
+  `master × bus × duck / 1e4` → a 0–1 value into a 0–100 setter
+  (effectively mute), and `_finish` restored master-only level.
+- **Bus-level media link**: `_media_effective()` computes
+  `master × character_media × duck` (0–100, ceiling-capped, mute/solo
+  gated); `_push_media_volume()` pushes it to the content player,
+  value-diffed, from `_reapply` (instant mixer response) and `pump()`
+  (duck-ramp convergence). Media started later inherits the live mixer
+  state; no arbitrary delays.
+- **Bus solo**: `soloed` flag per bus, `set_solo()`, `POST /audio/solo`,
+  Studio `audio_solo` + mixer S buttons; solo gates every other
+  non-master bus including `character_media`.
+- **Diagnostics**: `/audio/status` snapshot gains `solo_active` and
+  `media_link` (`effective_pct` → `pushed_pct` → `player_pct` applied
+  on the VLC player); mixer page shows the live link value. API errors
+  already surface as Studio toasts.
+- SimulatedRuntime wires the same media-volume link for parity.
+- Underlay regression preserved: underlay instance is `--no-audio`
+  (silent); no display window lifecycle touched.
+- Tests: 13 new media-link/solo regressions; suite ~408.
+
 ## [0.6.1] — 2026-12-05
 
 ### Fixed — display stabilization (Pi 5 desktop flicker)
