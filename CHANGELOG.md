@@ -5,6 +5,45 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.3] — 2026-12-05
+
+### Fixed — display geometry & content positioning (Pi 5 commissioning)
+
+- **Root cause**: offsets were realized by *doubling* a single-side
+  `croppadd` pad and relying on VLC re-centering the padded frame —
+  a heuristic that changed effective scale, could not handle the crop
+  needed when content pushes past the canvas edge, silently skipped
+  whenever video dimensions were unknown (unprobed meta = empty
+  width/height → `src "none"` → no filter at all), and reported
+  "applied" anyway. On the commissioning geometry (720×1280 on
+  1080×1920 fit) the net result was no reliable visible movement.
+- **Canvas positioning**: new `display.canvas_geometry()` computes a
+  display-proportional canvas in video pixels (canvas = display ÷ scale)
+  and places content at its centered position + offsets — `crop{...}`
+  clips whatever passes the canvas edge, `croppadd{...}` pads the rest
+  black. The fullscreen surface never moves (Wayland window positioning
+  is never involved); offsets are exact display px (+x right, +y down),
+  scaling stays exact, uncovered area renders black. Supports partial
+  and near-full offscreen offsets (clamped to ≥1 px visible).
+- **Robust dims**: PNG sources get IHDR dims from the file itself — image
+  offsets now work without probed metadata; unknown dims are reported
+  honestly (`offsets_skipped` + warning) instead of silently dropped.
+- **Diagnostics**: `last_geometry`/`backend_geometry` now carry
+  `canvas`, `content_rect` (display px), `filter` (the exact
+  video-filter spec applied), `offset_requested`, `offsets_skipped`.
+- **Studio**: offset controls gain numeric inputs, ±1/±10/±50 nudges,
+  a Center reset, direction hints; existing applied/pending/unsupported
+  reporting unchanged. Test Display pattern unchanged (crosshair,
+  boundary, safe-area, resolution readout).
+- Live offset changes still restart playback at the current position
+  (the filter attaches at media build); when idle they apply on the
+  next play — same contract, now actually effective.
+- Underlay/audio regressions preserved: window lifecycle untouched,
+  underlay still silent and fullscreen.
+- Tests: 9 canvas-math + 4 backend filter/diagnostic regressions;
+  suite ~421. Physical validation procedure in docs/commissioning.md —
+  pending hardware.
+
 ## [0.6.2] — 2026-12-05
 
 ### Fixed — audio mixer integration (Pi 5 commissioning)

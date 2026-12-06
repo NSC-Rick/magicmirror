@@ -118,26 +118,82 @@ def cropped_size(mode, vid_w, vid_h, disp_w, disp_h):
     }
 
 
+def canvas_geometry(mode, vid_w, vid_h, disp_w, disp_h,
+                    scale_percent=100, offset_x=0, offset_y=0):
+    """Position content inside a display-proportional canvas, in video px.
+
+    The canvas maps 1:1 onto the fullscreen surface — the window never
+    moves; content is placed at its centered position + offsets. Pixels
+    beyond the canvas edge are CROPPED (crop{}), margins inside are
+    PADDED black (croppadd{}). Offsets are display px: +x right, +y down.
+
+    This replaces the old doubled-pad trick (pad-only, relied on VLC
+    re-centering, silently wrong scale and unable to crop overflow):
+    Y+100 now shifts content down exactly 100 display px with black
+    behind — not a 2x pad whose scale/position depended on re-centering.
+    """
+    f = compute_scale(mode, vid_w, vid_h, disp_w, disp_h, scale_percent)
+    out = {"scale": f, "aspect": None, "crop": {}, "pad": {},
+           "canvas": None, "content_rect": None, "filter": "",
+           "applied": False}
+    if not f or not disp_w or not disp_h:
+        return out
+    if mode == "stretch":
+        out["aspect"] = f"{disp_w}:{disp_h}"
+    cw, ch = disp_w / f, disp_h / f            # canvas in video px
+    cx = (disp_w - vid_w * f) / 2 + offset_x   # content origin, disp px
+    cy = (disp_h - vid_h * f) / 2 + offset_y
+    cx = min(max(cx, -vid_w * f + 1), disp_w - 1)  # keep ≥1px on canvas
+    cy = min(max(cy, -vid_h * f + 1), disp_h - 1)
+    vx, vy = cx / f, cy / f                    # content origin, video px
+    crop, pad = {}, {}
+    (crop.__setitem__("cropleft", int(round(-vx))) if vx < 0
+     else pad.__setitem__("paddleft", int(round(vx))))
+    (crop.__setitem__("croptop", int(round(-vy))) if vy < 0
+     else pad.__setitem__("paddtop", int(round(vy))))
+    right, bot = vx + vid_w, vy + vid_h
+    (crop.__setitem__("cropright", int(round(right - cw))) if right > cw
+     else pad.__setitem__("paddright", int(round(cw - right))))
+    (crop.__setitem__("cropbottom", int(round(bot - ch))) if bot > ch
+     else pad.__setitem__("paddbottom", int(round(ch - bot))))
+    parts = []
+    crop = {k: v for k, v in crop.items() if v}
+    pad = {k: v for k, v in pad.items() if v}
+    if crop:
+        parts.append("crop{" + ",".join(
+            f"{k}={v}" for k, v in crop.items()) + "}")
+    if pad:
+        parts.append("croppadd{" + ",".join(
+            f"{k}={v}" for k, v in pad.items()) + "}")
+    out.update(crop=crop, pad=pad, canvas=[round(cw), round(ch)],
+               content_rect=[round(cx), round(cy),
+                             round(vid_w * f), round(vid_h * f)],
+               filter=":".join(parts), applied=True)
+    return out
+
+
 def render_geometry(mode, vid_w, vid_h, disp_w, disp_h,
                     scale_percent=100, offset_x=0, offset_y=0):
     """Everything the backend needs to apply a calibration to a clip:
 
-    returns {"scale", "aspect", "pads", "displayed", "applied"}
+    returns {"scale", "aspect", "pads", "crop", "canvas", "content_rect",
+             "filter", "displayed", "applied"}
     - fit/fill: scale=f, aspect=None
     - stretch:  scale=None (autoscale) + forced output aspect = display AR
-    - pads:     croppadd video-pixel padding realizing the px offsets
+    - crop/pad: crop{} + croppadd{} video-px filter spec realizing offsets
     - applied:  False when there is nothing meaningful to apply (no dims)
     """
-    f = compute_scale(mode, vid_w, vid_h, disp_w, disp_h, scale_percent)
-    out = {"scale": f, "aspect": None, "pads": {},
-           "displayed": None, "applied": False}
-    if mode == "stretch" and disp_w and disp_h:
-        out["aspect"] = f"{disp_w}:{disp_h}"
-    if f:
-        out["pads"] = {k: v for k, v in
-                       compute_padding(offset_x, offset_y, f).items() if v}
-        out["displayed"] = {"w": round(vid_w * f), "h": round(vid_h * f)}
-        out["applied"] = True
+    g = canvas_geometry(mode, vid_w, vid_h, disp_w, disp_h,
+                        scale_percent, offset_x, offset_y)
+    out = {"scale": g["scale"], "aspect": g["aspect"],
+           "pads": {k: v for k, v in g["pad"].items() if v},
+           "crop": {k: v for k, v in g["crop"].items() if v},
+           "canvas": g["canvas"], "content_rect": g["content_rect"],
+           "filter": g["filter"], "displayed": None,
+           "applied": g["applied"]}
+    if g["scale"]:
+        out["displayed"] = {"w": round(vid_w * g["scale"]),
+                            "h": round(vid_h * g["scale"])}
     return out
 
 

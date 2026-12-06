@@ -276,7 +276,12 @@ def test_render_geometry_offsets_and_stretch():
                         offset_x=50, offset_y=-20)
     assert g["aspect"] == "600:1024"          # forced display AR = stretch
     assert g["pads"]["paddleft"] > 0          # +x shifts right via left pad
-    assert g["pads"]["paddbottom"] > 0        # -y shifts up via bottom pad
+    assert g["crop"]["croptop"] > 0           # -y shifts up — top cropped
+    # content rect in display px: centered + offset
+    assert g["content_rect"][0] == 50
+    assert g["content_rect"][1] < 0           # top pushed off-canvas
+    assert g["filter"].startswith("crop{")    # crop before pad
+    assert ":croppadd{" in g["filter"]
 
 
 def test_display_config_response_reports_applied(runtime_client):
@@ -980,3 +985,65 @@ def test_display_config_validates_underlay_key():
     assert not problems
     cfg, _ = validate_display_config({})
     assert cfg["persistent_underlay"] is True     # default on
+
+
+# --------------------------------------------------------------------------
+# v0.6.3 — canvas offsets: filter spec, diagnostics, honest unsupported
+# --------------------------------------------------------------------------
+
+def test_libvlc_offsets_attach_canvas_filter(monkeypatch, tmp_path):
+    """Y+100 on 720×1280@600×1024 fit: vy=125 video px — crop bottom,
+    pad top. The filter spec must be exact, not the old ×2 pad."""
+    backend, _ = _libvlc_backend(
+        monkeypatch, display_cfg={"offset_y": 100})
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video",
+                 meta={"width": 720, "height": 1280})
+    vf = [o for o in backend._inst.medias[-1].options
+          if o.startswith("video-filter=")]
+    assert vf == ["video-filter=crop{cropbottom=125}"
+                  ":croppadd{paddleft=15,paddtop=125,paddright=15}"]
+    assert backend._last_filter is not None
+
+
+def test_libvlc_offsets_skipped_when_dims_unknown(monkeypatch, tmp_path):
+    """No meta dims + non-image → honest skip, not a silent no-op."""
+    backend, _ = _libvlc_backend(
+        monkeypatch, display_cfg={"offset_y": 50})
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video")
+    assert backend._offsets_skipped
+    assert not any(o.startswith("video-filter")
+                   for o in backend._inst.medias[-1].options)
+    backend._apply_geometry_now()
+    assert backend.last_geometry["offsets_skipped"]
+
+
+def test_libvlc_image_offset_uses_ihdr_dims(monkeypatch, tmp_path):
+    """PNGs carry their dims in IHDR — offsets work for image assets
+    even with no probed metadata."""
+    from runtime import display as dmod
+    backend, _ = _libvlc_backend(
+        monkeypatch, display_cfg={"offset_x": 40})
+    img = tmp_path / "still.png"
+    img.write_bytes(dmod.black_png_bytes(100, 200))
+    backend.play(img, media_type="image")
+    vf = [o for o in backend._inst.medias[-1].options
+          if o.startswith("video-filter=")]
+    assert vf, "expected a crop/pad filter for image offsets"
+
+
+def test_last_geometry_reports_offset_diagnostics(monkeypatch, tmp_path):
+    backend, _ = _libvlc_backend(
+        monkeypatch, display_cfg={"offset_y": 30})
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video",
+                 meta={"width": 720, "height": 1280})
+    backend._apply_geometry_now()
+    g = backend.last_geometry
+    assert g["offset_requested"] == [0, 30]
+    assert g["content_rect"][1] == 30       # display-px position
+    assert g["canvas"] == [750, 1280]       # 600/0.8 x 1024/0.8

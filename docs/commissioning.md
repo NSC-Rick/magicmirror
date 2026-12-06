@@ -200,6 +200,42 @@ on hardware**. Simulated paths are covered by automated tests
   → departure → recovery → `experience_completed`, cooldown set.
 - Reproduce any run from `/experiences/log?exec_id=…`.
 
+## v0.6.3 — Display geometry & content positioning (Pi 5 re-verification)
+
+**Defect**: Studio offset controls reported applied but produced no
+visible movement. Root cause: a doubled single-side `croppadd` pad
+relying on VLC re-centering — wrong scale semantics, no crop for
+out-of-canvas content, and silently skipped when video dimensions were
+unknown, while still reporting "applied".
+
+**Fix**: `canvas_geometry` — content is positioned inside a
+display-proportional canvas (video px) that maps 1:1 onto the
+fullscreen surface: `crop{}` clips out-of-canvas edges, `croppadd{}`
+pads the rest black. Exact offsets (+x right, +y down), exact scale,
+stationary surface. New diagnostics: `canvas`, `content_rect`,
+`filter`, `offset_requested`, `offsets_skipped` in `backend_geometry`.
+
+**Physical validation — perform on the Pi 5 (owner: Rick)**:
+
+1. Deploy v0.6.3 (`git pull`, restart `magicmirror-runtime`). Studio →
+   Devices → Pi → Display.
+2. Play a character clip (720×1280) from Media Library / Control Center.
+3. During playback, Apply `offset_y +100` → content visibly moves DOWN
+   ~100 px (playback restarts at position — expected). `offset_y −100`
+   moves it UP. `offset_x` shifts left/right symmetrically.
+4. Combine `scale_percent 90` with offsets → smaller content, still
+   correctly offset; uncovered area is pure black — no desktop, no
+   panel, no underlay flicker.
+5. Center → offsets zeroed → Apply → content recentered.
+6. Restart the Runtime, replay → geometry persists (`.display.json`).
+7. Image asset with offsets → same positioning (IHDR dims).
+8. Test Display still shows the calibration pattern and restores black.
+9. Diagnostics: Studio display status / `GET /api/v1/display/status` →
+   `backend_geometry` shows `canvas`, `content_rect`, `filter`,
+   `offsets_skipped` (null when applied). If a clip still doesn't move:
+   check `offsets_skipped` — it now explains why instead of lying.
+10. Audio regression: mixer still controls volume during geometry play.
+
 ## v0.6.2 — Audio mixer integration (Pi 5 re-verification)
 
 **Defect**: Studio Audio Lab mixer controls had no effect on audible

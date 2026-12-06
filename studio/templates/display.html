@@ -46,12 +46,35 @@
         <select id="c_trans">
           {% for t in transitions %}<option value="{{ t }}">{{ t.replace('_',' ') }}</option>{% endfor %}
         </select></div>
-      <div><label>Horizontal offset (px): <span id="ox_v">0</span></label>
+      <div><label>Horizontal offset (px): <input type="number" id="ox_v" value="0"
+          style="width:70px" min="{{ limits.offset_x[0] }}" max="{{ limits.offset_x[1] }}"
+          oninput="c_ox.value=this.value;preview()"></label>
         <input type="range" min="{{ limits.offset_x[0] }}" max="{{ limits.offset_x[1] }}" step="1"
-          id="c_ox" value="0" oninput="ox_v.textContent=this.value;preview()"></div>
-      <div><label>Vertical offset (px): <span id="oy_v">0</span></label>
+          id="c_ox" value="0" oninput="ox_v.value=this.value;preview()">
+        <div class="btn-row">
+          <button class="btn sm" onclick="nudge('x',-50)">−50</button>
+          <button class="btn sm" onclick="nudge('x',-10)">−10</button>
+          <button class="btn sm" onclick="nudge('x',-1)">−1</button>
+          <button class="btn sm" onclick="nudge('x',1)">+1</button>
+          <button class="btn sm" onclick="nudge('x',10)">+10</button>
+          <button class="btn sm" onclick="nudge('x',50)">+50</button>
+        </div>
+        <div class="dim">+ = content moves right</div></div>
+      <div><label>Vertical offset (px): <input type="number" id="oy_v" value="0"
+          style="width:70px" min="{{ limits.offset_y[0] }}" max="{{ limits.offset_y[1] }}"
+          oninput="c_oy.value=this.value;preview()"></label>
         <input type="range" min="{{ limits.offset_y[0] }}" max="{{ limits.offset_y[1] }}" step="1"
-          id="c_oy" value="0" oninput="oy_v.textContent=this.value;preview()"></div>
+          id="c_oy" value="0" oninput="oy_v.value=this.value;preview()">
+        <div class="btn-row">
+          <button class="btn sm" onclick="nudge('y',-50)">−50</button>
+          <button class="btn sm" onclick="nudge('y',-10)">−10</button>
+          <button class="btn sm" onclick="nudge('y',-1)">−1</button>
+          <button class="btn sm" onclick="nudge('y',1)">+1</button>
+          <button class="btn sm" onclick="nudge('y',10)">+10</button>
+          <button class="btn sm" onclick="nudge('y',50)">+50</button>
+          <button class="btn sm cyan" onclick="centerOffsets()">Center</button>
+        </div>
+        <div class="dim">+ = content moves down</div></div>
       <div><label>Hide cursor</label>
         <select id="c_cursor"><option value="true">hidden</option><option value="false">visible</option></select></div>
       <div><label>Background</label>
@@ -157,11 +180,22 @@ function setCfg(c) {
   c_mode.value = c.scaling_mode || 'fit';
   c_full.value = String(c.fullscreen !== false);
   c_scale.value = c.scale_percent ?? 100; scale_v.textContent = c_scale.value;
-  c_ox.value = c.offset_x ?? 0; ox_v.textContent = c_ox.value;
-  c_oy.value = c.offset_y ?? 0; oy_v.textContent = c_oy.value;
+  c_ox.value = c.offset_x ?? 0; ox_v.value = c_ox.value;
+  c_oy.value = c.offset_y ?? 0; oy_v.value = c_oy.value;
   c_trans.value = c.transition || 'direct_cut';
   c_cursor.value = String(c.hide_cursor !== false);
   c_bg.value = c.background_color || '#000000';
+}
+
+const OX_LIM = {{ limits.offset_x | tojson }}, OY_LIM = {{ limits.offset_y | tojson }};
+function nudge(axis, d) {
+  const el = axis === 'x' ? c_ox : c_oy, lim = axis === 'x' ? OX_LIM : OY_LIM;
+  el.value = Math.max(lim[0], Math.min(lim[1], parseInt(el.value || 0) + d));
+  (axis === 'x' ? ox_v : oy_v).value = el.value;
+  preview();
+}
+function centerOffsets() {
+  c_ox.value = c_oy.value = 0; ox_v.value = oy_v.value = 0; preview();
 }
 
 function cfg() {

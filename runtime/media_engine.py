@@ -191,6 +191,8 @@ class LibVlcBackend(PlayerBackend):
         self._handle = None
         self._last_play = None             # (path, loop, media_type, meta)
         self._geometry_pending = False
+        self._last_filter = None           # video-filter spec on last play
+        self._offsets_skipped = None       # why offsets couldn't apply
         # Persistent black underlay (see PlayerBackend.set_underlay_source).
         self._u_inst = None
         self._u_player = None
@@ -344,7 +346,11 @@ class LibVlcBackend(PlayerBackend):
             log.warning("geometry apply failed: %s", e)
         geom.update({"video": [vw, vh], "display": [dw, dh],
                      "dim_source": dim_src, "backend_ok": applied,
-                     "internal": internal})
+                     "internal": internal,
+                     "offset_requested": [
+                         cfg.get("offset_x", 0), cfg.get("offset_y", 0)],
+                     "filter": self._last_filter,
+                     "offsets_skipped": self._offsets_skipped})
         self.last_geometry = geom
         if applied and dim_src != "none":
             self._geometry_pending = False
@@ -455,27 +461,54 @@ class LibVlcBackend(PlayerBackend):
                 except (TypeError, ValueError):
                     vw = vh = 0
                 src = "meta" if vw and vh else "none"
+            if not vw or not vh:
+                vw, vh = self._image_dims(path)
+                if vw and vh:
+                    src = "ihdr"
             if vw and vh:
                 disp = self._display_size or {}
                 geom = dmod.render_geometry(
                     cfg.get("scaling_mode", "fit"), vw, vh,
                     disp.get("w"), disp.get("h"),
                     cfg.get("scale_percent", 100), ox, oy)
-                pads = geom["pads"]
-                if pads:
-                    # croppadd pads the decoded frame in *video* pixels —
-                    # twice the visual offset, because VLC centers the
-                    # padded frame: 2p shifts content by p.
-                    flt = "croppadd{" + ",".join(
-                        f"{k}={v * 2}" for k, v in pads.items()) + "}"
-                    media.add_option(f"video-filter={flt}")
-                    log.info("offsets via %s (src=%s)", flt, src)
+                if geom["filter"]:
+                    # crop+pad canvas in *video* px — the fullscreen
+                    # surface never moves; content is positioned inside
+                    # it. See display.canvas_geometry for the math.
+                    media.add_option(f"video-filter={geom['filter']}")
+                    self._last_filter = geom["filter"]
+                    log.info("offsets via %s (src=%s rect=%s)",
+                             geom["filter"], src, geom["content_rect"])
+                else:
+                    log.info("offsets (%s,%s) resolve to identity — "
+                             "content already fills the canvas", ox, oy)
+            else:
+                # Honest diagnostics: offsets requested but inapplicable.
+                self._offsets_skipped = (
+                    "video dimensions unknown — offsets not applied")
+                log.warning("offsets (%s,%s) skipped: %s",
+                            ox, oy, self._offsets_skipped)
         return media
+
+    @staticmethod
+    def _image_dims(path):
+        """IHDR dims for PNG sources — offsets work for image assets even
+        when asset meta was never probed (no ffprobe at upload)."""
+        try:
+            if str(path).lower().endswith(".png"):
+                ok, info = dmod.validate_png(Path(path).read_bytes())
+                if ok and info.get("width") and info.get("height"):
+                    return int(info["width"]), int(info["height"])
+        except Exception:
+            pass
+        return 0, 0
 
     def play(self, path, loop=False, media_type=None, meta=None, start_ms=None):
         self.ensure_underlay()
         player = self._ensure_player()
         self.stop()
+        self._last_filter = None
+        self._offsets_skipped = None
         self._last_play = (str(path), loop, media_type, meta or {})
         t = self._tracker
         t.status = C.PB_STARTING

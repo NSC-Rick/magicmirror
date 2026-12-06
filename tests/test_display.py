@@ -67,3 +67,85 @@ def test_padding_offsets():
 def test_missing_dims_returns_none():
     assert compute_scale("fit", 0, 0, 600, 1024) is None
     assert cropped_size("fit", None, None, 600, 1024) is None
+
+
+# --------------------------------------------------------------------------
+# v0.6.3 — canvas geometry: exact content positioning (crop+pad, not the
+# old doubled-pad re-centering trick)
+# --------------------------------------------------------------------------
+from runtime.display import canvas_geometry, render_geometry
+
+
+def test_canvas_y_offset_down_commissioning_geometry():
+    """The field case: 720×1280 on 1080×1920, fit — Y+100 shifts content
+    down exactly 100 display px; bottom edge cropped, top padded black."""
+    g = canvas_geometry("fit", 720, 1280, 1080, 1920, offset_y=100)
+    assert g["canvas"] == [720, 1280]
+    assert g["content_rect"] == [0, 100, 1080, 1920]
+    assert g["pad"] == {"paddtop": 67}
+    assert g["crop"] == {"cropbottom": 67}
+    assert g["filter"] == "crop{cropbottom=67}:croppadd{paddtop=67}"
+
+
+def test_canvas_y_offset_up():
+    g = canvas_geometry("fit", 720, 1280, 1080, 1920, offset_y=-100)
+    assert g["content_rect"][1] == -100
+    assert g["crop"] == {"croptop": 67}
+    assert g["pad"] == {"paddbottom": 67}
+
+
+def test_canvas_x_offset_right():
+    g = canvas_geometry("fit", 720, 1280, 1080, 1920, offset_x=100)
+    assert g["content_rect"][0] == 100
+    assert g["pad"] == {"paddleft": 67}
+    assert g["crop"] == {"cropright": 67}
+
+
+def test_canvas_zero_offset_is_identity():
+    """Content already fills the canvas → no filter, no churn."""
+    g = canvas_geometry("fit", 720, 1280, 1080, 1920)
+    assert g["filter"] == ""
+    assert g["applied"] is True
+
+
+def test_canvas_letterboxed_content_offsets():
+    """Content narrower than the canvas pads BOTH sides (asymmetrically
+    after offset) — the canvas absorbs VLC's own letterbox."""
+    g = canvas_geometry("fit", 720, 1280, 600, 1024, offset_x=50)
+    assert g["pad"]["paddleft"] > 0          # moved right
+    assert g["crop"]["cropright"] > 0        # pushed past canvas on right
+    assert not g["crop"].get("cropleft")
+
+
+def test_canvas_scale_and_offset_combined():
+    """scale 50% centers 540×960 inside the canvas — offsets move it
+    relative to that centered position."""
+    g = canvas_geometry("fit", 720, 1280, 1080, 1920, 50,
+                        offset_x=60, offset_y=-40)
+    x, y, w, h = g["content_rect"]
+    assert (w, h) == (540, 960)
+    assert x == 60 + (1080 - 540) // 2
+    assert y == -40 + (1920 - 960) // 2
+    assert g["crop"].get("croptop") is None  # content stays inside canvas
+
+
+def test_canvas_clamps_offscreen():
+    """Offsets can't push the last pixel off-canvas — ≥1px stays inside."""
+    g = canvas_geometry("fit", 720, 1280, 1080, 1920, offset_y=-9999)
+    assert g["content_rect"][1] > -1920          # ≤1px visible
+    assert g["content_rect"][1] + 1920 >= 1
+    g2 = canvas_geometry("fit", 720, 1280, 1080, 1920, offset_x=9999)
+    assert g2["content_rect"][0] <= 1080 - 1
+
+
+def test_render_geometry_shape():
+    g = render_geometry("fit", 720, 1280, 1080, 1920, offset_y=100)
+    assert g["crop"]["cropbottom"] == 67
+    assert g["pads"]["paddtop"] == 67
+    assert g["content_rect"][1] == 100
+    assert "crop{" in g["filter"]
+
+
+def test_canvas_no_dims_no_apply():
+    g = canvas_geometry("fit", 0, 0, 1080, 1920, offset_y=100)
+    assert g["applied"] is False and g["filter"] == ""
