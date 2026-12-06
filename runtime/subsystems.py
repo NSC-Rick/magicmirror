@@ -41,7 +41,8 @@ class MediaSubsystem(SubsystemAdapter):
             if not path:
                 return False, f"asset missing: {aid}"
             self.ctx.play_media(path, loop=loop, asset_id=aid,
-                                label=p.get("label"), corr=corr)
+                                label=p.get("label"), corr=corr,
+                                internal=True)
             if p.get("dialogue"):
                 self.ctx.audio.duck_hold(cue["id"])
             return True, f"playing {aid or path}"
@@ -49,7 +50,7 @@ class MediaSubsystem(SubsystemAdapter):
             res = self.ctx.play_category(
                 p.get("category"), character_id=p.get("character_id"),
                 asset_id=p.get("asset_id"), loop=bool(p.get("loop")),
-                selection=p.get("selection"), corr=corr)
+                selection=p.get("selection"), corr=corr, internal=True)
             if res.get("triggered") and p.get("dialogue"):
                 self.ctx.audio.duck_hold(cue["id"])
             return bool(res.get("triggered")), res.get("error") or \

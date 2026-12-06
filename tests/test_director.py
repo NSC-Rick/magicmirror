@@ -358,3 +358,100 @@ def test_max_duration_aborts():
     deploy_start(d, defn)
     clk.adv(11); d.tick()
     assert d.snapshot()["state"] == "idle"
+
+
+# ---------------------------------------------------------------------------
+# E2E: director-owned vs manual playback (ONP sequencing defect — a
+# media.play_category cue used to call the manual handler and abort the
+# very experience it belonged to)
+# ---------------------------------------------------------------------------
+
+import io    # noqa: E402
+import time  # noqa: E402
+
+
+def _reg_asset(ctx, aid, filename, meta):
+    ctx.assets.store(io.BytesIO(b"\x00fake-clip"), aid, filename, meta=meta)
+
+
+def _onp_two_scene_def(loop=False):
+    return {
+        "experience": {"id": "onp", "name": "ONP", "version": 1,
+                       "entry_scene": "s1",
+                       "activation": {"auto": False}},
+        "scenes": [
+            {"id": "s1", "stage": "anticipation",
+             "completion": "all_cues_done", "next": "s2",
+             "cues": [{"id": "c1", "type": "media.play_category",
+                       "params": {"category": "awakening",
+                                  "character_id": "santa",
+                                  "loop": loop},
+                       "completion": {"type": "adapter"}}]},
+            {"id": "s2", "stage": "engagement",
+             "completion": "all_cues_done",
+             "cues": [{"id": "c2", "type": "media.play_category",
+                       "params": {"category": "greeting",
+                                  "character_id": "santa",
+                                  "loop": loop},
+                       "completion": {"type": "adapter"}}]},
+        ],
+    }
+
+
+def _wait_terminal(ctx, kinds=("experience_completed",
+                               "experience_aborted",
+                               "experience_faulted"), timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        ev = ctx.events.list(400)
+        if any(e["event_type"] in kinds for e in ev):
+            return ev
+        time.sleep(0.05)
+    return ctx.events.list(400)
+
+
+def test_director_category_cues_chain_across_scenes(runtime_ctx):
+    """Two consecutive category-based video cues must execute
+    automatically across a scene boundary — the play must not abort
+    the experience that issued it."""
+    ctx = runtime_ctx
+    _reg_asset(ctx, "awake1", "awake.mp4",
+               {"category": "awakening", "character_id": "santa",
+                "duration_ms": 60})
+    _reg_asset(ctx, "greet1", "greet.mp4",
+               {"category": "greeting", "character_id": "santa",
+                "duration_ms": 60})
+    ctx.active_character = "santa"
+    ctx.director.deploy(_onp_two_scene_def())
+    ctx.director.start("onp")
+    ev = _wait_terminal(ctx)
+    types = [e["event_type"] for e in ev]
+    assert "experience_aborted" not in types
+    assert "experience_faulted" not in types
+    assert "experience_completed" in types
+    cats = [(e.get("data") or {}).get("category")
+            for e in ev if e["event_type"] == "playback_started"
+            and e.get("source") != "director"]
+    assert "awakening" in cats, f"awakening never played: {types}"
+    assert "greeting" in cats, f"greeting never played: {types}"
+
+
+def test_manual_category_trigger_still_aborts_experience(runtime_ctx):
+    """Preserve the override contract: an external play_category during
+    an active run is a manual override and MUST abort it."""
+    ctx = runtime_ctx
+    _reg_asset(ctx, "awake1", "awake.mp4",
+               {"category": "awakening", "character_id": "santa",
+                "duration_ms": 60000})   # long clip — run stays active
+    ctx.active_character = "santa"
+    defn = _onp_two_scene_def()
+    defn["scenes"][0]["cues"].append(
+        {"id": "hold", "type": "control.wait_event",
+         "params": {"event": "never_arrives"},
+         "completion": {"type": "adapter"}})
+    ctx.director.deploy(defn)
+    ctx.director.start("onp")
+    ctx.play_category("awakening", character_id="santa")  # operator — no internal
+    ev = _wait_terminal(ctx, timeout=6)
+    assert any(e["event_type"] == "experience_aborted" for e in ev), \
+        "manual category trigger must abort the active experience"

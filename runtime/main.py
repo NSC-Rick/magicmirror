@@ -146,12 +146,16 @@ class RuntimeContext:
     # -- media ops ----------------------------------------------------------
 
     def play_media(self, path, loop=False, media_type=None, label=None,
-                   asset_id=None, meta=None, corr=None):
-        """Manual playback — suspends the animation engine so commands and
-        auto-animation never fight over the surface."""
+                   asset_id=None, meta=None, corr=None, internal=False):
+        """Playback — suspends the animation engine so commands and
+        auto-animation never fight over the surface. internal=True marks
+        director-owned playback (experience cues): orchestrated plays must
+        not abort the experience they belong to — only external operator
+        overrides do."""
         self.animations.suspend(True)
         self.sequences.stop()
-        self.director.abort("manual playback superseded experience")
+        if not internal:
+            self.director.abort("manual playback superseded experience")
         self.media.play(path, loop=loop, media_type=media_type,
                         asset_id=asset_id, asset_name=label, meta=meta)
         if self.sm.state == C.STATE_DORMANT:
@@ -165,12 +169,15 @@ class RuntimeContext:
                         data={"loop": loop, "backend": self.media.backend.name})
 
     def play_category(self, category, character_id=None, asset_id=None,
-                      loop=False, selection=None, corr=None):
-        """Control Center trigger — manual control like play_media, but the
-        animation engine picks the clip (auto/manual asset selection)."""
+                      loop=False, selection=None, corr=None, internal=False):
+        """Category trigger — like play_media but the animation engine
+        picks the clip (auto/manual asset selection). internal=True marks
+        director-owned playback (experience cues) — it must not abort the
+        experience it belongs to."""
         self.animations.suspend(True)
         self.sequences.stop()
-        self.director.abort("manual category trigger superseded")
+        if not internal:
+            self.director.abort("manual category trigger superseded")
         cid = character_id or self.active_character
         result = self.animations.trigger_category(
             category, character_id=cid, asset_id=asset_id, loop=loop,

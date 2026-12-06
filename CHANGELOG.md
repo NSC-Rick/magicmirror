@@ -5,6 +5,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.6] — 2026-12-05
+
+### Fixed — Experience Director sequencing (Operation North Pole)
+
+- **Root cause**: `MediaSubsystem.execute` routed `media.play` and
+  `media.play_category` cues through `Runtime.play_media`/`play_category`,
+  which unconditionally call `director.abort("manual ... superseded")` —
+  the manual-override path. Every director-owned playback killed the
+  experience that issued it: the first clip played (the abort is
+  synchronous before the trigger) but the run was already dead, so
+  nothing advanced to the next cue/scene.
+- `play_media`/`play_category` now take `internal=`; MediaSubsystem
+  passes `internal=True` — orchestrated plays still suspend the
+  animation engine and stop sequences (auto-drivers must yield the
+  surface) but skip the abort. External/operator calls keep the
+  default `internal=False` and still supersede a running experience —
+  manual override preserved verbatim.
+- E2E regressions on the real Runtime + real MediaSubsystem (Null
+  backend): a two-scene experience with consecutive `play_category`
+  cues now runs to `experience_completed` with both clips played, and
+  a manual `play_category` during an active run still produces
+  `experience_aborted`.
+- Suite 449.
+
 ## [0.6.5] — 2026-12-05
 
 ### Changed — dynamic offset limits
