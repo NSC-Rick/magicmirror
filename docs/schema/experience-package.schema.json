@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://magicmirror/schemas/experience-package-1.0.0.json",
+  "title": "Magic Mirror Experience Package",
+  "type": "object",
+  "required": [
+    "package",
+    "package_version",
+    "experience",
+    "definition"
+  ],
+  "properties": {
+    "package": {
+      "const": "magicmirror/experience-package"
+    },
+    "package_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    },
+    "exported_at": {
+      "type": "string"
+    },
+    "experience": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "character_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "const": "directed"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "intensity": {
+          "type": "string"
+        }
+      }
+    },
+    "character": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "requirements": {
+      "type": "object",
+      "properties": {
+        "capabilities_required": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "capabilities_optional": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "runtime_min": {
+          "type": "string"
+        }
+      }
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "definition": {
+      "type": "object",
+      "required": [
+        "entry_scene",
+        "scenes"
+      ],
+      "properties": {
+        "entry_scene": {
+          "type": "string"
+        },
+        "activation": {
+          "type": "object"
+        },
+        "capabilities_required": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "capabilities_optional": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_duration_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cooldown_s": {
+          "type": "number"
+        },
+        "vars": {
+          "type": "object"
+        },
+        "audio_groups": {
+          "type": "object"
+        },
+        "audio_ducking": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "notes": {
+          "type": [
+            "object",
+            "string"
+          ]
+        },
+        "scenes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "cues"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "stage": {
+                "type": "string"
+              },
+              "completion": {
+                "type": "string"
+              },
+              "next": {
+                "type": "string"
+              },
+              "timeout_s": {
+                "type": "number"
+              },
+              "timeout_behavior": {
+                "type": "string"
+              },
+              "cues": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "transitions": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": [
+        "object",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": true
+}

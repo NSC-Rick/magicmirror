@@ -62,7 +62,7 @@ def _resolvers():
         if base in ("lighting", "physical"):
             return Device.query.filter_by(device_type="esp32").count() \
                 > 0 or True   # sim fallback keeps it available
-        if base in ("audio", "voice"):
+        if base in ("audio", "voice", "interaction"):
             return True       # simulated adapter always present
         return False
     def cue_duration(cue):
@@ -405,6 +405,19 @@ def api_publish(exp_id):
         return jsonify(err(C.ERR_NOT_FOUND, "experience not found")), 404
     if exp.status == "archived":
         return jsonify(err(C.ERR_VALIDATION, "experience archived")), 400
+    # Imported drafts carry unresolved-dependency markers — re-verify
+    # (assets may have arrived since) before allowing publish.
+    draft = exp.definition_dict or {}
+    if draft.get("_import_unresolved"):
+        still = _unresolved_still_missing(draft)
+        if still:
+            return jsonify(err(
+                C.ERR_VALIDATION,
+                "unresolved import dependencies: " + "; ".join(still),
+                {"unresolved": draft["_import_unresolved"]})), 400
+        draft.pop("_import_unresolved", None)
+        exp.definition_dict = draft
+        db.session.commit()
     exp.kind = "directed"
     version = (exp.version or 0) + 1
     defn = _compiled_definition(exp, version=version)
@@ -648,3 +661,255 @@ def api_rehearse_log(sid):
         limit=int(request.args.get("limit", 200)),
         severity=request.args.get("severity"),
         etype=request.args.get("type")), "simulated": True}))
+
+
+# =============================================================================
+# Experience Packages — portable JSON import/export (v0.7+)
+# =============================================================================
+
+import re
+import time
+import uuid
+from pathlib import Path
+
+from shared.experience_package import (
+    PACKAGE_JSON_SCHEMA, PACKAGE_VERSION, analyze_package,
+    build_package, collect_asset_refs, parse_package)
+
+# staged imports awaiting explicit user confirmation (token -> payload);
+# TTL-guarded, in-memory only — nothing is written before confirm.
+_staged_imports = {}
+_STAGED_TTL_S = 1800
+
+
+def _package_resolvers():
+    def asset_by_name(name):
+        if not name:
+            return None
+        m = MediaAsset.query.filter_by(name=name).first() \
+            or db.session.get(MediaAsset, name)
+        if not m:
+            return None
+        d = m.to_dict()
+        d["asset_id"] = m.id
+        return d
+    r = _resolvers()
+    r["asset_by_name"] = asset_by_name
+    return r
+
+
+def _unresolved_still_missing(draft):
+    """Re-verify an imported draft's unresolved marker — dependencies
+    may have arrived since import."""
+    res = _package_resolvers()
+    refs = collect_asset_refs(draft)
+    missing = []
+    for aid in sorted(refs["asset_ids"]):
+        if not res["asset"](aid) and not res["asset_by_name"](aid):
+            missing.append(f"asset {aid}")
+    for clip in sorted(refs["clips"]):
+        if not res["asset_by_name"](clip):
+            missing.append(f"clip {clip}")
+    for cap in (draft.get("_import_unresolved") or {}).get(
+            "capabilities") or []:
+        if not res["capability"](cap):
+            missing.append(f"capability {cap}")
+    return missing
+
+
+def _prune_staged():
+    now = time.time()
+    for tok in [t for t, s in _staged_imports.items()
+                if now - s["at"] > _STAGED_TTL_S]:
+        _staged_imports.pop(tok, None)
+
+
+@bp.route("/api/package/schema", methods=["GET"])
+def api_package_schema():
+    """Machine-readable JSON Schema — downloadable for external
+    authoring tools."""
+    return jsonify(PACKAGE_JSON_SCHEMA)
+
+
+@bp.route("/api/package/guide", methods=["GET"])
+def api_package_guide():
+    """The human-readable authoring guide (markdown)."""
+    path = Path(__file__).resolve().parent.parent.parent / \
+        "docs" / "experience-package-format.md"
+    if not path.exists():
+        return jsonify(err(C.ERR_NOT_FOUND,
+                           "authoring guide not installed")), 404
+    return path.read_text(), 200, {"Content-Type": "text/markdown"}
+
+
+@bp.route("/api/<exp_id>/export", methods=["GET"])
+def api_package_export(exp_id):
+    """Export an experience (draft or published definition) as a
+    portable package."""
+    exp = db.session.get(Experience, exp_id)
+    if not exp:
+        return jsonify(err(C.ERR_NOT_FOUND, "experience not found")), 404
+    from ..models import Character
+    defn = exp.definition_dict or {}
+    if request.args.get("which", "draft") == "published":
+        # strip the compiled wrapper — packages carry the draft shape
+        defn = {k: v for k, v in (exp.published_dict or {}).items()
+                if k != "experience"} or defn
+    char = None
+    if exp.character_id:
+        c = db.session.get(Character, exp.character_id)
+        if c:
+            char = {"id": c.id, "name": c.name,
+                    "title": getattr(c, "title", "") or "",
+                    "character_type":
+                        getattr(c, "character_type", "") or "",
+                    "signature_color":
+                        getattr(c, "signature_color", "") or ""}
+
+    def asset_lookup(aid):
+        m = db.session.get(MediaAsset, aid)
+        return m.to_dict() if m else None
+
+    pkg = build_package(
+        {"id": exp.id, "name": exp.name,
+         "description": exp.description,
+         "character_id": exp.character_id,
+         "kind": exp.kind or "directed",
+         "version": exp.version or 0,
+         "tags": json.loads(exp.tags or "[]"),
+         "intensity": exp.intensity},
+        defn, character=char, asset_lookup=asset_lookup,
+        version=exp.version or 0)
+    body = json.dumps(pkg, indent=2)
+    safe = re.sub(r"[^a-z0-9._-]+", "-", (exp.name or "exp").lower()) \
+        .strip("-")
+    return body, 200, {
+        "Content-Type": "application/json",
+        "Content-Disposition":
+            f'attachment; filename="{safe}.mmpkg.json"'}
+
+
+@bp.route("/api/package/import", methods=["POST"])
+def api_package_import():
+    """Stage an import: parse → schema + choreography validation →
+    asset/capability resolution → conflict detection → preview.
+    Writes NOTHING — confirm is a separate explicit step."""
+    _prune_staged()
+    text = None
+    f = request.files.get("file")
+    if f:
+        text = f.read().decode("utf-8", "replace")
+    else:
+        p = request.get_json(force=True, silent=True)
+        if isinstance(p, dict) and p.get("package"):
+            pkg = p["package"]
+            text = json.dumps(pkg)
+        else:
+            text = request.get_data(as_text=True)
+    pkg, e = parse_package(text or "")
+    if e:
+        return jsonify(err(C.ERR_VALIDATION, e)), 400
+    report = analyze_package(pkg, resolve=_package_resolvers())
+    if report["errors"]:
+        return jsonify(err(C.ERR_VALIDATION,
+                           "; ".join(report["errors"]),
+                           {"errors": report["errors"],
+                            "warnings": report["warnings"]})), 400
+
+    # conflict detection — same package id or same name already exists
+    exp_meta = pkg.get("experience") or {}
+    conflicts = {}
+    if exp_meta.get("id"):
+        hit = db.session.get(Experience, exp_meta["id"])
+        if hit:
+            conflicts["id"] = {"experience_id": hit.id,
+                               "name": hit.name, "status": hit.status}
+    name_hit = Experience.query.filter_by(
+        name=exp_meta.get("name")).first()
+    if name_hit and name_hit.id != (conflicts.get("id") or {}).get(
+            "experience_id"):
+        conflicts["name"] = {"experience_id": name_hit.id,
+                             "name": name_hit.name,
+                             "status": name_hit.status}
+
+    token = uuid.uuid4().hex[:16]
+    _staged_imports[token] = {"pkg": pkg, "report": report,
+                              "at": time.time()}
+    return jsonify(ok({"token": token, "summary": report["summary"],
+                       "warnings": report["warnings"],
+                       "unresolved": report["unresolved"],
+                       "conflicts": conflicts,
+                       "can_import": True}))
+
+
+@bp.route("/api/package/import/confirm", methods=["POST"])
+def api_package_import_confirm():
+    """Commit a staged import — transactional, draft-only, never
+    published. modes: new | revision | cancel."""
+    p = request.get_json(force=True, silent=True) or {}
+    tok = p.get("token")
+    staged = _staged_imports.pop(tok, None)
+    if not staged:
+        return jsonify(err(C.ERR_NOT_FOUND,
+                           "import preview expired or unknown")), 404
+    mode = p.get("mode", "new")
+    if mode == "cancel":
+        return jsonify(ok({"cancelled": True}))
+    pkg, report = staged["pkg"], staged["report"]
+    defn = report["definition"]
+    exp_meta = pkg.get("experience") or {}
+    unresolved = report["unresolved"]
+    if unresolved["assets"] or unresolved["capabilities"]:
+        defn = dict(defn)
+        defn["_import_unresolved"] = unresolved
+    from ..models import Character
+    try:
+        if mode == "revision":
+            target = db.session.get(Experience, p.get("target_id") or
+                                    exp_meta.get("id") or "")
+            if not target:
+                return jsonify(err(C.ERR_NOT_FOUND,
+                                   "revision target not found")), 404
+            if (target.status or "draft") == "published":
+                return jsonify(err(
+                    C.ERR_VALIDATION,
+                    "target is published — import as new instead, or "
+                    "unpublish first")), 409
+            target.definition_dict = defn
+            target.kind = "directed"
+            target.sync_state = "pending"
+            db.session.commit()
+            log_event("experience_executed",
+                      f"{target.name} draft replaced by package import",
+                      data={"experience_id": target.id})
+            return jsonify(ok({"experience": target.to_dict(),
+                               "mode": "revision",
+                               "unresolved": unresolved})), 201
+        # mode == "new" — fresh draft, character bound only if present
+        char_id = exp_meta.get("character_id")
+        if char_id and not db.session.get(Character, char_id):
+            char_id = None
+        exp = Experience(
+            name=p.get("name") or exp_meta.get("name") or
+            "Imported experience",
+            description=exp_meta.get("description") or "",
+            character_id=char_id,
+            kind="directed", status="draft",
+            tags=json.dumps(exp_meta.get("tags") or []),
+            intensity=exp_meta.get("intensity") or "standard")
+        exp.definition_dict = defn
+        db.session.add(exp)
+        db.session.commit()
+        log_event("experience_executed",
+                  f"{exp.name} imported from package",
+                  data={"experience_id": exp.id,
+                        "unresolved": unresolved})
+        return jsonify(ok({"experience": exp.to_dict(), "mode": "new",
+                           "unresolved": unresolved,
+                           "warnings": report["warnings"]})), 201
+    except Exception as e:
+        db.session.rollback()
+        return jsonify(err(C.ERR_INTERNAL,
+                           f"import failed, nothing written: {e}")), 500
+
+

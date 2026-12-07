@@ -5,6 +5,39 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-07
+
+### Added — Experience Packages (import/export)
+
+- **`shared/experience_package.py`**: versioned portable format
+  (`magicmirror/experience-package` v1.0.0) wrapping the draft
+  directed definition + metadata, character reference, advisory asset
+  manifest (logical asset_id/clip/category refs — never paths),
+  capability requirements and production notes. Schema validation,
+  choreography validation via `validate_definition`, asset resolution
+  (id → name fallback with reference rewriting), unsupported-capability
+  and unresolved-dependency detection.
+- **Import** (`POST /experiences/api/package/import` + `/confirm`):
+  two-phase — stage validates and previews (summary, warnings,
+  unresolved deps, conflicts) writing nothing; confirm is
+  transactional and always lands an unpublished draft. Conflict modes:
+  import as new / replace existing draft / cancel; published targets
+  refuse revision (409). Unresolved deps are flagged
+  `_import_unresolved` on the draft and **block publish** — re-verified
+  at publish time so late-arriving assets unblock cleanly.
+- **Export** (`GET /experiences/api/<id>/export`, `?which=published`):
+  portable `.mmpkg.json` download — no credentials, device ids or
+  machine paths.
+- **Studio UI**: Experience Lab header gains Import Package + Schema +
+  Authoring Guide downloads; per-card Export link; preview panel with
+  conflict resolution.
+- **Docs**: `docs/experience-package-format.md` (full authoring guide —
+  cue/transition/event reference, listening pattern, asset
+  resolution), `docs/schema/experience-package.schema.json`,
+  `docs/examples/minimal-package.json` + `onp-001-nice-list-check.json`
+  (ONP reference with intentionally-unresolved production assets).
+- 18 new tests; no hardware touched at any point in import.
+
 ## [0.7.0] — 2026-12-07
 
 ### Added — Guest Interaction Engine (Sprint 7)

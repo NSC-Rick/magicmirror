@@ -7,7 +7,31 @@
       on the mirror</div></div>
   <div>
     <a class="btn" href="/experiences/monitor">Execution Monitor</a>
+    <a class="btn" href="/experiences/api/package/schema"
+       target="_blank">Schema</a>
+    <a class="btn" href="/experiences/api/package/guide"
+       target="_blank">Authoring Guide</a>
+    <input type="file" id="pkgFile" accept=".json,.mmpkg.json"
+           style="display:none" onchange="stageImport(this)">
+    <button class="btn" onclick="pkgFile.click()">Import Package</button>
     <button class="btn primary" onclick="createExp()">+ New Experience</button>
+  </div>
+</div>
+
+<div id="importBox" class="card" style="display:none;margin-bottom:14px">
+  <h3>Import preview</h3>
+  <div id="importSummary"></div>
+  <div id="importWarnings" class="dim"></div>
+  <div id="importUnresolved" class="err"></div>
+  <div id="importConflicts" class="warn"></div>
+  <div class="btn-row" style="margin-top:10px">
+    <button class="btn primary" onclick="confirmImport('new')">
+      Import as new draft</button>
+    <button class="btn" id="revBtn" style="display:none"
+            onclick="confirmImport('revision')">
+      Replace existing draft</button>
+    <button class="btn danger" onclick="confirmImport('cancel')">
+      Cancel</button>
   </div>
 </div>
 
@@ -39,6 +63,7 @@
     <div class="dim" style="margin:8px 0">{{ e.description }}</div>
     <div class="btn-row">
       <a class="btn sm" href="/experiences/{{ e.id }}">Edit</a>
+      <a class="btn sm" href="/experiences/api/{{ e.id }}/export">Export</a>
       <button class="btn sm" onclick="dup('{{ e.id }}')">Duplicate</button>
       {% if e.kind == 'directed' %}
       <button class="btn sm cyan" onclick="publish('{{ e.id }}')">Publish</button>
@@ -61,6 +86,74 @@
 
 {% block scripts %}
 <script>
+const pkgFile = document.getElementById('pkgFile');
+let stagedToken = null, stagedConflict = null;
+
+async function stageImport(input) {
+  const f = input.files[0];
+  if (!f) return;
+  const fd = new FormData();
+  fd.append('file', f);
+  try {
+    const r = await fetch('/experiences/api/package/import',
+                          {method: 'POST', body: fd});
+    const j = await r.json();
+    if (!r.ok || j.error) {
+      const msg = (j.error && j.error.message) || 'invalid package';
+      const errs = (j.error && j.error.details &&
+                    j.error.details.errors || []).join('\n· ');
+      toast(msg, 'err');
+      alert('Import rejected:\n' + msg + (errs ? '\n· ' + errs : ''));
+      input.value = ''; return;
+    }
+    const d = j.data || j;
+    stagedToken = d.token;
+    const s = d.summary || {};
+    document.getElementById('importSummary').innerHTML =
+      `<b>${s.name}</b> — ${s.scenes} scenes, ${s.cues} cues` +
+      (s.character_id ? ` · character <b>${s.character_id}</b>` : '') +
+      ` · pkg v${s.package_version} · ${s.assets_referenced} asset refs`;
+    document.getElementById('importWarnings').innerHTML =
+      (d.warnings || []).map(w => `⚠ ${w}`).join('<br>');
+    const u = d.unresolved || {assets: [], capabilities: []};
+    document.getElementById('importUnresolved').innerHTML =
+      (u.assets.length || u.capabilities.length)
+        ? 'Unresolved: ' + [...u.assets, ...u.capabilities].join(', ') +
+          ' — imports as draft, publish blocked until resolved.'
+        : '';
+    const c = d.conflicts || {};
+    stagedConflict = c.id ? c.id.experience_id :
+                     (c.name ? c.name.experience_id : null);
+    document.getElementById('importConflicts').innerHTML =
+      (c.id ? `Experience id already exists: <b>${c.id.name}</b> ` +
+              `(${c.id.status})<br>` : '') +
+      (c.name ? `Name already in use: <b>${c.name.name}</b> ` +
+                `(${c.name.status})` : '');
+    document.getElementById('revBtn').style.display =
+      stagedConflict ? '' : 'none';
+    if (stagedConflict && c.id && c.id.status === 'published')
+      document.getElementById('revBtn').style.display = 'none';
+    document.getElementById('importBox').style.display = '';
+  } catch (e) { toast(e.message, 'err'); }
+  input.value = '';
+}
+async function confirmImport(mode) {
+  if (mode === 'cancel') {
+    if (stagedToken) await post('/experiences/api/package/import/confirm',
+                                {token: stagedToken, mode: 'cancel'});
+    document.getElementById('importBox').style.display = 'none';
+    stagedToken = null; return;
+  }
+  try {
+    const r = await post('/experiences/api/package/import/confirm',
+      {token: stagedToken, mode,
+       target_id: mode === 'revision' ? stagedConflict : undefined});
+    const exp = (r.data || r).experience;
+    toast('imported as draft');
+    location.href = '/experiences/' + exp.id;
+  } catch (e) { toast(e.message, 'err'); }
+}
+
 async function createExp() {
   const name = prompt('Experience name:');
   if (!name) return;

@@ -1,0 +1,26 @@
+{
+  "package": "magicmirror/experience-package",
+  "package_version": "1.0.0",
+  "experience": {
+    "name": "Minimal Example",
+    "description": "Smallest valid package — one scene, one cue.",
+    "kind": "directed"
+  },
+  "definition": {
+    "entry_scene": "only",
+    "capabilities_required": ["media"],
+    "scenes": [
+      {
+        "id": "only",
+        "name": "Only Scene",
+        "stage": "engagement",
+        "completion": "all_cues_done",
+        "cues": [
+          {"id": "black", "type": "media.black", "params": {}}
+        ],
+        "timeout_s": 30,
+        "timeout_behavior": "abort"
+      }
+    ]
+  }
+}

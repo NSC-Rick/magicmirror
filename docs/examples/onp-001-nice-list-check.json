@@ -1,0 +1,226 @@
+{
+  "package": "magicmirror/experience-package",
+  "package_version": "1.0.0",
+  "exported_at": "2026-12-07T00:00:00Z",
+  "experience": {
+    "id": "onp-001",
+    "name": "Operation North Pole — The Nice List Check",
+    "description": "Santa asks whether the guest has been good, listens for the answer, calls Tinsel to check the Nice List, and delivers the reveal. Includes the graceful no-response path. Reference package for the Guest Interaction Engine.",
+    "character_id": "santa",
+    "kind": "directed",
+    "tags": ["holiday", "family", "reference", "interaction"],
+    "intensity": "family"
+  },
+  "character": {
+    "id": "santa",
+    "name": "Santa Claus",
+    "title": "Keeper of the North Pole"
+  },
+  "requirements": {
+    "capabilities_required": ["media", "interaction"],
+    "capabilities_optional": ["lighting", "audio"],
+    "runtime_min": "0.7.0"
+  },
+  "assets": [
+    {"asset_id": "santa-awakening", "name": "Santa awakening",
+     "asset_type": "video", "required": true},
+    {"asset_id": "santa-greeting", "name": "Santa greeting",
+     "asset_type": "video", "required": true},
+    {"asset_id": "santa-question-good", "name": "Have you been good?",
+     "asset_type": "video", "required": true},
+    {"asset_id": "santa-listening-idle", "name": "Santa listening loop",
+     "asset_type": "video", "required": true},
+    {"asset_id": "santa-tinsel-call", "name": "Santa calls Tinsel",
+     "asset_type": "video", "required": true},
+    {"asset_id": "santa-nice-list", "name": "Nice List reveal",
+     "asset_type": "video", "required": true},
+    {"asset_id": "santa-no-response", "name": "Santa gentle prompt",
+     "asset_type": "video", "required": true},
+    {"asset_id": "santa-farewell", "name": "Santa farewell",
+     "asset_type": "video", "required": true},
+    {"name": "tinsel_offscreen", "kind": "clip_name", "required": true},
+    {"name": "sleigh_bells", "kind": "clip_name", "required": false},
+    {"category": "listening", "kind": "media_category",
+     "required": false}
+  ],
+  "definition": {
+    "entry_scene": "dormant",
+    "activation": {
+      "auto": true, "trigger": "presence_confirmed",
+      "confirm_ms": 800, "debounce_ms": 250,
+      "departure_delay_ms": 4000, "cooldown_s": 60
+    },
+    "capabilities_required": ["media", "interaction"],
+    "capabilities_optional": ["lighting", "audio"],
+    "max_duration_s": 300, "cooldown_s": 60,
+    "vars": {},
+    "scenes": [
+      {
+        "id": "dormant", "name": "Dormant", "stage": "dormant",
+        "completion": "manual",
+        "cues": [
+          {"id": "d_black", "type": "media.black"},
+          {"id": "d_lights", "type": "lighting.off"},
+          {"id": "d_audio", "type": "audio.stop_all"}
+        ],
+        "transitions": [
+          {"event": "presence_confirmed", "to_scene": "awakening"}
+        ],
+        "timeout_s": 900, "timeout_behavior": "abort"
+      },
+      {
+        "id": "awakening", "name": "Awakening", "stage": "manifestation",
+        "completion": "all_cues_done", "next": "greeting",
+        "cues": [
+          {"id": "a_clip", "type": "media.play",
+           "params": {"asset_id": "santa-awakening",
+                      "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}},
+          {"id": "a_bells", "type": "audio.play",
+           "params": {"clip": "sleigh_bells", "bus": "sound_effects",
+                      "gain": 30, "duration_s": 4}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "greeting"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "greeting", "name": "Greeting", "stage": "engagement",
+        "completion": "all_cues_done", "next": "question",
+        "cues": [
+          {"id": "g_clip", "type": "media.play",
+           "params": {"asset_id": "santa-greeting", "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}},
+          {"id": "g_light", "type": "lighting.effect",
+           "params": {"effect": "solid", "zone": "perimeter",
+                      "color": "#dc2626"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "question"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "question", "name": "Have you been good?",
+        "stage": "engagement", "completion": "all_cues_done",
+        "next": "listen",
+        "cues": [
+          {"id": "q_clip", "type": "media.play",
+           "params": {"asset_id": "santa-question-good",
+                      "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "listen"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "listen", "name": "Listening", "stage": "engagement",
+        "completion": "manual",
+        "cues": [
+          {"id": "l_arm", "type": "interaction.arm"},
+          {"id": "l_await", "type": "interaction.await"},
+          {"id": "l_loop", "type": "media.play",
+           "params": {"asset_id": "santa-listening-idle", "loop": true}},
+          {"id": "l_light", "type": "lighting.effect",
+           "params": {"effect": "breathing", "zone": "perimeter",
+                      "color": "#fbbf24"}}
+        ],
+        "transitions": [
+          {"event": "interaction.response_complete",
+           "to_scene": "responded"},
+          {"event": "interaction.timeout", "to_scene": "no_response"},
+          {"event": "interaction.error", "to_scene": "no_response"}
+        ],
+        "timeout_s": 45, "timeout_behavior": "departure"
+      },
+      {
+        "id": "responded", "name": "Tinsel, check the list",
+        "stage": "engagement", "completion": "all_cues_done",
+        "next": "reveal",
+        "cues": [
+          {"id": "r_clip", "type": "media.play",
+           "params": {"asset_id": "santa-tinsel-call",
+                      "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}},
+          {"id": "r_offscreen", "type": "audio.play",
+           "params": {"clip": "tinsel_offscreen",
+                      "bus": "sound_effects", "gain": 30,
+                      "duration_s": 4},
+           "trigger": {"type": "offset_ms", "offset_ms": 1500}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "reveal"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "reveal", "name": "Nice List reveal", "stage": "engagement",
+        "completion": "all_cues_done", "next": "farewell",
+        "cues": [
+          {"id": "v_clip", "type": "media.play",
+           "params": {"asset_id": "santa-nice-list", "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}},
+          {"id": "v_sparkle", "type": "lighting.effect",
+           "params": {"effect": "twinkle", "zone": "perimeter",
+                      "color": "#ffd166"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "farewell"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "no_response", "name": "No response",
+        "stage": "engagement", "completion": "all_cues_done",
+        "next": "farewell",
+        "cues": [
+          {"id": "n_clip", "type": "media.play",
+           "params": {"asset_id": "santa-no-response",
+                      "dialogue": true},
+           "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "farewell"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "farewell", "name": "Farewell", "stage": "departure",
+        "completion": "all_cues_done", "next": "recovery",
+        "cues": [
+          {"id": "f_clip", "type": "media.play",
+           "params": {"asset_id": "santa-farewell", "dialogue": true},
+           "completion": {"type": "adapter"}},
+          {"id": "f_fade", "type": "lighting.fade",
+           "params": {"color": "#000000", "zone": "perimeter",
+                      "duration_ms": 3000}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "recovery"},
+          {"event": "presence_lost", "to_scene": "recovery"}
+        ],
+        "timeout_s": 20, "timeout_behavior": "next"
+      },
+      {
+        "id": "recovery", "name": "Recovery", "stage": "recovery",
+        "completion": "all_cues_done",
+        "cues": [
+          {"id": "rc_black", "type": "media.black", "required": true},
+          {"id": "rc_lights", "type": "lighting.off"},
+          {"id": "rc_audio", "type": "audio.stop",
+           "params": {"fade_out_ms": 1500}, "required": true},
+          {"id": "rc_fx", "type": "physical.stop"}
+        ],
+        "timeout_s": 10, "timeout_behavior": "abort"
+      }
+    ]
+  },
+  "notes": {
+    "creative": "Santa's Nice List check — the guest answers aloud; a spoken reply drives the Tinsel call and reveal, silence the gentle no-response path.",
+    "production": "Production media assets (santa-*) are referenced by logical asset_id and intentionally ship unresolved — assign/deploy them in Media Library after import.",
+    "pipeline": "Listening loop remains on screen until the next scene's media swaps over it — no black gap on response."
+  }
+}
