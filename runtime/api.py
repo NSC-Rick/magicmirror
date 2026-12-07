@@ -685,6 +685,28 @@ def create_api(runtime):
         return respond({"configured": runtime.media.display_cfg,
                         "applied": applied})
 
+    @bp.route("/display/prebake", methods=["POST"])
+    def display_prebake():
+        """Warm the canvas-bake cache for deployed assets — moves the
+        first-play ffmpeg transcode to deploy time. Body: optional
+        {"assets": [asset_id, ...]} to limit the set."""
+        p = request.get_json(force=True, silent=True) or {}
+        ids = set(p.get("assets") or [])
+        assets = []
+        for e in runtime.assets.list():
+            if ids and e.get("asset_id") not in ids:
+                continue
+            path = runtime.assets.media_dir / e["key"]
+            if not path.exists():
+                continue
+            assets.append({"path": path, "meta": e.get("meta") or {},
+                           "asset_id": e.get("asset_id")})
+        result = runtime.media.prebake_canvases(assets)
+        runtime.events.log("display_prebake",
+                           f"canvas prebake: {result.get('total', 0)} jobs",
+                           correlation_id=_correlation(), data=result)
+        return respond(result)
+
     @bp.route("/display/refresh", methods=["POST"])
     def display_refresh():
         """Re-probe display geometry without restarting — MM-005."""

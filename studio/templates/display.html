@@ -183,7 +183,9 @@ async function load() {
     document.getElementById('det_sess').textContent = det.session_type || '—';
     document.getElementById('det_tf').textContent = det.transform != null ? det.transform : '—';
     document.getElementById('det_src').textContent = det.source || '—';
-    const cfg = Object.assign({}, rt.configured || {}, d.saved || {});
+    // The live runtime config is the truth when reachable — saved wins
+    // only when the device is unreachable (rt.configured absent).
+    const cfg = Object.assign({}, d.saved || {}, rt.configured || {});
     setCfg(cfg);
     if (d.runtime && d.runtime.configured) {
       document.getElementById('maintBadge').style.display = 'none';
@@ -199,7 +201,7 @@ function setCfg(c) {
   c_ox.value = c.offset_x ?? 0; ox_v.value = c_ox.value;
   c_oy.value = c.offset_y ?? 0; oy_v.value = c_oy.value;
   c_trans.value = c.transition || 'direct_cut';
-  c_pos.value = c.positioning_mode || 'filter';
+  c_pos.value = c.positioning_mode || 'bake';
   c_seam.value = String(c.seamless_transitions !== false);
   c_cursor.value = String(c.hide_cursor !== false);
   c_bg.value = c.background_color || '#000000';
@@ -296,6 +298,7 @@ async function save(apply) {
 function resetDefaults() {
   setCfg({scaling_mode: 'fit', fullscreen: true, scale_percent: 100,
     offset_x: 0, offset_y: 0, transition: 'direct_cut',
+    positioning_mode: 'bake', seamless_transitions: false,
     hide_cursor: true, background_color: '#000000'});
   preview();
 }

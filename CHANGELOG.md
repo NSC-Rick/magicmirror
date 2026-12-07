@@ -5,6 +5,57 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.11] — 2026-12-07
+
+### Fixed — display config persistence (bake→filter revert)
+
+- **Root cause**: Studio's `POST /devices/api/<id>/display` validated
+  the payload standalone — `validate_display_config` fills every
+  missing key with `DISPLAY_DEFAULTS`, so any partial POST (e.g. only
+  `seamless_transitions`) silently injected
+  `positioning_mode: "filter"`, saved it to the device record and
+  pushed it live. Compounding it, the Display page merged
+  `saved` OVER `runtime.configured` on load — a stale DB value showed
+  instead of the active runtime config, so the next Apply pushed the
+  stale mode back.
+- Studio save now merges the payload over the stored device config
+  before validating — partial saves (toggles, single-field updates,
+  scripts) can never reset positioning, offsets or calibration.
+- After a successful runtime push, Studio stores what the runtime
+  reports as `configured` — the saved copy mirrors live truth.
+- The Display page loads `runtime.configured` over `saved` when the
+  device is reachable — Studio reflects the ACTIVE config (saved is
+  fallback for unreachable devices).
+- Runtime `set_display_config` already merged over stored config;
+  `.display.json` round-trips are unchanged — selected modes survive
+  restarts and upgrades.
+
+### Changed — baked canvas is the new-config default
+
+- `DISPLAY_DEFAULTS.positioning_mode` is now `"bake"` — new Pi Runtime
+  configs get deterministic canvas positioning (immune to VLC
+  filter-chain issues, the physically validated path). Configs that
+  explicitly stored `"filter"` keep it — stored values always win.
+
+### Added — canvas pre-bake (`POST /display/prebake`)
+
+- `MediaEngine.prebake_canvases(assets)` warms the `.canvas` cache for
+  deployed assets under the current geometry on a daemon thread — the
+  per-asset first-play ffmpeg transcode moves to deploy time so
+  seamless runs don't glitch on a cold bake. Pure ffmpeg
+  (`run_bake_sync`) — no libvlc, safe alongside playback; progress in
+  `display_status()["prebake"]`. Optional `{"assets": [ids]}` limits
+  the set; cache-hit assets are skipped.
+
+### Tests
+
+- 7 new: partial Studio save preserves mode/offsets (the revert shape);
+  runtime merge preserves calibration on seamless toggle;
+  `.display.json` reload restores explicit mode; saved mirrors runtime
+  `configured` after push; bake default for fresh configs; prebake
+  warms + cache-hits; prebake honest no-op in filter mode.
+- Suite 478.
+
 ## [0.6.10] — 2026-12-07
 
 ### Architecture — single executor owns all content-player libVLC ops

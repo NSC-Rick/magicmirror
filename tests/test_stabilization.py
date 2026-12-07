@@ -1230,7 +1230,8 @@ def test_bake_failure_falls_back_to_original(monkeypatch, tmp_path):
 
 
 def test_filter_mode_still_attaches_video_filter(monkeypatch, tmp_path):
-    """positioning_mode=filter (default) keeps the video-filter path."""
+    """positioning_mode=filter keeps the video-filter path (explicit
+    selection — bake is the new-config default but stored filter wins)."""
     cfg = {"hide_cursor": False, "fullscreen": True, "offset_y": 100}
     backend, _ = _libvlc_backend(monkeypatch, display_cfg=cfg,
                                  display_size={"w": 1080, "h": 1920})
@@ -1692,3 +1693,137 @@ def test_executor_queue_full_rejects_honestly(monkeypatch, tmp_path):
             break
     assert rejected                          # bounded queue rejects
     wedge.set()
+
+
+# ---------------------------------------------------------------------------
+# v0.6.11 — display config persistence: partial updates must not reset
+# positioning/calibration; bake is the new-config default
+# ---------------------------------------------------------------------------
+
+def test_partial_display_config_preserves_calibration(runtime_ctx):
+    """Toggling seamless_transitions (or any single key) must NOT reset
+    positioning_mode, offsets, scaling, scale — the physical bake→filter
+    revert. set_display_config merges over the stored config."""
+    eng = runtime_ctx.media
+    problems, _ = eng.set_display_config({
+        "positioning_mode": "filter", "offset_x": 25, "offset_y": -150,
+        "scaling_mode": "fill", "scale_percent": 110})
+    assert not problems
+    problems, applied = eng.set_display_config(
+        {"seamless_transitions": True})
+    assert not problems
+    assert "seamless_transitions (next playback)" in applied["applied_now"]
+    c = eng.display_cfg
+    assert c["positioning_mode"] == "filter"
+    assert c["offset_x"] == 25 and c["offset_y"] == -150
+    assert c["scaling_mode"] == "fill" and c["scale_percent"] == 110
+    assert c["seamless_transitions"] is True
+
+
+def test_display_config_survives_restart(runtime_ctx):
+    """Stored .display.json reload restores the user's positioning mode —
+    upgrades/restarts never fall back to the default for a config that
+    explicitly selected one."""
+    eng = runtime_ctx.media
+    eng.set_display_config({"positioning_mode": "filter", "offset_y": 77})
+    runtime_ctx.save_display_config()
+    # corrupt the live config, then reload from disk
+    eng.display_cfg["positioning_mode"] = "bake"
+    eng.display_cfg["offset_y"] = 0
+    runtime_ctx._load_display_config()
+    assert eng.display_cfg["positioning_mode"] == "filter"
+    assert eng.display_cfg["offset_y"] == 77
+
+
+def test_studio_partial_display_save_preserves_mode(client):
+    """Studio POST /devices/api/<id>/display with ONLY a toggle (the
+    seamless switch) must merge over stored config — not inject defaults
+    (positioning_mode reverted bake→filter physically)."""
+    r = client.get("/devices/api")
+    sim = [d for d in r.get_json()["data"]["devices"]
+           if d["mode"] == "simulated"][0]
+    did = sim["id"]
+    r = client.post(f"/devices/api/{did}/display", json={
+        "positioning_mode": "bake", "offset_y": 150,
+        "offset_x": -30, "apply": False})
+    assert r.status_code == 200
+    # partial save — only the seamless toggle
+    r = client.post(f"/devices/api/{did}/display", json={
+        "seamless_transitions": True, "apply": False})
+    assert r.status_code == 200
+    saved = r.get_json()["data"]["saved"]
+    assert saved["positioning_mode"] == "bake"
+    assert saved["offset_y"] == 150 and saved["offset_x"] == -30
+    assert saved["seamless_transitions"] is True
+    # and it persists in the DB, not just the response
+    r = client.get(f"/devices/api/{did}/display")
+    saved2 = r.get_json()["data"]["saved"]
+    assert saved2["positioning_mode"] == "bake"
+    assert saved2["offset_y"] == 150
+
+
+def test_studio_saved_reflects_runtime_config(client):
+    """After a successful push, Studio's saved copy mirrors what the
+    runtime reports as configured — the page can't drift to stale
+    values and push them back on the next save."""
+    r = client.get("/devices/api")
+    sim = [d for d in r.get_json()["data"]["devices"]
+           if d["mode"] == "simulated"][0]
+    did = sim["id"]
+    r = client.post(f"/devices/api/{did}/display", json={
+        "positioning_mode": "bake", "offset_x": 40, "apply": True})
+    assert r.status_code == 200
+    data = r.get_json()["data"]
+    assert data["saved"]["positioning_mode"] == "bake"
+    assert data["saved"]["offset_x"] == 40
+    assert data["runtime"]["configured"]["positioning_mode"] == "bake"
+
+
+def test_prebake_warms_canvas_cache(monkeypatch, tmp_path):
+    """prebake_canvases renders each deployed asset's baked canvas under
+    the current geometry — first-play transcode happens at deploy time.
+    Pure ffmpeg path; no libvlc, safe alongside playback."""
+    monkeypatch.setitem(sys.modules, "vlc", _fake_vlc_module())
+    from runtime.media_engine import MediaEngine
+    from runtime.config import Config as RuntimeConfig
+
+    def _run(args, **kw):     # run_bake_sync uses subprocess.run
+        open(args[-1], "wb").write(b"baked")
+        return types.SimpleNamespace(returncode=0, stderr="")
+    monkeypatch.setattr("runtime.media_engine.subprocess.run", _run)
+
+    cfg = RuntimeConfig({
+        "device_id": "t", "api_token": "t",
+        "media_dir": str(tmp_path / "m"),
+        "log_file": str(tmp_path / "l" / "r.log"),
+        "player": "libvlc", "state_timeouts": {},
+        "display": {"resolution": "600x1024",
+                    "positioning_mode": "bake", "offset_y": 100},
+    })
+    eng = MediaEngine(cfg)
+    clip = tmp_path / "m" / "santa.mp4"
+    clip.parent.mkdir(parents=True, exist_ok=True)
+    clip.write_bytes(b"\x00")
+    res = eng.prebake_canvases([{
+        "path": clip, "asset_id": "santa",
+        "meta": {"width": 720, "height": 1280}}])
+    assert res["started"] and res["total"] == 1
+    for _ in range(200):
+        if not eng._prebake["running"]:
+            break
+        time.sleep(0.02)
+    assert eng._prebake["done"] == 1 and eng._prebake["failed"] == 0
+    assert list((tmp_path / "m" / ".canvas").glob("*.mp4"))
+    # a second run sees the cache — nothing left to bake
+    res2 = eng.prebake_canvases([{
+        "path": clip, "asset_id": "santa",
+        "meta": {"width": 720, "height": 1280}}])
+    assert res2["total"] == 0 and res2["skipped"] == 1
+
+
+def test_prebake_noop_in_filter_mode(runtime_ctx):
+    """prebake is honest when bake isn't configured — filter mode has no
+    canvas cache to warm."""
+    runtime_ctx.media.set_display_config({"positioning_mode": "filter"})
+    res = runtime_ctx.media.prebake_canvases([{"path": "x.mp4"}])
+    assert res["started"] is False

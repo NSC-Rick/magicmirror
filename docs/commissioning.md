@@ -200,6 +200,33 @@ on hardware**. Simulated paths are covered by automated tests
   → departure → recovery → `experience_completed`, cooldown set.
 - Reproduce any run from `/experiences/log?exec_id=…`.
 
+## v0.6.11 — Display config persistence + canvas pre-bake
+
+Baked canvas is now the default positioning mode for NEW configs;
+existing stored selections (`filter` or `bake`) survive restarts,
+upgrades and partial Studio saves. Studio's saved config mirrors the
+runtime's reported `configured` after a successful push, and the
+Display page shows the live runtime config when reachable.
+
+**Pre-bake deployed assets** (removes first-play transcode glitches):
+after deploying assets to the Pi and confirming display geometry,
+run `POST /api/v1/display/prebake` (optionally `{"assets": [ids]}`) —
+each asset's baked canvas renders once in the background; check
+`display_status()["prebake"]` for progress. Subsequent plays hit the
+cache and start instantly — worth doing before an experience run when
+positioning_mode=bake.
+
+**Physical validation (owner: Rick)**:
+
+1. `git pull`, restart `magicmirror-runtime`.
+2. Confirm Studio → Display shows the runtime's actual
+   `positioning_mode` (bake if that's what's running) — not a stale
+   saved value.
+3. Toggle Transitions on/off and Apply — offsets, scaling and
+   positioning mode must be unchanged after the save.
+4. `POST /display/prebake` after an asset deploy, then run ONP:
+   first-play transitions should be as clean as warmed runs.
+
 ## v0.6.10 — Playback executor architecture (Pi 5)
 
 v0.6.9 removed libvlc from status paths but the event *dispatcher*

@@ -381,6 +381,7 @@ class RuntimeContext:
                 "fullscreen": self.media.display_cfg.get("fullscreen"),
                 "scaling_mode": self.media.display_cfg.get("scaling_mode"),
                 "backend": self.media.backend.name,
+                "prebake": self.media.prebake_status(),
                 "backend_geometry": getattr(self.media.backend,
                                             "last_geometry", None),
                 "playback": self.media.tracker.status}

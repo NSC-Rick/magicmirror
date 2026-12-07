@@ -192,7 +192,12 @@ def api_display_save(device_id):
         return jsonify(err(C.ERR_NOT_FOUND, "device not found")), 404
     p = request.get_json(force=True, silent=True) or {}
     apply_to_device = bool(p.pop("apply", True))
-    cfg, problems = _validate_display_cfg(p, _display_size_for(device, p))
+    # Partial payloads merge over the STORED config — a caller sending
+    # only {"seamless_transitions": true} must not reset positioning_mode/
+    # offsets/calibration to defaults (the bake→filter revert).
+    merged = {**(device.display_config_dict or {}), **p}
+    cfg, problems = _validate_display_cfg(
+        merged, _display_size_for(device, merged))
     if problems:
         return jsonify(err(C.ERR_VALIDATION, "; ".join(problems))), 400
     device.display_config_dict = cfg
@@ -202,6 +207,13 @@ def api_display_save(device_id):
         try:
             result["runtime"] = \
                 get_adapter(device).set_display_config(cfg).get("data", {})
+            # Persist what the runtime reports as active — Studio's saved
+            # copy mirrors the live config, not our local guess.
+            rt_cfg = (result["runtime"] or {}).get("configured")
+            if isinstance(rt_cfg, dict) and rt_cfg:
+                device.display_config_dict = rt_cfg
+                db.session.commit()
+                result["saved"] = rt_cfg
             log_event("display_config_changed",
                       f"display config applied to {device.name}",
                       device_id=device.id)

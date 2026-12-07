@@ -1383,6 +1383,8 @@ class MediaEngine:
         self._black_timer = None     # deferred black during a frame hold
         self._black_shown = False    # dormant black already on surface
         self._ensure_black_frame()
+        self._prebake = {"running": False, "total": 0, "done": 0,
+                         "failed": 0, "skipped": 0}
         # Persistent black underlay below every content vout — the first
         # window mapped, before any playback can expose the desktop.
         self.backend.set_underlay_source(self.black_frame)
@@ -1590,6 +1592,66 @@ class MediaEngine:
         log.info("display config set: cfg=%s applied=%s problems=%s",
                  new_cfg, applied, problems)
         return problems, applied
+
+    # -- canvas pre-bake ---------------------------------------------------------
+
+    def prebake_canvases(self, assets):
+        """Warm the .canvas cache for deployed assets under the CURRENT
+        geometry — the per-asset first-play ffmpeg transcode moves to
+        deploy time so seamless runs don't glitch on a cold bake. Pure
+        ffmpeg work (run_bake_sync) — no libvlc calls, safe alongside
+        playback. Runs on a daemon thread; progress in display_status.
+
+        assets: [{"path": ..., "meta": {...}, "asset_id": ...}].
+        """
+        if self.display_cfg.get("positioning_mode", "bake") != "bake":
+            return {"started": False,
+                    "reason": "positioning_mode is not 'bake'"}
+        if self._prebake.get("running"):
+            return {"started": False, "reason": "prebake already running"}
+        canvas_dir = Path(self.config.media_dir) / ".canvas"
+        jobs, skipped = [], 0
+        for a in assets or []:
+            path = a.get("path")
+            if not path:
+                continue
+            media_type = infer_media_type(path, a.get("meta"))
+            if media_type == "audio":
+                skipped += 1
+                continue
+            plan = canvas_bake_plan(self.display_cfg, self.display_size,
+                                    canvas_dir, path, a.get("meta"),
+                                    media_type)
+            if not plan or "skipped" in plan or plan["dst"].exists():
+                skipped += 1
+                continue
+            jobs.append({"asset_id": a.get("asset_id"),
+                         "path": str(path), "plan": plan})
+        state = {"running": True, "total": len(jobs), "done": 0,
+                 "failed": 0, "skipped": skipped}
+        self._prebake = state
+        if not jobs:
+            state["running"] = False
+            return {"started": True, "total": 0, "skipped": skipped}
+
+        def work():
+            for j in jobs:
+                ok, err = run_bake_sync(j["plan"])
+                if ok:
+                    state["done"] += 1
+                else:
+                    state["failed"] += 1
+                    log.warning("prebake failed for %s: %s", j["path"], err)
+            state["running"] = False
+            log.info("canvas prebake complete: %d baked, %d skipped, "
+                     "%d failed", state["done"], state["skipped"],
+                     state["failed"])
+        threading.Thread(target=work, daemon=True,
+                         name="canvas-prebake").start()
+        return {"started": True, "total": len(jobs), "skipped": skipped}
+
+    def prebake_status(self):
+        return dict(self._prebake)
 
     # -- playback ----------------------------------------------------------------
 

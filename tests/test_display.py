@@ -274,4 +274,15 @@ def test_validate_positioning_mode():
     cfg, problems = validate_display_config({"positioning_mode": "bake"})
     assert not problems and cfg["positioning_mode"] == "bake"
     cfg, problems = validate_display_config({"positioning_mode": "nope"})
-    assert problems and cfg["positioning_mode"] == "filter"  # default kept
+    assert problems and cfg["positioning_mode"] == "bake"  # default kept
+
+
+def test_positioning_mode_default_is_bake():
+    """New configs default to baked canvas (deterministic pixels).
+    An explicit stored value — including 'filter' — always wins."""
+    cfg, _ = validate_display_config({})
+    assert cfg["positioning_mode"] == "bake"
+    cfg, _ = validate_display_config({"seamless_transitions": True})
+    assert cfg["positioning_mode"] == "bake"
+    cfg, _ = validate_display_config({"positioning_mode": "filter"})
+    assert cfg["positioning_mode"] == "filter"

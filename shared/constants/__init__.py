@@ -429,7 +429,10 @@ DISPLAY_DEFAULTS = {
     # "bake": pre-render each clip onto a display-res canvas via ffmpeg
     # (deterministic pixels, immune to VLC filter-chain issues; first play
     # per asset+geometry transcodes — cached afterwards).
-    "positioning_mode": "filter",
+    # baked canvas is the default for NEW configs (deterministic pixels,
+    # immune to VLC filter-chain issues). Configs that explicitly stored
+    # "filter" keep it — stored values always win over this default.
+    "positioning_mode": "bake",
     # v0.6.8 dual-player handoff + frame hold. Default OFF: legacy
     # single-player stop->play (v0.6.7) is the physically validated
     # baseline — seamless stays opt-in until it passes commissioning.
@@ -578,7 +581,7 @@ RENDERING_MODES = [
 APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
-VERSION = "0.6.10"
+VERSION = "0.6.11"
 
 
 # ---------------------------------------------------------------------------
