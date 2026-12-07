@@ -430,6 +430,10 @@ DISPLAY_DEFAULTS = {
     # (deterministic pixels, immune to VLC filter-chain issues; first play
     # per asset+geometry transcodes — cached afterwards).
     "positioning_mode": "filter",
+    # v0.6.8 dual-player handoff + frame hold. False = legacy single-
+    # player stop->play transitions (v0.6.7, physically validated) —
+    # deployment fallback if seamless playback misbehaves on hardware.
+    "seamless_transitions": True,
 }
 
 DISPLAY_LIMITS = {
@@ -574,7 +578,7 @@ RENDERING_MODES = [
 APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
-VERSION = "0.6.8"
+VERSION = "0.6.9"
 
 
 # ---------------------------------------------------------------------------

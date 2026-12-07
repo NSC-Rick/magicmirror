@@ -200,6 +200,29 @@ on hardware**. Simulated paths are covered by automated tests
   → departure → recovery → `experience_completed`, cooldown set.
 - Reproduce any run from `/experiences/log?exec_id=…`.
 
+## v0.6.9 — Playback concurrency hardening (Pi 5)
+
+v0.6.8's seamless swap worked visually but physical polling wedged the
+runtime: `playback_status()` called `libvlc_media_player_get_time()` on
+every HTTP request, and a native lock held by a held/transitioning
+input blocked every caller — 49 threads accumulated. v0.6.9 removes
+ALL libvlc calls from status/diagnostic paths (positions come from the
+event-fed tracker cache) and routes `audio_set_volume`/
+`set_fullscreen` through the dispatcher thread.
+
+**Physical validation (owner: Rick)**:
+
+1. `git pull`, restart `magicmirror-runtime`.
+2. Run ONP — transitions should still be seamless AND the Execution
+   Monitor must stay responsive throughout (poll it continuously
+   during the run: `watch -n1 'curl -s -o /dev/null -w "%{http_code} %{time_total}\n" .../experiences/director'`).
+3. If seamless is implicated again on hardware, flip it off live:
+   Studio → Display → **Transitions → Legacy stop→play** → Apply (or
+   `display.seamless_transitions: false` in config) — restores the
+   v0.6.7-validated path without redeploy; flip back anytime.
+4. Capture `kill -USR1 <pid>` stacks if any endpoint stalls — send
+   stacks + `journalctl -u magicmirror-runtime -n 300`.
+
 ## v0.6.8 — Seamless media transitions (Pi 5)
 
 v0.6.7 sequencing worked but every clip boundary flashed black: the

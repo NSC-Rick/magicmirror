@@ -1466,3 +1466,96 @@ def test_vout_event_does_not_stop_outgoing_inline(monkeypatch, tmp_path):
     # synchronous part is done — old player must still be running here
     # (commit is queued for the dispatcher thread, not inline)
     assert backend._swap_pending is old or old.stopped
+
+
+# ---------------------------------------------------------------------------
+# v0.6.9 — request threads must never block on native libvlc calls
+# ---------------------------------------------------------------------------
+
+def test_tracker_position_never_calls_libvlc(monkeypatch, tmp_path):
+    """A permanently blocked get_time()/get_length() (the physical
+    v0.6.9 wedge — held input holding the native lock) must not touch
+    the status path: tracker_position serves the event-cached values."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video")
+
+    def hang(*a):
+        threading.Event().wait()            # blocks forever
+    for p in backend._players.values():
+        p.get_time = hang
+        p.get_length = hang
+    tracker.position_ms = 4200
+    tracker.duration_ms = 10000
+    t0 = time.time()
+    pos, dur = backend.tracker_position()
+    assert time.time() - t0 < 0.5
+    assert (pos, dur) == (4200, 10000)
+
+
+def test_status_polling_concurrent_with_handoffs(monkeypatch, tmp_path):
+    """Rapid status polls during repeated dual-player swaps — the
+    failure shape that accumulated 49 wedged HTTP threads on the Pi."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    clips = []
+    for i in range(6):
+        c = tmp_path / f"c{i}.mp4"; c.write_bytes(b"\x00"); clips.append(c)
+    stop = threading.Event()
+    errors = []
+
+    def poll():
+        while not stop.is_set():
+            try:
+                backend.tracker_position()
+            except Exception as e:
+                errors.append(e)
+
+    threads = [threading.Thread(target=poll, daemon=True)
+               for _ in range(8)]
+    for t in threads:
+        t.start()
+    for c in clips:
+        backend.play(c, media_type="video")
+        backend._swap_timeout()
+    stop.set()
+    for t in threads:
+        t.join(timeout=2)
+    assert not errors
+
+
+def test_set_volume_queued_not_inline(monkeypatch, tmp_path):
+    """audio_set_volume is a native call that can block — set_volume
+    must queue it to the dispatcher, not call it on the caller thread."""
+    backend, _ = _libvlc_backend(monkeypatch)
+    clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
+    backend.play(clip, media_type="video")
+    p = backend._player
+    p.volume = None
+    backend.set_volume(42)
+    # delivery is async through the dispatcher
+    for _ in range(200):
+        if p.volume == 42:
+            break
+        time.sleep(0.01)
+    assert p.volume == 42
+
+
+def test_seamless_off_restores_legacy_play(monkeypatch, tmp_path):
+    """display.seamless_transitions=False → v0.6.7 semantics: single
+    slot, outgoing player stopped immediately, no swap, no hold."""
+    backend, tracker = _libvlc_backend(
+        monkeypatch, display_cfg={"seamless_transitions": False})
+    c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
+    backend.play(c1, media_type="video")
+    old = backend._player
+    backend.play(c2, media_type="video")
+    assert old.stopped is True               # immediate stop, no handoff
+    assert backend._swap_pending is None
+    # and the end-hold is disabled too
+    tracker.status = "active"
+    tracker.duration_ms = 10000
+    tracker.position_ms = 9700
+    backend._maybe_hold()
+    assert backend._player.paused is None
+    assert backend._holding is False

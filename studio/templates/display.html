@@ -51,6 +51,11 @@
           <option value="filter">VLC filter (instant)</option>
           <option value="bake">Baked canvas (ffmpeg — reliable)</option>
         </select></div>
+      <div><label>Transitions</label>
+        <select id="c_seam">
+          <option value="true">Seamless (dual-player handoff)</option>
+          <option value="false">Legacy stop→play (v0.6.7)</option>
+        </select></div>
       <div><label>Horizontal offset (px): <input type="number" id="ox_v" value="0"
           style="width:70px" min="{{ limits.offset_x[0] }}" max="{{ limits.offset_x[1] }}"
           oninput="c_ox.value=this.value;preview()"></label>
@@ -195,6 +200,7 @@ function setCfg(c) {
   c_oy.value = c.offset_y ?? 0; oy_v.value = c_oy.value;
   c_trans.value = c.transition || 'direct_cut';
   c_pos.value = c.positioning_mode || 'filter';
+  c_seam.value = String(c.seamless_transitions !== false);
   c_cursor.value = String(c.hide_cursor !== false);
   c_bg.value = c.background_color || '#000000';
 }
@@ -219,6 +225,7 @@ function cfg() {
     offset_y: parseInt(c_oy.value),
     transition: c_trans.value,
     positioning_mode: c_pos.value,
+    seamless_transitions: c_seam.value === 'true',
     hide_cursor: c_cursor.value === 'true',
     background_color: c_bg.value,
   };

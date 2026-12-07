@@ -320,6 +320,7 @@ class LibVlcBackend(PlayerBackend):
         self._swap_pending = None      # outgoing player awaiting handoff
         self._swap_timer = None
         self._holding = False          # end-of-clip frame held for next play
+        self._geom_pending_timer = False  # single-flight geometry apply
         for k, v in (config.display_env or {}).items():
             os.environ.setdefault(k, str(v))
         self._player = self._ensure_player(0)
@@ -447,6 +448,21 @@ class LibVlcBackend(PlayerBackend):
                 if name == "__swap__":
                     self._swap_commit()
                     continue
+                if name == "__volume__":
+                    for p in self._players.values():
+                        try:
+                            p.audio_set_volume(snapshot)
+                        except Exception:
+                            pass
+                    continue
+                if name == "__fullscreen__":
+                    p = self._player
+                    if p is not None:
+                        try:
+                            p.set_fullscreen(bool(snapshot))
+                        except Exception:
+                            pass
+                    continue
                 if name == "time":
                     self._maybe_hold()
                 self._on_event(name, snapshot)
@@ -461,6 +477,7 @@ class LibVlcBackend(PlayerBackend):
         HERE (our dispatcher thread), never on the libvlc event thread."""
         t = self._tracker
         if (self._holding or t.internal or t.loop
+                or not self._seamless()
                 or t.status != C.PB_ACTIVE
                 or not t.duration_ms or t.position_ms is None):
             return
@@ -521,7 +538,19 @@ class LibVlcBackend(PlayerBackend):
 
     def _schedule_geometry(self, internal=False):
         self._geometry_pending = not internal
-        threading.Timer(0, self._apply_geometry_now).start()
+        # Single-flight: geometry application does native vout calls that
+        # can block on a wedged input — never let pending timers pile up.
+        if self._geom_pending_timer:
+            return
+        self._geom_pending_timer = True
+        threading.Timer(0, self._apply_geometry_guarded).start()
+
+    def _apply_geometry_guarded(self):
+        self._geom_pending_timer = False
+        try:
+            self._apply_geometry_now()
+        except Exception:
+            pass
 
     def _video_size(self):
         """Original (unpadded) video dims. Asset metadata wins when present
@@ -601,15 +630,22 @@ class LibVlcBackend(PlayerBackend):
             self._geometry_pending = False
         log.info("geometry applied: %s", geom)
 
+    def _seamless(self):
+        """v0.6.9 deployment fallback — display.seamless_transitions=False
+        restores the v0.6.7 single-player semantics (physically
+        validated) without a redeploy."""
+        return bool(self._display_cfg.get("seamless_transitions", True))
+
     def reapply_geometry(self):
         """Called by MediaEngine when display config changes."""
         self._schedule_geometry(internal=self._tracker.internal)
         # fullscreen can change live too — the underlay follows it (a
-        # fullscreen underlay would cover a deliberately windowed player)
+        # fullscreen underlay would cover a deliberately windowed player).
+        # The player call goes through the dispatcher — set_fullscreen is
+        # a native call that can block on a held/transitioning input.
         fs = bool(self._display_cfg.get("fullscreen", True))
         try:
-            if self._player is not None:
-                self._player.set_fullscreen(fs)
+            self._evt_q.put_nowait(("__fullscreen__", fs))
         except Exception:
             pass
         if fs:
@@ -818,19 +854,28 @@ class LibVlcBackend(PlayerBackend):
 
     def play(self, path, loop=False, media_type=None, meta=None, start_ms=None):
         self.ensure_underlay()
-        old = self._player
-        nxt = 1 - (self._active or 0)
-        player = self._ensure_player(nxt)
-        self._kill_bake_proc()
-        self._cancel_swap_timer()
-        # Seamless handoff: do NOT stop the outgoing player — its window
-        # holds the last frame (or keeps playing) until the incoming
-        # player's first frame maps on top. _swap_commit releases it.
-        self._swap_pending = old
-        self._swap_timer = threading.Timer(
-            C.MEDIA_SWAP_TIMEOUT_S, self._swap_timeout)
-        self._swap_timer.daemon = True
-        self._swap_timer.start()
+        if self._seamless():
+            old = self._player
+            nxt = 1 - (self._active or 0)
+            player = self._ensure_player(nxt)
+            self._kill_bake_proc()
+            self._cancel_swap_timer()
+            # Seamless handoff: do NOT stop the outgoing player — its
+            # window holds the last frame (or keeps playing) until the
+            # incoming player's first frame maps on top. _swap_commit
+            # releases it.
+            self._swap_pending = old
+            self._swap_timer = threading.Timer(
+                C.MEDIA_SWAP_TIMEOUT_S, self._swap_timeout)
+            self._swap_timer.daemon = True
+            self._swap_timer.start()
+        else:
+            # Legacy (v0.6.7): single player, stop then play — validated
+            # on the physical Pi, kept as the seamless-off fallback.
+            nxt = 0
+            player = self._ensure_player(0)
+            self.stop()
+            self._player = player
         self._active = nxt
         self._player = player
         self._holding = False
@@ -902,19 +947,23 @@ class LibVlcBackend(PlayerBackend):
 
     def set_volume(self, level):
         super().set_volume(level)
-        for p in self._players.values():
-            try:
-                p.audio_set_volume(self.volume)
-            except Exception:
-                pass
+        # Native calls go through the dispatcher — audio_set_volume can
+        # block on the player's native lock (the v0.6.9 wedge: a held or
+        # transitioning input holds it), and HTTP/audio-pump threads must
+        # never wait on libvlc.
+        try:
+            self._evt_q.put_nowait(("__volume__", self.volume))
+        except Exception:
+            pass
 
     def tracker_position(self):
-        try:
-            if self._player is None:
-                return None, None
-            return self._player.get_time(), self._player.get_length()
-        except Exception:
-            return None, None
+        """CACHED position/duration from the event-driven tracker — never
+        a libvlc call. Request/status threads must not touch libvlc: a
+        native get_time blocks on the player lock while a held/transitioning
+        input holds the input lock, which wedged 49 HTTP threads on the
+        physical Pi (v0.6.9)."""
+        t = self._tracker
+        return t.position_ms, t.duration_ms
 
 
 # ---------------------------------------------------------------------------
@@ -1354,6 +1403,11 @@ class MediaEngine:
             else:
                 self.backend.drop_underlay()
             applied["applied_now"].append("persistent_underlay")
+
+        # Seamless mode flips on the next play() — no restart needed.
+        if "seamless_transitions" in cfg:
+            applied["applied_now"].append(
+                "seamless_transitions (next playback)")
 
         # Geometry + fullscreen apply live on libvlc; cvlc reads config only
         # at process spawn → next play.

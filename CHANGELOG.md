@@ -5,6 +5,47 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.9] — 2026-12-06
+
+### Fixed — status endpoints must never touch libvlc (physical wedge)
+
+- **Physical failure**: 49 HTTP threads accumulated blocked inside
+  `libvlc_media_player_get_time()` — `playback_status()` called it on
+  every Studio status poll. A native player/input lock held by the held
+  or transitioning input wedges `get_time`; worse, the same lock backs
+  up `stop`/`set_media`/`play`, cascading `_play_lock` →
+  `director._lock` → total unresponsiveness. The native-level detail
+  (paused-hold input vs. swap) cannot be proven from Python — the fix
+  removes the entire class: **request threads never call libvlc**.
+- `LibVlcBackend.tracker_position()` now serves the event-cached
+  `position_ms`/`duration_ms` from the playback tracker — `time`/
+  `length` events already keep it realtime. `playback_status()`,
+  `is_done`, and every status/diagnostic endpoint are now libvlc-free.
+- `set_volume` enqueues `audio_set_volume` on the dispatcher
+  (`__volume__`) — audio mixer and `/audio/volume` request threads no
+  longer make native calls. `reapply_geometry`'s `set_fullscreen`
+  likewise queues (`__fullscreen__`).
+- Geometry application is single-flight: `_schedule_geometry` no longer
+  spawns a timer per event, capping timer-thread accumulation when a
+  native vout call wedges.
+- `play`/`stop`/`black` remain synchronous control operations — they
+  can still block on a wedged player, but that no longer cascades into
+  the status surface or the director's lock during `is_done`.
+
+### Added — seamless fallback switch
+
+- `display.seamless_transitions` (default `true`, validated + persisted
+  + Studio Display selector): `false` restores the physically validated
+  v0.6.7 semantics — single player, upfront `stop()`, no frame hold —
+  without a redeploy.
+
+### Tests
+
+- 4 new: `tracker_position` returns instantly with `get_time`/
+  `get_length` permanently blocked; concurrent polling during repeated
+  swaps; `set_volume` dispatcher delivery; seamless-off legacy path.
+- Suite 468.
+
 ## [0.6.8] — 2026-12-06
 
 ### Fixed — seamless media transitions (physical black flash)
