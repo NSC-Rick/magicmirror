@@ -626,3 +626,41 @@ These require a physical Raspberry Pi and must be validated on-device:
 - Runtime exposes no shell/exec endpoint; ad-hoc play paths are confined
   to the media directory.
 - Tokens/credentials live in `.env` / `config.yaml` — both gitignored.
+
+## v0.7.0 — Guest Interaction Engine (Pi microphone commissioning)
+
+**Status: physical commissioning PENDING — requires a USB microphone on
+the Pi 5.** The engine ships with `interaction.provider: auto` — ALSA
+`arecord` when available, otherwise the simulated provider (startup is
+never blocked by a missing mic).
+
+**Hardware setup**:
+
+1. Plug a USB microphone (or USB sound card + mic) into the Pi.
+2. `arecord -l` — note the card/device (e.g. `card 2, device 0` →
+   `hw:2,0`).
+3. In `config.yaml` set `interaction.device: "hw:2,0"` and
+   `interaction.provider: arecord` (or leave `auto`); restart
+   `magicmirror-runtime`.
+4. Studio → **Interaction Lab** → pick the device → **Calibrate
+   ambient** with the room quiet — sets `ambient_dbfs`; the speech
+   threshold rides `sensitivity` above it.
+5. Arm a session, speak normally, watch the level meter + state chips:
+   `armed → listening → speech_active → end_of_speech_candidate →
+   response_complete`. Tune `sensitivity`/`end_silence_ms` for the room.
+6. Run Operation North Pole (seed rev 3): the listen scene's arm waits
+   until Santa's question clip finishes (+ `suppress_ms` echo window);
+   a spoken reply drives `interaction.response_complete` → the Tinsel
+   call → Nice List reveal. Staying silent ~10 s drives
+   `interaction.timeout` → the no-response path.
+
+**Limitations**: no acoustic echo cancellation — speakers near the mic
+can retrigger detection during playback tails (`suppress_ms` covers the
+usual gap; increase it if needed). Overlapping guest speech and loud
+ambient music raise the effective threshold — recalibrate per venue.
+Raw audio is never stored.
+
+**Diagnostics**: `kill -USR1 <pid>` stacks; System Health →
+`interaction` card shows provider/device/capture state and reports
+UNCOMMISSIONED until the first real capture; `interaction.device`
+events log disconnect/reconnect.

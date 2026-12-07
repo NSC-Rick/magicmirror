@@ -15,7 +15,8 @@ EXPERIENCE_STAGES = [
 TERMINAL_STATES = ["completed", "aborted", "faulted"]
 
 # ---------------------------------------------------------------- subsystems
-SUBSYSTEMS = ["media", "lighting", "audio", "voice", "physical", "control"]
+SUBSYSTEMS = ["media", "lighting", "audio", "voice", "physical",
+              "interaction", "control"]
 
 CUE_TYPES = {
     "media": ["black", "play", "play_loop", "play_category",
@@ -25,6 +26,7 @@ CUE_TYPES = {
               "volume", "set_volume", "set_mute", "play_group",
               "apply_preset", "stop_all"],
     "voice": ["dialogue", "listen", "think", "speak"],
+    "interaction": ["arm", "await", "cancel"],
     "physical": ["effect", "stop", "reset"],
     "control": ["wait_event", "wait_cues", "branch", "random",
                 "transition", "complete"],
@@ -91,6 +93,12 @@ CUE_ACTION_META = {
                              "group": "Voice"},
     "voice.speak":          {"label": "Speak response",
                              "group": "Voice"},
+    "interaction.arm":      {"label": "Arm guest interaction",
+                             "group": "Guest interaction"},
+    "interaction.await":    {"label": "Wait for guest response",
+                             "group": "Guest interaction"},
+    "interaction.cancel":   {"label": "Cancel guest interaction",
+                             "group": "Guest interaction"},
     "physical.effect":      {"label": "Physical effect",
                              "group": "Physical"},
     "physical.stop":        {"label": "Stop physical effect",
@@ -166,6 +174,11 @@ EVENT_TYPES = [
     "listening_started", "speech_detected", "speech_completed",
     "response_requested", "response_available", "speaking_completed",
     "conversation_timeout",
+    # guest interaction (v0.7 — Guest Interaction Engine)
+    "interaction.armed", "interaction.listening",
+    "interaction.speech_started", "interaction.speech_ended",
+    "interaction.response_complete", "interaction.timeout",
+    "interaction.cancelled", "interaction.error",
     # experience (emitted by the Director)
     "experience_requested", "experience_started", "scene_entered",
     "scene_completed", "cue_started", "cue_completed", "cue_failed",
@@ -185,6 +198,8 @@ RESOURCE_BY_CUE = {
     "media.stop": "display", "media.animation_state": "display",
     "voice.dialogue": "voice", "voice.listen": "voice",
     "voice.think": "voice", "voice.speak": "voice",
+    "interaction.arm": "microphone", "interaction.await": "microphone",
+    "interaction.cancel": "microphone",
     "physical.effect": "physical", "physical.stop": "physical",
     "physical.reset": "physical",
 }
@@ -220,6 +235,10 @@ CONDITION_FIELDS = [
     "cue_completed",       # value = cue name/id
     "var",                 # value = {"name":..., "equals":...}
     "random_pct",          # deterministic-seeded percentage
+    # guest interaction (contributed by the interaction subsystem's
+    # cond_ctx): engine state + last session outcome
+    "interaction_state",   # idle|armed|listening|speech_active|...
+    "interaction_result",  # response_complete|timeout|cancelled|error
 ]
 
 

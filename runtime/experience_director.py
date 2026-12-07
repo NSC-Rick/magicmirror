@@ -797,7 +797,7 @@ class ExperienceDirector:
     def _cond_ctx(self):
         ex = self._exec or {}
         p = self._presence
-        return {
+        ctx = {
             "_exec_id": ex.get("id"), "_corr": ex.get("corr"),
             "presence": p["state"], "presence_ms": p["present_ms"],
             "proximity": p["proximity"],
@@ -813,6 +813,15 @@ class ExperienceDirector:
             "rand": (ex.get("rand").random if ex.get("rand")
                      else random.random),
         }
+        # subsystem-contributed fields (e.g. interaction_state/result)
+        for sub in (self.subsystems or {}).values():
+            f = getattr(sub, "cond_ctx", None)
+            if f:
+                try:
+                    ctx.update(f() or {})
+                except Exception:
+                    pass
+        return ctx
 
     # ------------------------------------------------------------- endings
     def abort(self, reason="aborted"):

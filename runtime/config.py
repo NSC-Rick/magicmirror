@@ -67,6 +67,20 @@ DEFAULTS = {
         "max_output": 90,
         "ducking": None,          # overrides engine default policy
     },
+    # Sprint 7 — Guest Interaction Engine. provider: auto|simulated|
+    # arecord; device: ALSA capture id (None = default). All timings
+    # validated against runtime.interaction.INTERACTION_DEFAULTS.
+    "interaction": {
+        "provider": "auto",
+        "device": None,
+        "sensitivity": 60,
+        "ambient_dbfs": None,
+        "min_speech_ms": 300,
+        "end_silence_ms": 1500,
+        "response_timeout_s": 10,
+        "max_duration_s": 30,
+        "suppress_ms": 500,
+    },
 }
 
 ENV_MAP = {
@@ -126,6 +140,7 @@ class Config:
             "esp32": {k: self._safe_esp32(v)
                       for k, v in (self.esp32 or {}).items()},
             "audio": dict(self.audio or {}),
+            "interaction": dict(self.interaction or {}),
             "health": {k: v for k, v in (self.health or {}).items()
                        if "path" not in k or k == "db_path"},
         }

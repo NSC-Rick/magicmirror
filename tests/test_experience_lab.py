@@ -200,7 +200,21 @@ def test_north_pole_rehearsal_e2e(client):
                 break
             tick(1)
 
-    until("engagement")
+    def inject(etype):
+        client.post(f"/experiences/api/rehearse/{sid}/inject",
+                    json={"event": {"type": etype, "data": {}}})
+
+    # walk scenes; when the listening loop is reached, simulate the
+    # guest finishing a response so the interaction branch fires
+    responded = [False]
+    for _ in range(30):
+        s = scene()
+        if s.get("scene_id") == "engagement" or s["state"] == "idle":
+            break
+        if s.get("scene_id") == "listen" and not responded[0]:
+            responded[0] = True
+            inject("interaction.response_complete")
+        tick(1)
     assert scene()["scene_id"] == "engagement"
     # visitor departs -> farewell -> recovery -> completed
     client.post(f"/experiences/api/rehearse/{sid}/inject",

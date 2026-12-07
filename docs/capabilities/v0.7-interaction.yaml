@@ -1,0 +1,58 @@
+# Guest Interaction Engine — shared contract, v0.7.0
+# INTERACTION_CONTRACT_VERSION = "1.0.0" (shared/constants/__init__.py)
+contract: interaction
+version: "1.0.0"
+runtime_min: "0.7.0"
+
+subsystem: interaction
+cue_types: [arm, await, cancel]
+resource: microphone            # interaction.* cues share one mic resource
+
+states:
+  - idle
+  - armed                       # session open, suppression gate held
+  - listening                   # actively awaiting guest speech
+  - speech_active               # speech in progress
+  - end_of_speech_candidate     # silence after qualifying speech
+  - response_complete           # terminal — response detected
+  - timeout                     # terminal — no_response | max_duration
+  - cancelled                   # terminal — cue/abort/departure/api
+  - error                       # terminal — provider fault
+
+events:
+  - interaction.armed
+  - interaction.listening
+  - interaction.speech_started
+  - interaction.speech_ended
+  - interaction.response_complete
+  - interaction.timeout         # data.reason: no_response|max_duration
+  - interaction.cancelled
+  - interaction.error
+  - interaction.device          # data.kind: disconnected|reconnected
+
+condition_fields: [interaction_state, interaction_result]
+
+config:
+  provider: [auto, simulated, arecord]   # auto: arecord if ALSA, else simulated
+  device: null                           # ALSA id e.g. hw:2,0
+  sensitivity: 60                        # 0..100 → 30dB..5dB margin
+  ambient_dbfs: null                     # set via /interaction/calibrate
+  sample_rate: 16000
+  channels: 1
+  min_speech_ms: 300
+  end_silence_ms: 1500
+  response_timeout_s: 10
+  max_duration_s: 30
+  suppress_ms: 500                       # post-playback echo suppression
+
+api:
+  - GET  /interaction/status
+  - GET  /interaction/devices
+  - GET|POST /interaction/config
+  - POST /interaction/arm
+  - POST /interaction/cancel
+  - POST /interaction/calibrate
+  - POST /interaction/simulate           # simulated provider only
+
+privacy: raw guest audio is never persisted — RMS level statistics only
+physical_commissioning: pending — requires USB mic on Pi 5 hardware

@@ -532,6 +532,29 @@ AUDIO_BUS_LABELS = {
 # runtimes are marked audio-incompatible in Studio pickers.
 AUDIO_MIN_RUNTIME_VERSION = "0.5.0"
 
+# ---------------------------------------------------------------------------
+# Guest Interaction Engine (Sprint 7 / v0.7)
+# ---------------------------------------------------------------------------
+
+# Versioned shared interaction contract — bump on cue/event changes.
+INTERACTION_CONTRACT_VERSION = "1.0.0"
+
+# First runtime release exposing the /interaction/* surface.
+INTERACTION_MIN_RUNTIME_VERSION = "0.7.0"
+
+INTERACTION_STATES = [
+    "idle", "armed", "listening", "speech_active",
+    "end_of_speech_candidate", "response_complete",
+    "timeout", "cancelled", "error",
+]
+
+INTERACTION_EVENTS = [
+    "interaction.armed", "interaction.listening",
+    "interaction.speech_started", "interaction.speech_ended",
+    "interaction.response_complete", "interaction.timeout",
+    "interaction.cancelled", "interaction.error",
+]
+
 AUDIO_CATEGORIES = [
     "character_dialogue", "character_vocalization", "ambient_soundscape",
     "awakening_effect", "departure_effect", "reaction_effect",
@@ -581,7 +604,7 @@ RENDERING_MODES = [
 APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
-VERSION = "0.6.11"
+VERSION = "0.7.0"
 
 
 # ---------------------------------------------------------------------------

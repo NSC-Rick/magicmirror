@@ -5,6 +5,49 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-07
+
+### Added — Guest Interaction Engine (Sprint 7)
+
+- **`runtime/interaction/`**: engine (session state machine
+  idle→armed→listening→speech_active→end_of_speech_candidate→
+  response_complete/timeout/cancelled/error), provider abstraction,
+  SimulatedMicProvider (scripted + `feed()` deterministic primitive)
+  and ArecordMicProvider (ALSA `arecord` subprocess + RMS-energy VAD —
+  zero Python deps, device enumeration via `arecord -l`, supervisor
+  with disconnect/reconnect backoff).
+- **Playback-echo suppression**: arms hold until media/audio playback
+  is quiescent + `suppress_ms` — character dialogue can't trigger its
+  own detector. No libVLC calls anywhere in the engine.
+- **Contract v1.0.0**: `interaction.arm|await|cancel` cues,
+  `interaction.*` events (armed/listening/speech_started/speech_ended/
+  response_complete/timeout/cancelled/error), `microphone` resource,
+  `interaction_state`/`interaction_result` condition fields;
+  subsystems may contribute condition context via `cond_ctx()`.
+- **`InteractionSubsystem`** adapter (arm→ack, await→completes on
+  session terminal, cancel; scene-exit + abort/departure cancellation
+  via existing cue teardown).
+- **API**: `/interaction/status|devices|config|arm|cancel|calibrate|
+  simulate` (simulate = simulated provider only).
+- **Studio Interaction Lab** (`/interaction/`): device picker, state
+  chips, live dBFS meter, device select, ambient calibration,
+  detection tuning, arm/cancel, simulation controls, event journal.
+- **Health**: `interaction` diagnostic provider — device/capture
+  status, ambient/threshold, last-capture age, config validity;
+  physical provider reports UNCOMMISSIONED until first capture.
+- **Simulated runtime** hosts the real engine on the sim provider —
+  Studio rehearsals exercise the shipped state machine.
+- **ONP seed rev 3**: question → arm + looping listening clip →
+  response→Tinsel call→Nice List reveal / timeout→graceful
+  no-response; uses free-form media categories (configurable asset
+  references, no filenames).
+- Config validation (`validate_interaction_config`) with bounds;
+  commissioning defaults per spec (300ms/1.5s/10s/30s).
+- Privacy: no raw guest audio is persisted anywhere — RMS statistics
+  only, discarded per chunk.
+- Physical mic commissioning pending Pi hardware (ALSA `arecord`,
+  `hw:CARD,DEV` selection, ambient calibration via Interaction Lab).
+
 ## [0.6.11] — 2026-12-07
 
 ### Fixed — display config persistence (bake→filter revert)

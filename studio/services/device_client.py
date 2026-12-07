@@ -290,6 +290,33 @@ class RuntimeClient:
                              json={"bus": bus, "asset_id": asset_id,
                                    "path": path, "duration_s": duration_s})
 
+    # -- interaction (Guest Interaction Engine) ------------------------------
+
+    def interaction_status(self):
+        return self._request("GET", "/interaction/status")
+
+    def interaction_devices(self):
+        return self._request("GET", "/interaction/devices")
+
+    def interaction_config(self, cfg=None):
+        if cfg is None:
+            return self._request("GET", "/interaction/config")
+        return self._request("POST", "/interaction/config", json=cfg)
+
+    def interaction_arm(self, params=None):
+        return self._request("POST", "/interaction/arm",
+                             json=params or {})
+
+    def interaction_cancel(self):
+        return self._request("POST", "/interaction/cancel", json={})
+
+    def interaction_calibrate(self, seconds=2.0):
+        return self._request("POST", "/interaction/calibrate",
+                             json={"seconds": seconds})
+
+    def interaction_simulate(self, **kw):
+        return self._request("POST", "/interaction/simulate", json=kw)
+
     # -- System Health & Diagnostics (SHDE) ---------------------------------
 
     def health_system(self):

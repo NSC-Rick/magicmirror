@@ -84,6 +84,7 @@ def create_api(runtime):
                         "audio": {"backend": runtime.audio.backend.name,
                                   "simulated": runtime.audio.simulated,
                                   "instances": len(runtime.audio._instances)},
+                        "interaction": runtime.interaction.health(),
                         "simulated": False})
 
     @bp.route("/diagnostics")
@@ -130,6 +131,14 @@ def create_api(runtime):
                 "ducking": True,
                 "groups": True,
                 "output_devices": runtime.audio.backend.output_devices(),
+            },
+            "interaction": {
+                "version": C.INTERACTION_CONTRACT_VERSION,
+                "provider": runtime.interaction.provider.name,
+                "simulated": runtime.interaction.provider.simulated,
+                "devices": runtime.interaction.provider.devices(),
+                "states": C.INTERACTION_STATES,
+                "events": C.INTERACTION_EVENTS,
             },
         })
 
@@ -556,6 +565,84 @@ def create_api(runtime):
             return fail("audio_error", str(e), 502)
         return respond({"instance": inst.id, "bus": bus,
                         "simulated": runtime.audio.simulated}, 202)
+
+    # -- Guest Interaction Engine (GIE) --------------------------------------
+
+    @bp.route("/interaction/status", methods=["GET"])
+    def interaction_status():
+        return respond({"interaction": runtime.interaction.status()})
+
+    @bp.route("/interaction/devices", methods=["GET"])
+    def interaction_devices():
+        return respond({"devices": runtime.interaction.provider.devices(),
+                        "provider": runtime.interaction.provider.name,
+                        "simulated":
+                            runtime.interaction.provider.simulated})
+
+    @bp.route("/interaction/config", methods=["GET", "POST"])
+    def interaction_config():
+        if request.method == "GET":
+            return respond({"config":
+                            dict(runtime.interaction._cfg)})
+        p = request.get_json(force=True, silent=True) or {}
+        res = runtime.interaction.update_config(p)
+        if res.get("errors"):
+            return fail(C.ERR_VALIDATION, "; ".join(res["errors"]))
+        runtime.events.log("interaction_config",
+                           "interaction config updated",
+                           correlation_id=_correlation(),
+                           data=res.get("applied"))
+        return respond(res)
+
+    @bp.route("/interaction/arm", methods=["POST"])
+    def interaction_arm():
+        p = request.get_json(force=True, silent=True) or {}
+        return respond(runtime.interaction.arm(p), 202)
+
+    @bp.route("/interaction/cancel", methods=["POST"])
+    def interaction_cancel():
+        return respond(runtime.interaction.cancel("api"))
+
+    @bp.route("/interaction/calibrate", methods=["POST"])
+    def interaction_calibrate():
+        """Ambient noise calibration — provider samples the room for
+        `seconds` then adopts the ambient floor. Async; result lands in
+        status.provider.ambient_dbfs."""
+        p = request.get_json(force=True, silent=True) or {}
+        try:
+            secs = float(p.get("seconds", 2.0))
+        except (TypeError, ValueError):
+            return fail(C.ERR_VALIDATION, "seconds must be numeric")
+        return respond(runtime.interaction.provider.calibrate(
+            seconds=secs), 202)
+
+    @bp.route("/interaction/simulate", methods=["POST"])
+    def interaction_simulate():
+        """Simulation controls — only functional on the simulated
+        provider; honest 422 on physical capture."""
+        p = request.get_json(force=True, silent=True) or {}
+        prov = runtime.interaction.provider
+        if not getattr(prov, "simulated", False):
+            return fail("not_simulated",
+                        "simulation controls need the simulated "
+                        "provider", 422)
+        action = p.get("action")
+        fns = {"speech": lambda: prov.simulate_speech(
+                   ms=int(p.get("ms", 800)),
+                   level_dbfs=float(p.get("level_dbfs", -30.0))),
+               "silence": lambda: prov.simulate_silence(
+                   ms=int(p.get("ms", 2000))),
+               "response": lambda: prov.simulate_response(
+                   speech_ms=int(p.get("speech_ms", 800)),
+                   trail_ms=int(p.get("trail_ms", 1800))),
+               "timeout": prov.simulate_timeout,
+               "failure": lambda: prov.inject_failure(
+                   p.get("error", "simulated device failure"))}
+        fn = fns.get(action)
+        if not fn:
+            return fail(C.ERR_VALIDATION,
+                        f"action must be one of {sorted(fns)}")
+        return respond({"simulated": True, **fn()})
 
     @bp.route("/experiences/log", methods=["GET"])
     def exp_director_log():

@@ -49,6 +49,21 @@ class RehearsalSession:
         self.subs["audio"] = AudioSubsystem(
             SimpleNamespace(assets=_RehearsalAssets(), audio=self.audio,
                             audio_presets={}, resolve_unknown=True))
+        # Real InteractionEngine on the injected clock + sim provider —
+        # arm/await sessions and suppression behave exactly as shipped;
+        # tests drive detection via provider.feed() or injected
+        # interaction.* events (both reach the same transitions).
+        from runtime.interaction import InteractionEngine
+        from runtime.subsystems import InteractionSubsystem
+        self.interaction = InteractionEngine(
+            cfg={"provider": "simulated"},
+            events_log=self.events,
+            on_director_event=lambda e: self.director.handle_event(e),
+            playback_active=lambda: bool(self.audio._instances),
+            now=lambda: self.clock, auto_tick=False)
+        self.interaction.provider._stop.set()
+        self.subs["interaction"] = InteractionSubsystem(
+            SimpleNamespace(interaction=self.interaction))
         for n in unavailable or []:
             if n == "audio":
                 self.audio.backend._available = False
@@ -72,6 +87,7 @@ class RehearsalSession:
             return self.director.snapshot()
         self.clock += dt_ms / 1000.0
         self.audio.pump()
+        self.interaction.tick()
         self.director.tick()
         return self.director.snapshot()
 

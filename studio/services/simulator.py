@@ -8,6 +8,7 @@ simulated — Studio always labels this data as simulated in the UI.
 import time
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from shared import constants as C
 from shared.schemas import ok, err, new_correlation_id
@@ -259,12 +260,24 @@ class SimulatedRuntime:
             media_volume_cb=lambda pct: self.set_volume(pct),
             auto_thread=False)
         self._audio_ctx = _SimAudioCtx(self)
+        # Guest Interaction Engine — the REAL engine + state machine on
+        # the SimulatedMicProvider: rehearsal and lab exercises execute
+        # the shipped logic, labelled simulated via the provider flag.
+        from runtime.interaction import InteractionEngine
+        self.interaction = InteractionEngine(
+            cfg={"provider": "simulated"},
+            events_log=_SimEventSink(self),
+            on_director_event=lambda e: self.director.handle_event(e),
+            playback_active=lambda: self._sim_playback_active())
+        from runtime.subsystems import InteractionSubsystem
         self._sim_subs = {
             "media": _SimMedia(self),
             "lighting": _SimFx(self, "lighting"),
             "physical": _SimFx(self, "physical"),
             "audio": _SimAudio(self),
             "voice": SimulatedSubsystem("voice"),
+            "interaction": InteractionSubsystem(
+                SimpleNamespace(interaction=self.interaction)),
         }
         self.director = ExperienceDirector(
             self._sim_subs, _SimEventSink(self),
@@ -284,10 +297,71 @@ class SimulatedRuntime:
         self.health_engine.register(Esp32Provider(
             self._esp32_client, device_id="sim-esp32"))
         self.health_engine.register(_SimHost(self))
+        from runtime.health.providers.interaction import \
+            InteractionHealthProvider
+        self.health_engine.register(InteractionHealthProvider(
+            SimpleNamespace(
+                config=SimpleNamespace(device_id="sim-device"),
+                interaction=self.interaction)))
         self._last_health_collect = 0.0
         self.health_engine.collect_now()
 
     # -- helpers -----------------------------------------------------------
+
+    def _sim_playback_active(self):
+        return self._playback.get("status") in (
+            "starting", "active", "paused") or bool(self.audio._instances)
+
+    # -- interaction (real engine, simulated provider) ------------------------
+
+    def interaction_status(self):
+        return ok({"interaction": self.interaction.status(),
+                   "simulated": True})
+
+    def interaction_devices(self):
+        return ok({"devices": self.interaction.provider.devices(),
+                   "provider": self.interaction.provider.name,
+                   "simulated": True})
+
+    def interaction_config(self, cfg=None):
+        if cfg is None:
+            return ok({"config": dict(self.interaction._cfg),
+                       "simulated": True})
+        res = self.interaction.update_config(cfg)
+        if res.get("errors"):
+            return err("validation_error", "; ".join(res["errors"]))
+        return ok({**res, "simulated": True})
+
+    def interaction_arm(self, params=None):
+        return ok({**self.interaction.arm(params or {}),
+                   "simulated": True})
+
+    def interaction_cancel(self):
+        return ok({**self.interaction.cancel("studio"),
+                   "simulated": True})
+
+    def interaction_calibrate(self, seconds=2.0):
+        return ok({**self.interaction.provider.calibrate(
+            seconds=float(seconds)), "simulated": True})
+
+    def interaction_simulate(self, action=None, **kw):
+        prov = self.interaction.provider
+        fns = {"speech": lambda: prov.simulate_speech(
+                   ms=int(kw.get("ms", 800)),
+                   level_dbfs=float(kw.get("level_dbfs", -30.0))),
+               "silence": lambda: prov.simulate_silence(
+                   ms=int(kw.get("ms", 2000))),
+               "response": lambda: prov.simulate_response(
+                   speech_ms=int(kw.get("speech_ms", 800)),
+                   trail_ms=int(kw.get("trail_ms", 1800))),
+               "timeout": prov.simulate_timeout,
+               "failure": lambda: prov.inject_failure(
+                   kw.get("error", "simulated device failure"))}
+        fn = fns.get(action)
+        if not fn:
+            return err("validation_error",
+                       f"action must be one of {sorted(fns)}")
+        return ok({"simulated": True, **fn()})
 
     def _health_refresh(self):
         """Collect at most every 2s — sim cadence, deterministic."""

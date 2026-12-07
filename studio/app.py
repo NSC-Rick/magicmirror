@@ -54,6 +54,8 @@ def create_app(config_object=Config):
     app.register_blueprint(lighting_bp, url_prefix="/lighting")
     app.register_blueprint(esp32_bp, url_prefix="/esp32")
     app.register_blueprint(audio_bp, url_prefix="/audio")
+    from .routes.interaction import bp as interaction_bp
+    app.register_blueprint(interaction_bp, url_prefix="/interaction")
     from .routes.health import bp as health_bp
     app.register_blueprint(health_bp, url_prefix="/health")
 

@@ -1,0 +1,252 @@
+{% extends "base.html" %}
+{% block title %}Interaction Lab — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div><h2>Interaction Lab</h2>
+    <div class="desc">Guest Interaction Engine — microphone input,
+      response detection and session control
+      <span id="providerBadge"></span></div></div>
+  <div class="btn-row">
+    <select id="devSel">
+      {% for i in device_infos %}
+      <option value="{{ i.device.id }}"
+              {{ 'disabled' if not i.capable }}
+              {{ 'selected' if i.device.id == default_device_id }}>
+        {{ i.device.name }} — {{ i.badge }}{{ ' · ' ~ i.reason if i.reason }}
+      </option>
+      {% endfor %}
+    </select>
+    <button class="btn" onclick="refresh()">Refresh</button>
+  </div>
+</div>
+<div id="devState" class="dim" style="margin:6px 0 12px"></div>
+
+{% if not device_infos %}
+<div class="empty">No devices registered — add a Runtime in
+  <a href="/devices/">Device Manager</a>.</div>
+{% endif %}
+
+<div class="grid cols-2">
+  <div class="card">
+    <h3>Session state</h3>
+    <div id="stateChips" class="btn-row" style="flex-wrap:wrap;gap:4px"></div>
+    <div id="sessionInfo" class="dim" style="margin-top:8px"></div>
+    <div class="btn-row" style="margin-top:10px">
+      <button class="btn ok" id="armBtn" onclick="ctl('arm')">Arm interaction</button>
+      <button class="btn danger" onclick="ctl('cancel')">Cancel</button>
+    </div>
+    <h4 class="mt">Input level</h4>
+    <div class="meter"><div id="levelBar" class="meter-fill"
+         style="width:0%"></div></div>
+    <div id="levelInfo" class="dim mono">—</div>
+  </div>
+
+  <div class="card">
+    <h3>Capture device</h3>
+    <div class="form-row">
+      <select id="micSel" style="min-width:240px"></select>
+      <button class="btn" onclick="selectMic()">Select</button>
+      <button class="btn" onclick="calibrate()">Calibrate ambient</button>
+    </div>
+    <div id="micInfo" class="dim"></div>
+    <h4 class="mt">Detection</h4>
+    <div class="form-row">
+      <div><label>Sensitivity <span id="sensVal"></span></label>
+        <input type="range" id="cfg_sensitivity" min="0" max="100"></div>
+      <div><label>Min speech (ms)</label>
+        <input type="number" id="cfg_min_speech" min="50" max="10000"></div>
+      <div><label>End silence (ms)</label>
+        <input type="number" id="cfg_end_silence" min="100" max="10000"></div>
+    </div>
+    <div class="form-row">
+      <div><label>No-response timeout (s)</label>
+        <input type="number" id="cfg_timeout" min="1" max="120"></div>
+      <div><label>Max duration (s)</label>
+        <input type="number" id="cfg_maxdur" min="2" max="300"></div>
+      <div><label>Echo suppression (ms)</label>
+        <input type="number" id="cfg_suppress" min="0" max="5000"></div>
+    </div>
+    <button class="btn" onclick="saveCfg()">Apply detection config</button>
+    <div id="cfgErr" class="err"></div>
+  </div>
+</div>
+
+<div class="grid cols-2" style="margin-top:14px">
+  <div class="card" id="simCard">
+    <h3>Simulation controls <span class="badge warn">simulated only</span></h3>
+    <div class="btn-row" style="flex-wrap:wrap">
+      <button class="btn" onclick="sim('speech',{ms:800})">Speech burst</button>
+      <button class="btn" onclick="sim('response',{speech_ms:900,trail_ms:1800})">Full response</button>
+      <button class="btn" onclick="sim('silence',{ms:3000})">Silence</button>
+      <button class="btn" onclick="sim('timeout',{})">No-response timeout</button>
+      <button class="btn danger" onclick="sim('failure',{})">Device failure</button>
+    </div>
+    <div class="dim">Simulation replays through the real engine — state
+      machine, suppression and events behave exactly as physical
+      capture would. Physical microphones ignore these controls.</div>
+  </div>
+
+  <div class="card">
+    <h3>Event journal</h3>
+    <div id="journal" class="mono dim"
+         style="max-height:280px;overflow:auto;font-size:12px"></div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const devSel = $('devSel'), devState = $('devState');
+const STATES = {{ states | tojson }};
+let SNAP = null;
+
+async function refresh() {
+  let r;
+  try {
+    r = await api('/interaction/api/status?device_id=' + devSel.value);
+  } catch (e) {
+    SNAP = null;
+    devState.innerHTML = '<span class="err">unavailable: ' +
+      e.message + '</span>';
+    render(); return;
+  }
+  const i = r.interaction || (r.data && r.data.interaction) || {};
+  i.devices = r.devices || (r.data || {}).devices || [];
+  SNAP = i;
+  devState.innerHTML =
+    `provider <b>${i.provider && i.provider.provider || '?'}</b>` +
+    `${i.provider && i.provider.simulated ? ' (simulated)' : ' · live'}` +
+    ` · capturing ${i.provider && i.provider.capturing ? 'yes' : 'no'}` +
+    ` · suppressed ${i.suppressed ? '<span class="badge warn">playback</span>' : 'no'}`;
+  render();
+}
+
+function render() {
+  const st = SNAP ? SNAP.state : null;
+  $('stateChips').innerHTML = STATES.map(s =>
+    `<span class="badge ${s === st ? 'ok' : ''}" ` +
+    `style="opacity:${s === st ? 1 : .45}">${s}</span>`).join('');
+  const prov = (SNAP && SNAP.provider) || {};
+  const badge = $('providerBadge');
+  badge.innerHTML = SNAP ?
+    `<span class="badge ${prov.simulated ? 'warn' : 'ok'}">` +
+    `${prov.provider || '?'}${prov.simulated ? ' · simulated' : ''}</span>`
+    : '';
+  $('sessionInfo').innerHTML = SNAP ?
+    `session <b>${SNAP.session}</b> · result ` +
+    `<b>${SNAP.result || '—'}</b>` +
+    (SNAP.last_event ? ` · last <b>${SNAP.last_event.type}</b>` : '')
+    : '—';
+  // device picker
+  $('micSel').innerHTML = (SNAP.devices || []).map(d =>
+    `<option value="${d.id}" ${d.id === prov.device ? 'selected' : ''}>` +
+    `${d.name || d.id}${d.simulated ? ' (sim)' : ''}</option>`).join('')
+    || '<option value="">no capture devices</option>';
+  $('micInfo').innerHTML =
+    `device <b>${prov.device || 'default'}</b> · ` +
+    `${prov.sample_rate || '?'} Hz / ${prov.channels || '?'}ch · ` +
+    `ambient <b>${dbfs(prov.ambient_dbfs)}</b> · ` +
+    `threshold <b>${dbfs(prov.threshold_dbfs)}</b>` +
+    (prov.calibrating ? ' · <span class="badge cyan">calibrating…</span>' : '') +
+    (prov.last_error ? ` · <span class="err">${prov.last_error}</span>` : '');
+  // level meter (dBFS −80..0 mapped to %)
+  const lv = prov.level_dbfs;
+  const pct = lv == null ? 0 :
+    Math.max(0, Math.min(100, (lv + 80) / 80 * 100));
+  $('levelBar').style.width = pct + '%';
+  $('levelBar').className = 'meter-fill' +
+    (lv != null && lv >= (prov.threshold_dbfs || 0) ? ' hot' : '');
+  $('levelInfo').textContent =
+    `level ${dbfs(lv)}  ·  speaking ${lv != null &&
+      lv >= (prov.threshold_dbfs || 0) ? 'yes' : 'no'}`;
+  // config form (don't clobber focused fields)
+  const c = (SNAP && SNAP.config) || {};
+  const map = {cfg_sensitivity: 'sensitivity',
+               cfg_min_speech: 'min_speech_ms',
+               cfg_end_silence: 'end_silence_ms',
+               cfg_timeout: 'response_timeout_s',
+               cfg_maxdur: 'max_duration_s',
+               cfg_suppress: 'suppress_ms'};
+  for (const [id, k] of Object.entries(map)) {
+    const el = $(id);
+    if (c[k] != null && document.activeElement !== el) el.value = c[k];
+  }
+  $('sensVal').textContent = (c.sensitivity ?? '') + '%';
+  $('simCard').style.display =
+    prov.simulated ? '' : 'none';
+}
+
+function dbfs(v) {
+  return v == null ? '—' : (Math.round(v * 10) / 10) + ' dBFS';
+}
+
+async function ctl(action) {
+  try {
+    const r = await post('/interaction/api/control',
+      {device_id: devSel.value, action,
+       params: action === 'arm' ? {} : undefined});
+    toast(action + ' ok');
+    refresh();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function sim(action, args) {
+  try {
+    await post('/interaction/api/control',
+      {device_id: devSel.value, action: 'simulate',
+       sim: Object.assign({action}, args)});
+    toast('sim ' + action + ' queued'); refresh();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function selectMic() {
+  try {
+    await post('/interaction/api/control',
+      {device_id: devSel.value, action: 'select_device',
+       device: $('micSel').value || null});
+    toast('device selected'); refresh();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function calibrate() {
+  try {
+    await post('/interaction/api/control',
+      {device_id: devSel.value, action: 'calibrate', seconds: 2});
+    toast('calibrating — keep the room quiet'); refresh();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function saveCfg() {
+  $('cfgErr').textContent = '';
+  try {
+    const r = await post('/interaction/api/config',
+      {device_id: devSel.value,
+       sensitivity: +$('cfg_sensitivity').value,
+       min_speech_ms: +$('cfg_min_speech').value,
+       end_silence_ms: +$('cfg_end_silence').value,
+       response_timeout_s: +$('cfg_timeout').value,
+       max_duration_s: +$('cfg_maxdur').value,
+       suppress_ms: +$('cfg_suppress').value});
+    toast('config applied'); refresh();
+  } catch (e) {
+    $('cfgErr').textContent = e.message;
+    toast(e.message, 'err');
+  }
+}
+async function journal() {
+  try {
+    const r = await api('/interaction/api/events?device_id=' +
+      devSel.value + '&limit=80');
+    const evs = r.events || (r.data || {}).events || [];
+    $('journal').innerHTML = evs.map(e =>
+      `<div>${(e.timestamp || '').slice(11, 19)} ` +
+      `<b>${e.event_type}</b> ` +
+      `<span class="dim">${esc(JSON.stringify(e.data || {}))}</span></div>`
+    ).join('') || '<div class="dim">no interaction events yet</div>';
+  } catch (e) { /* journal stays */ }
+}
+function esc(s) {
+  return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
+}
+
+devSel.addEventListener('change', refresh);
+refresh(); journal();
+setInterval(refresh, 2000);
+setInterval(journal, 3000);
+</script>
+{% endblock %}

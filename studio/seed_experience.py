@@ -32,7 +32,7 @@ def _cue(cid, ctype, params=None, **kw):
 
 
 NORTH_POLE = {
-    "seed_rev": 2,   # bumped when the seeded structure changes —
+    "seed_rev": 3,   # bumped when the seeded structure changes —
                      # draft copies at an older rev are upgraded; owner-
                      # edited or published copies are left alone.
     "entry_scene": "dormant",
@@ -107,25 +107,118 @@ NORTH_POLE = {
         },
         {   # Scene 4 — GREETING
             "id": "greeting", "name": "Greeting", "stage": "engagement",
-            "completion": "all_cues_done", "next": "engagement",
+            "completion": "all_cues_done", "next": "question",
             "cues": [
                 _cue("g_clip", "media.play_category",
                      {"category": "greeting", "character_id": "santa",
                       "dialogue": True, "sim_duration_ms": 4000},
                      required=True,
                      completion={"type": "adapter"}),
-                _cue("g_voice", "voice.dialogue",
-                     {"text": "Ho ho ho! Merry Christmas!"}),
                 _cue("g_light", "lighting.effect",
                      {"effect": "solid", "zone": "perimeter",
                       "color": "#dc2626"}),
+            ],
+            "transitions": [
+                {"event": "playback_completed", "to_scene": "question"},
+            ],
+            "timeout_s": 30, "timeout_behavior": "next",
+        },
+        {   # Scene 5 — QUESTION: Santa asks if the guest has been good
+            "id": "question", "name": "The Question",
+            "stage": "engagement", "completion": "all_cues_done",
+            "next": "listen",
+            "cues": [
+                _cue("q_clip", "media.play_category",
+                     {"category": "question", "character_id": "santa",
+                      "dialogue": True, "sim_duration_ms": 4000},
+                     required=True,
+                     completion={"type": "adapter"}),
+            ],
+            "transitions": [
+                {"event": "playback_completed", "to_scene": "listen"},
+            ],
+            "timeout_s": 30, "timeout_behavior": "next",
+        },
+        {   # Scene 6 — LISTEN: arm GIE + looping listening clip.
+            # interaction.response_complete / .timeout drive the branch;
+            # the loop swaps seamlessly into whichever scene follows.
+            "id": "listen", "name": "Listening", "stage": "engagement",
+            "completion": "manual",
+            "cues": [
+                _cue("l_arm", "interaction.arm", {}),
+                _cue("l_await", "interaction.await", {}),
+                _cue("l_loop", "media.play_category",
+                     {"category": "listening", "character_id": "santa",
+                      "loop": True}),
+                _cue("l_attentive", "lighting.effect",
+                     {"effect": "breathing", "zone": "perimeter",
+                      "color": "#fbbf24"}),
+            ],
+            "transitions": [
+                {"event": "interaction.response_complete",
+                 "to_scene": "responded"},
+                {"event": "interaction.timeout",
+                 "to_scene": "no_response"},
+                {"event": "interaction.error", "to_scene": "no_response"},
+            ],
+            "timeout_s": 45, "timeout_behavior": "departure",
+        },
+        {   # Scene 7 — RESPONDED: Santa calls Tinsel for the list check
+            "id": "responded", "name": "Nice List Check",
+            "stage": "engagement", "completion": "all_cues_done",
+            "next": "reveal",
+            "cues": [
+                _cue("r_call", "media.play_category",
+                     {"category": "tinsel_call", "character_id": "santa",
+                      "dialogue": True, "sim_duration_ms": 4000},
+                     required=True,
+                     completion={"type": "adapter"}),
+                _cue("r_offscreen", "audio.play",
+                     {"clip": "tinsel_offscreen", "bus": "sound_effects",
+                      "gain": 30, "duration_s": 4,
+                      "sim_duration_ms": 2500},
+                     trigger={"type": "offset_ms", "offset_ms": 1500}),
+            ],
+            "transitions": [
+                {"event": "playback_completed", "to_scene": "reveal"},
+            ],
+            "timeout_s": 30, "timeout_behavior": "next",
+        },
+        {   # Scene 8 — REVEAL: the Nice List reveal
+            "id": "reveal", "name": "Nice List Reveal",
+            "stage": "engagement", "completion": "all_cues_done",
+            "next": "engagement",
+            "cues": [
+                _cue("v_clip", "media.play_category",
+                     {"category": "nice_list", "character_id": "santa",
+                      "dialogue": True, "sim_duration_ms": 4000},
+                     required=True,
+                     completion={"type": "adapter"}),
+                _cue("v_sparkle", "lighting.effect",
+                     {"effect": "twinkle", "zone": "perimeter",
+                      "color": "#ffd166"}),
             ],
             "transitions": [
                 {"event": "playback_completed", "to_scene": "engagement"},
             ],
             "timeout_s": 30, "timeout_behavior": "next",
         },
-        {   # Scene 5 — ENGAGEMENT: idle, ambient, simulated conversation
+        {   # Scene 9 — NO RESPONSE: graceful dead-air recovery
+            "id": "no_response", "name": "No Response",
+            "stage": "engagement", "completion": "all_cues_done",
+            "next": "engagement",
+            "cues": [
+                _cue("n_clip", "media.play_category",
+                     {"category": "clarification", "character_id": "santa",
+                      "dialogue": True, "sim_duration_ms": 3000},
+                     completion={"type": "adapter"}),
+            ],
+            "transitions": [
+                {"event": "playback_completed", "to_scene": "engagement"},
+            ],
+            "timeout_s": 30, "timeout_behavior": "next",
+        },
+        {   # Scene 10 — ENGAGEMENT: idle, ambient, conversation
             "id": "engagement", "name": "Engagement", "stage": "engagement",
             "completion": "manual",
             "cues": [
@@ -139,9 +232,7 @@ NORTH_POLE = {
                      {"group": "santa_reactions", "bus": "sound_effects",
                       "gain": 25},
                      trigger={"type": "on_event",
-                              "event": "speech_completed"}),
-                _cue("e_listen", "voice.listen",
-                     {"sim_duration_ms": 2000}),
+                              "event": "interaction.response_complete"}),
                 _cue("e_festive", "lighting.effect",
                      {"effect": "twinkle", "zone": "perimeter",
                       "color": "#16a34a"}),

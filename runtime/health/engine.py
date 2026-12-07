@@ -416,6 +416,7 @@ class HealthEngine:
 def create_health_engine(runtime, auto_thread=True, now=None):
     """Build the engine + providers for a RuntimeContext."""
     from .providers.esp32 import build_esp32_providers
+    from .providers.interaction import InteractionHealthProvider
     from .providers.runtime_host import RuntimeHostProvider
 
     cfg = getattr(runtime.config, "health", {}) or {}
@@ -431,6 +432,7 @@ def create_health_engine(runtime, auto_thread=True, now=None):
                           events_log=runtime.events, now=now,
                           auto_thread=False)
     engine.register(RuntimeHostProvider(runtime))
+    engine.register(InteractionHealthProvider(runtime))
     for p in build_esp32_providers(runtime):
         engine.register(p)
     try:

@@ -306,6 +306,65 @@ class AudioSubsystem(SubsystemAdapter):
         self._inst_by_cue.clear()
 
 
+class InteractionSubsystem(SubsystemAdapter):
+    """Guest Interaction Engine cues -> InteractionEngine.
+
+    `arm` opens a detection session (ack-only — the engine gates
+    LISTENING on playback quiescence itself); `await` completes the cue
+    when the session reaches any terminal state; `cancel` ends it.
+    Scene-exit cancellation and `_safe_state_all` cancel the session —
+    abort and guest-departure teardown need no special-casing."""
+    name = "interaction"
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.engine = getattr(ctx, "interaction", None)
+
+    def available(self):
+        return self.engine is not None
+
+    def capabilities(self):
+        return {"interaction"}
+
+    def execute(self, cue, ctxvars):
+        if not self.engine:
+            return False, "interaction engine unavailable"
+        t = cue.get("type", "")
+        p = cue.get("params") or {}
+        if t == "interaction.arm":
+            r = self.engine.arm(p)
+            return True, f"armed session {r.get('session')}"
+        if t == "interaction.await":
+            # adopts the active/just-finished session; arms one when idle
+            if self.engine.state == "idle":
+                self.engine.arm(p)
+            return True, f"awaiting session {self.engine.session}"
+        if t == "interaction.cancel":
+            r = self.engine.cancel("cue_cancel")
+            return True, f"cancelled={r.get('cancelled')}"
+        return False, f"unknown interaction cue {t}"
+
+    def cancel(self, cue):
+        if self.engine and cue.get("type") in (
+                "interaction.arm", "interaction.await"):
+            self.engine.cancel("scene_exit")
+
+    def is_done(self, cue):
+        if cue.get("type") == "interaction.await" and self.engine:
+            return self.engine.result is not None or None
+        return None
+
+    def cond_ctx(self):
+        if not self.engine:
+            return {}
+        return {"interaction_state": self.engine.state,
+                "interaction_result": self.engine.result}
+
+    def safe_state(self):
+        if self.engine:
+            self.engine.cancel("safe_state")
+
+
 def build_subsystems(ctx):
     """Factory: real adapters where engines exist, clearly-simulated
     stubs where they don't (voice is contract-only for now)."""
@@ -315,5 +374,6 @@ def build_subsystems(ctx):
         "physical": Esp32Subsystem(ctx.esp32, "physical"),
         "audio": AudioSubsystem(ctx),
         "voice": SimulatedSubsystem("voice"),
+        "interaction": InteractionSubsystem(ctx),
     }
     return subs

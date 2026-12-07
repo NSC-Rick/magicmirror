@@ -57,6 +57,14 @@ class RuntimeContext:
             media_volume_cb=lambda pct: self.media.set_volume(pct))
         self.audio.on_event = self._on_audio_event
         self.audio_presets = {}
+        # Guest Interaction Engine — detection sessions + interaction.*
+        # events; capture runs on provider threads, never the director.
+        from .interaction import create_interaction_engine
+        self.interaction = create_interaction_engine(
+            getattr(config, "interaction", {}),
+            events_log=self.events,
+            on_director_event=self._on_interaction_event,
+            playback_active=self._audio_surface_active)
         # Experience Director — orchestration on top of existing engines.
         from .experience_director import ExperienceDirector
         from .subsystems import build_subsystems
@@ -124,6 +132,9 @@ class RuntimeContext:
                 {"type": etype, "source": "media",
                  "data": {"status": snapshot.get("status"),
                           "asset_name": snapshot.get("asset_name")}})
+            # terminal playback events start the echo-suppression window
+            if name in ("ended", "stopped", "error"):
+                self.interaction.notify_playback_event(name)
 
     def _on_audio_event(self, etype, message, data=None):
         """AudioEngine events → log + Director (cue completions etc.)."""
@@ -132,6 +143,29 @@ class RuntimeContext:
         if etype in ("audio_completed", "audio_failed", "audio_stopped"):
             self.director.handle_event(
                 {"type": etype, "source": "audio", "data": data or {}})
+            self.interaction.notify_playback_event(etype)
+
+    def _on_interaction_event(self, evt):
+        """GIE event → Director (armed on the capture/ticker thread —
+        handle_event is bounded and never calls into libVLC)."""
+        try:
+            self.director.handle_event(evt)
+        except Exception:
+            pass
+
+    def _audio_surface_active(self):
+        """Character media or generated audio is sounding — guest
+        detection stays suppressed while the mirror is talking."""
+        try:
+            if self.media.tracker.status in (C.PB_STARTING, C.PB_ACTIVE,
+                                             C.PB_PAUSED):
+                return True
+        except Exception:
+            pass
+        try:
+            return any(True for _ in self.audio._instances.values())
+        except Exception:
+            return False
 
     def _on_esp32_event(self, name, params):
         """Inbound coprocessor sensor event → state machine stimulus."""
