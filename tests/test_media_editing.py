@@ -286,3 +286,52 @@ def test_refresh_meta(studio_app, client, tmp_path):
     r = client.post(f"/media/api/{a.id}/refresh-meta")
     d = r.get_json()["data"]
     assert d["asset"]["duration_sec"] == 3.2
+
+
+# -- deployed visibility: consistent runtime inventory across Studio ---------
+
+def _upload(client, name="clip.mp4", data=b"fake mp4 bytes"):
+    import io
+    return client.post("/media/api/upload",
+                       data={"file": (io.BytesIO(data), name)},
+                       content_type="multipart/form-data")
+
+
+def test_list_reports_runtime_deployed(studio_app, client):
+    """Media Library reads the same runtime index the Control Center
+    uses — assets present on the device report deployed=True."""
+    dev = _sim_device(client)
+    a_on = _asset(studio_app, deploy=dev["id"], id="ondev-0001")
+    a_off = _asset(studio_app, id="offdev-001")
+    body = client.get("/media/api").get_json()["data"]
+    assert body["runtime"]["reachable"] is True
+    by_id = {a["id"]: a for a in body["assets"]}
+    assert by_id[a_on.id]["deployed"] is True
+    assert by_id[a_off.id]["deployed"] is False
+
+
+def test_list_deployed_unknown_when_runtime_down(studio_app, client):
+    """Unreachable runtime → deployed=None + reachable=False — status
+    unknown, never a false 'not deployed'."""
+    _live_device(studio_app)
+    _asset(studio_app, id="unknown-01")
+    body = client.get("/media/api").get_json()["data"]
+    assert body["runtime"]["reachable"] is False
+    for a in body["assets"]:
+        assert a["deployed"] is None
+
+
+def test_transfer_marks_asset_synced(client):
+    """File transfer ack is a verified deploy (checksum-verified) — the
+    meta-sync flag must reflect it. This was the 1-of-9 badge defect:
+    deployed assets stayed sync_state='local' forever."""
+    r = _upload(client)
+    aid = r.get_json()["data"]["asset"]["id"]
+    assert _get(client, aid)["sync_state"] != "synced"
+    r = client.post(f"/media/api/{aid}/transfer")
+    assert r.status_code == 200
+    assert _get(client, aid)["sync_state"] == "synced"
+    # and the runtime index now lists it — Media Library shows deployed
+    body = client.get("/media/api").get_json()["data"]
+    by_id = {a["id"]: a for a in body["assets"]}
+    assert by_id[aid]["deployed"] is True

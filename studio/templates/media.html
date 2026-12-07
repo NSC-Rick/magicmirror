@@ -43,6 +43,8 @@
       {% endfor %}
     </select>
   </div>
+  <div id="rtStatus" class="badge warn" style="display:none;margin-bottom:8px">
+    Runtime unreachable — deployment status unknown</div>
   <table class="tbl"><thead><tr>
     <th>Preview</th><th>Name</th><th>Type</th><th>Category</th><th>Character</th>
     <th>Size</th><th>Duration</th><th>Status</th><th>Actions</th>
@@ -143,6 +145,9 @@ async function load() {
   });
   const d = await api('/media/api?' + p);
   const body = document.getElementById('assetBody');
+  const rtNote = document.getElementById('rtStatus');
+  if (rtNote) rtNote.style.display =
+    (d.runtime && d.runtime.reachable === false) ? '' : 'none';
   if (!d.assets.length) {
     body.innerHTML = '<tr><td colspan="9"><div class="empty">No assets yet — drop media above.</div></td></tr>';
     return;
@@ -157,9 +162,11 @@ async function load() {
       <td>${fmtBytes(a.file_size)}</td>
       <td>${fmtDuration(a.duration_sec)}</td>
       <td><span class="badge ${a.enabled ? 'ok' : ''}">${a.enabled ? 'enabled' : 'disabled'}</span>
+        ${a.deployed === true
+          ? '<br><span class="badge cyan">deployed</span>'
+          : (a.deployed === false ? '<br><span class="badge warn">not deployed</span>' : '')}
         ${a.sync_state === 'pending'
-          ? '<br><span class="badge warn">sync pending</span>'
-          : (a.sync_state === 'synced' ? '<br><span class="badge cyan">synced</span>' : '')}</td>
+          ? '<br><span class="badge warn">sync pending</span>' : ''}</td>
       <td><div class="btn-row">
         <button class="btn sm" title="Edit" onclick="editAsset('${a.id}')">✎</button>
         <button class="btn sm" onclick='preview(${JSON.stringify(a.id)},${JSON.stringify(a.asset_type)},${JSON.stringify(a.name)})'>▶</button>

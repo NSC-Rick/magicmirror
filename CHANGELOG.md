@@ -48,6 +48,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   touching cue state, and all preview `<video>`/`<audio>` elements are
   paused and cleared on close. Audited other Studio pages — only the
   Lab nests modals.
+- **Media Library deployment status now reads the runtime index.**
+  The library badged `MediaAsset.sync_state` — meta-sync bookkeeping
+  that file transfer never touched — so 8 of 9 deployed assets showed
+  nothing while the Control Center (which queries `adapter.assets()`)
+  correctly reported 9/9. `/media/api` now returns per-asset
+  `deployed: true|false|null` from the same authoritative runtime
+  index (null + an "unreachable" notice when offline — never a false
+  "not deployed"), and `api_transfer` marks `sync_state='synced'` on
+  the checksum-verified upload ack. Badges: `deployed` /
+  `not deployed` / `sync pending` (meta drift stays orthogonal).
 
 ## [0.7.2] — 2026-12-08
 

@@ -75,6 +75,20 @@ def serve_raw(key):
 
 # -- JSON API ---------------------------------------------------------------
 
+def _runtime_deployed_ids(device):
+    """Asset ids present on the device's index — the same authoritative
+    deployment check the Control Center uses. Returns None when the
+    runtime is unreachable (status unknown, not 'not deployed')."""
+    if not device:
+        return None
+    try:
+        return {e.get("asset_id") for e in
+                get_adapter(device).assets()
+                .get("data", {}).get("assets", [])}
+    except DeviceError:
+        return None
+
+
 @bp.route("/api", methods=["GET"])
 def api_list():
     q = MediaAsset.query
@@ -95,7 +109,15 @@ def api_list():
                   if s in (a.name or "").lower()
                   or s in (a.original_filename or "").lower()
                   or s in " ".join(a.tags_list).lower()]
-    return jsonify(ok({"assets": [_serialize(a) for a in assets]}))
+    deployed_ids = _runtime_deployed_ids(default_device())
+    out = []
+    for a in assets:
+        d = _serialize(a)
+        d["deployed"] = (None if deployed_ids is None
+                         else a.id in deployed_ids)
+        out.append(d)
+    return jsonify(ok({"assets": out,
+                       "runtime": {"reachable": deployed_ids is not None}}))
 
 
 @bp.route("/api/upload", methods=["POST"])
@@ -399,6 +421,10 @@ def api_transfer(asset_id):
                            f"transfer to {device.name} failed: {e}")), 502
     log_event("checksum_verified", f"asset {asset.id} transferred to {device.name}",
               device_id=device.id, data={"asset_id": asset.id})
+    # the upload ack shipped current metadata with the file — the asset's
+    # meta-sync bookkeeping is genuinely fresh now
+    asset.sync_state = "synced"
+    db.session.commit()
     return jsonify(ok({"transferred": asset.id,
                        "device": {"id": device.id, "name": device.name},
                        "runtime": result.get("data", {})}))
