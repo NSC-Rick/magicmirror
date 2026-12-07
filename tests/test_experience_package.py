@@ -305,3 +305,177 @@ def test_example_packages_validate():
         with open(f) as fh:
             r = analyze_package(json.load(fh), resolve={})
         assert not r["errors"], f"{f}: {r['errors']}"
+
+
+# ---------------------------------------------------------------------------
+# scene reference integrity — canonical ids vs display names (v0.7.3)
+# ---------------------------------------------------------------------------
+
+def _name_ref_defn():
+    """Package where transition refs use display names/case variants
+    instead of canonical ids — the ChatGPT-authoring failure mode."""
+    return {
+        "entry_scene": "Anticipation",          # name, not id
+        "scenes": [
+            {"id": "anticipation", "name": "Anticipation",
+             "stage": "anticipation", "completion": "all_cues_done",
+             "next": "Manifestation",
+             "transitions": [{"to_scene": "Manifestation"}],
+             "timeout_s": 30,
+             "timeout_behavior": "scene:Manifestation",
+             "cues": [
+                 {"id": "a_advance", "type": "control.transition",
+                  "params": {"to_scene": "Manifestation"}},
+                 {"id": "a_branch", "type": "control.branch",
+                  "params": {"condition": {"field": "interaction_result",
+                                           "op": "eq",
+                                           "value": "response_complete"},
+                             "then": {"to_scene": "Manifestation"},
+                             "else": {"to_scene": "anticipation"}},
+                  },
+                 {"id": "a_rand", "type": "control.random",
+                  "params": {"options": ["Manifestation",
+                                         "MANIFESTATION"]}},
+             ]},
+            {"id": "manifestation", "name": "Manifestation",
+             "stage": "manifestation", "completion": "all_cues_done",
+             "cues": [{"id": "m1", "type": "media.black"}]},
+        ],
+    }
+
+
+def test_display_name_refs_canonicalized():
+    """Every ref surface resolves 'Manifestation' → 'manifestation'."""
+    r = analyze_package(_pkg(defn=_name_ref_defn()), resolve={})
+    assert not r["errors"], r["errors"]
+    d = r["definition"]
+    s = d["scenes"][0]
+    assert d["entry_scene"] == "anticipation"
+    assert s["next"] == "manifestation"
+    assert s["transitions"][0]["to_scene"] == "manifestation"
+    assert s["timeout_behavior"] == "scene:manifestation"
+    cues = {c["id"]: c for c in s["cues"]}
+    assert cues["a_advance"]["params"]["to_scene"] == "manifestation"
+    assert cues["a_branch"]["params"]["then"]["to_scene"] == \
+        "manifestation"
+    assert cues["a_branch"]["params"]["else"]["to_scene"] == \
+        "anticipation"
+    assert cues["a_rand"]["params"]["options"] == \
+        ["manifestation", "manifestation"]
+    assert any("resolved to 'manifestation'" in w
+               for w in r["warnings"])
+
+
+def test_ambiguous_name_ref_rejected():
+    defn = {"entry_scene": "a",
+            "scenes": [
+                {"id": "a", "name": "Twin", "completion": "all_cues_done",
+                 "next": "Twin",
+                 "cues": [{"id": "x", "type": "media.black"}]},
+                {"id": "b", "name": "Twin", "completion": "all_cues_done",
+                 "cues": [{"id": "y", "type": "media.black"}]}]}
+    r = analyze_package(_pkg(defn=defn), resolve={})
+    assert any("ambiguous" in e for e in r["errors"])
+    assert r["definition"] is None
+
+
+def test_unresolved_ref_still_rejected_actionably():
+    defn = {"entry_scene": "a",
+            "scenes": [{"id": "a", "completion": "all_cues_done",
+                        "next": "Nowhere",
+                        "cues": [{"id": "x", "type": "media.black"}]}]}
+    r = analyze_package(_pkg(defn=defn), resolve={})
+    assert any("missing scene 'Nowhere'" in e for e in r["errors"])
+    assert r["definition"] is None
+
+
+def test_import_stores_canonical_ids(client):
+    """End-to-end: name-ref package imports clean; stored defn is
+    canonical and validates in the Designer."""
+    r = _import(client, _pkg(name="Name Refs", defn=_name_ref_defn()))
+    assert r.status_code == 200, r.get_json()
+    tok = r.get_json()["data"]["token"]
+    r = client.post("/experiences/api/package/import/confirm",
+                    json={"token": tok, "mode": "new"})
+    assert r.status_code == 201
+    eid = r.get_json()["data"]["experience"]["id"]
+    d = client.get(f"/experiences/api/{eid}/definition").get_json()
+    assert d["data"]["definition"]["scenes"][0]["next"] == \
+        "manifestation"
+    # Designer validation is clean post-import
+    v = client.get(f"/experiences/api/{eid}/validate").get_json()
+    assert not v["data"]["errors"], v["data"]["errors"]
+
+
+def test_repair_fixes_stored_definition(client):
+    """A defn persisted with name refs (e.g. via definition PUT — the
+    authoring surface stores then validates) is repaired in place."""
+    eid = _mk_exp(client, name="Broken Refs", defn=_name_ref_defn())
+    # stored verbatim — Designer validation reports the defects
+    v = client.get(f"/experiences/api/{eid}/validate").get_json()
+    assert any("missing scene 'Manifestation'" in e
+               for e in v["data"]["errors"])
+    r = client.post(f"/experiences/api/{eid}/repair-scene-refs")
+    body = r.get_json()["data"]
+    assert r.status_code == 200 and body["changed"]
+    assert len(body["rewrites"]) == 8      # every ref surface
+    assert not body["ambiguous"] and not body["missing"]
+    assert not body["errors"]              # validates clean post-repair
+    d = client.get(f"/experiences/api/{eid}/definition").get_json()
+    s = d["data"]["definition"]["scenes"][0]
+    assert s["next"] == "manifestation"
+    assert s["timeout_behavior"] == "scene:manifestation"
+
+
+def test_repair_non_destructive_on_unresolvable(client):
+    defn = {"entry_scene": "a",
+            "scenes": [{"id": "a", "name": "A",
+                        "completion": "all_cues_done", "next": "Ghost",
+                        "cues": [{"id": "x", "type": "media.black"}]}]}
+    eid = _mk_exp(client, name="Still Broken", defn=defn)
+    r = client.post(f"/experiences/api/{eid}/repair-scene-refs")
+    body = r.get_json()["data"]
+    assert r.status_code == 200
+    assert not body["changed"]
+    assert body["missing"] == [
+        {"where": "scene a.next", "ref": "Ghost"}]
+    # untouched — the bad ref is still reported, not silently dropped
+    d = client.get(f"/experiences/api/{eid}/definition").get_json()
+    assert d["data"]["definition"]["scenes"][0]["next"] == "Ghost"
+
+
+def test_repaired_experience_rehearses(client):
+    """Repaired defn passes simulated rehearsal (entry scene real,
+    transitions fire)."""
+    eid = _mk_exp(client, name="Rehearse Me", defn=_name_ref_defn())
+    client.post(f"/experiences/api/{eid}/repair-scene-refs")
+    r = client.post("/experiences/api/rehearse",
+                    json={"experience_id": eid})
+    assert r.status_code == 201, r.get_json()
+    # entry_scene resolved to canonical id — director entered it
+    assert r.get_json()["data"]["started"]["scene_id"] == "anticipation"
+    sid = r.get_json()["data"]["session"]
+    snap = client.get(f"/experiences/api/rehearse/{sid}/state") \
+        .get_json()["data"]["snapshot"]
+    assert snap["state"] in ("running", "idle", "completed")
+
+
+def test_export_reimport_canonical_roundtrip(client):
+    """Export → reimport of a canonical defn stays canonical."""
+    defn = {"entry_scene": "anticipation", "scenes":
+            _name_ref_defn()["scenes"]}
+    from shared.experience_package import canonicalize_scene_refs
+    canonicalize_scene_refs(defn)
+    eid = _mk_exp(client, name="Canonical RT", defn=defn)
+    pkg = json.loads(client.get(f"/experiences/api/{eid}/export")
+                     .get_data(as_text=True))
+    r = _import(client, pkg)
+    assert r.status_code == 200
+    tok = r.get_json()["data"]["token"]
+    r = client.post("/experiences/api/package/import/confirm",
+                    json={"token": tok, "mode": "new"})
+    new_id = r.get_json()["data"]["experience"]["id"]
+    got = client.get(f"/experiences/api/{new_id}/definition").get_json()
+    s = got["data"]["definition"]["scenes"][0]
+    assert s["next"] == "manifestation"
+    assert s["timeout_behavior"] == "scene:manifestation"

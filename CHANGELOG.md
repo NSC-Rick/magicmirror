@@ -5,6 +5,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.3] — 2026-12-09
+
+### Fixed — Experience Package scene reference integrity
+
+- **Scene reference canonicalization.** `analyze_package` now resolves
+  every transition reference to a canonical scene id before
+  choreography validation: `entry_scene`, scene `next`, conditional
+  `transitions[].to_scene`, `timeout_behavior: "scene:<id>"`, and cue
+  params (`control.transition.to_scene`, `control.branch.then/else
+  .to_scene`, `control.random.options`). Exact ids pass through;
+  case-variant ids and unique display names are rewritten with an
+  import warning; ambiguous names are rejected with an actionable
+  error; unresolved refs still fail validation as before.
+- **`POST /experiences/api/<id>/repair-scene-refs`** — non-destructive
+  repair for definitions already persisted with name/case refs (e.g.
+  via the raw definition PUT, which stores then validates). Rewrites
+  only unambiguous refs, reports `rewrites`/`ambiguous`/`missing`,
+  and re-validates.
+- **Import confirm defense:** rejects a staged preview whose analysis
+  carried errors or produced no definition.
+
 ## [0.7.2] — 2026-12-08
 
 ### Fixed — GIE live commissioning defects (Pi 5)

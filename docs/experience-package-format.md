@@ -167,6 +167,16 @@ control.wait_event — `event`, `timeout_s`; control.branch —
 ]
 ```
 
+**Scene references must be canonical scene `id`s.** As of v0.7.3 the
+importer also accepts unique scene **names** (or differently-cased ids)
+and rewrites them to ids with a warning — e.g. `to_scene: "Manifestation"`
+against `{"id": "manifestation", "name": "Manifestation"}` resolves to
+`manifestation`. A name shared by two scenes is rejected as ambiguous;
+a ref matching nothing fails validation. This applies to every ref
+surface: `entry_scene`, `next`, `transitions[].to_scene`,
+`timeout_behavior: "scene:<id>"`, and `to_scene`/branch legs/random
+options in control cues.
+
 Common events: `presence_detected`, `presence_confirmed`,
 `presence_lost`, `visitor_departing`, `manual_farewell`,
 `playback_started`, `playback_completed`, `playback_stopped`,

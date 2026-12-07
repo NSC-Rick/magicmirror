@@ -269,6 +269,21 @@ def analyze_package(pkg, resolve=None):
     d = dict(pkg["definition"])
     res = resolve or {}
 
+    # -- scene reference canonicalization --------------------------------
+    # External authors commonly write display names or differently-cased
+    # ids in transition targets — resolve them to canonical ids before
+    # choreography validation so name refs don't false-report missing.
+    cref = canonicalize_scene_refs(d)
+    for label, old, new in cref["rewrites"]:
+        report["warnings"].append(
+            f"{label}: scene ref '{old}' resolved to '{new}'")
+    for label, ref in cref["ambiguous"]:
+        errors.append(
+            f"{label}: scene ref '{ref}' is ambiguous — matches "
+            f"multiple scene names; use the canonical scene id")
+    # missing refs are left unrewritten — validate_definition reports
+    # them below with per-site "transition to missing scene" errors.
+
     # -- choreography validation -----------------------------------------
     # validate_definition expects the compiled shape — wrap the draft
     # with the package's experience metadata.
@@ -295,7 +310,7 @@ def analyze_package(pkg, resolve=None):
     v = validate_definition(compiled, resolve=vres) \
         if vres else validate_definition(compiled)
     errors.extend(v["errors"])
-    report["warnings"] = v["warnings"]
+    report["warnings"].extend(v["warnings"])
 
     # -- asset resolution -------------------------------------------------
     refs = collect_asset_refs(d)
@@ -364,6 +379,110 @@ def analyze_package(pkg, resolve=None):
     report["errors"] = errors
     report["definition"] = d if not errors else None
     return report
+
+
+def _scene_lookup(scenes):
+    """Build resolution maps for canonicalizing scene references.
+
+    Returns (by_id, by_id_ci, by_name, ambiguous_names): exact ids,
+    case-insensitive ids, unambiguous lowercased display names, and
+    names shared by more than one scene (never resolvable)."""
+    by_id = {}
+    by_id_ci = {}
+    by_name = {}
+    ambiguous_names = set()
+    for s in scenes:
+        sid = s.get("id")
+        if sid:
+            by_id[sid] = sid
+            by_id_ci.setdefault(sid.lower(), sid)
+        name = (s.get("name") or "").strip().lower()
+        if not name:
+            continue
+        if name in ambiguous_names:
+            continue
+        if name in by_name and by_name[name] != sid:
+            ambiguous_names.add(name)
+            del by_name[name]
+        else:
+            by_name[name] = sid
+    return by_id, by_id_ci, by_name, ambiguous_names
+
+
+def _scene_ref_slots(definition):
+    """Yield (label, ref, setter) for every scene reference in a draft
+    definition: entry scene, automatic progression (next), conditional
+    transitions, timeout destinations (scene:<id>) and transition cues
+    (control.transition / control.branch / control.random)."""
+    d = definition
+    yield ("entry_scene", d.get("entry_scene"),
+           lambda v: d.__setitem__("entry_scene", v))
+    for s in d.get("scenes") or []:
+        sid = s.get("id")
+        yield (f"scene {sid}.next", s.get("next"),
+               lambda v, s=s: s.__setitem__("next", v))
+        tb = s.get("timeout_behavior")
+        if isinstance(tb, str) and tb.startswith("scene:"):
+            yield (f"scene {sid}.timeout_behavior",
+                   tb.split(":", 1)[1],
+                   lambda v, s=s: s.__setitem__(
+                       "timeout_behavior", f"scene:{v}"))
+        for i, tr in enumerate(s.get("transitions") or []):
+            yield (f"scene {sid}.transitions[{i}]",
+                   tr.get("to_scene"),
+                   lambda v, tr=tr: tr.__setitem__("to_scene", v))
+        for i, cue in enumerate(s.get("cues") or []):
+            cid = cue.get("id")
+            p = cue.get("params") or {}
+            t = cue.get("type")
+            if t == "control.transition":
+                yield (f"scene {sid} cue[{i}] '{cid}'.to_scene",
+                       p.get("to_scene"),
+                       lambda v, p=p: p.__setitem__("to_scene", v))
+            elif t == "control.branch":
+                for leg in ("then", "else"):
+                    legd = p.get(leg)
+                    if isinstance(legd, dict):
+                        yield (f"scene {sid} cue[{i}] '{cid}'.{leg}",
+                               legd.get("to_scene"),
+                               lambda v, legd=legd: legd.__setitem__(
+                                   "to_scene", v))
+            elif t == "control.random":
+                for j, opt in enumerate(p.get("options") or []):
+                    yield (f"scene {sid} cue[{i}] '{cid}'.options[{j}]",
+                           opt,
+                           lambda v, p=p, j=j: p["options"].__setitem__(
+                               j, v))
+
+
+def canonicalize_scene_refs(definition):
+    """Resolve every scene reference to a canonical scene id.
+
+    Order per reference: exact id (kept) → case-insensitive id →
+    unique display-name match → ambiguous name → unresolved.
+
+    Returns {"rewrites": [(label, old, new)], "ambiguous": [(label,
+    ref)], "missing": [(label, ref)]}. Only unambiguous refs are
+    rewritten — missing/ambiguous are reported for the caller to turn
+    into actionable validation or repair output."""
+    scenes = (definition or {}).get("scenes") or []
+    by_id, by_id_ci, by_name, ambiguous_names = _scene_lookup(scenes)
+    out = {"rewrites": [], "ambiguous": [], "missing": []}
+    for label, ref, setter in _scene_ref_slots(definition or {}):
+        if ref is None or ref in by_id:
+            continue
+        key = str(ref).lower()
+        if key in by_id_ci:
+            setter(by_id_ci[key])
+            out["rewrites"].append((label, ref, by_id_ci[key]))
+        elif key in by_name:
+            setter(by_name[key])
+            out["rewrites"].append((label, ref, by_name[key]))
+        elif key in ambiguous_names:
+            out["ambiguous"].append((label, ref))
+        else:
+            out["missing"].append((label, ref))
+    return out
 
 
 def _rewrite_asset_refs(definition, old_id, new_id):

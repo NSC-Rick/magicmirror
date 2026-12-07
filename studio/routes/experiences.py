@@ -13,6 +13,7 @@ from ..services.events import log_event
 from ..services.rehearsal import manager as rehearsal_manager
 from shared import constants as C
 from shared.experience_contract import validate_definition
+from shared.experience_package import canonicalize_scene_refs
 from shared.schemas import ok, err, require_fields
 
 bp = Blueprint("experiences", __name__)
@@ -395,6 +396,41 @@ def api_definition_get(exp_id):
     return jsonify(ok({"definition": exp.definition_dict,
                        "published": exp.published_dict,
                        "version": exp.version or 0}))
+
+
+@bp.route("/api/<exp_id>/repair-scene-refs", methods=["POST"])
+def api_repair_scene_refs(exp_id):
+    """Non-destructively repair scene transition references in the draft
+    definition: display-name and case-variant refs are rewritten to
+    canonical scene ids; unresolvable refs are reported untouched."""
+    exp = db.session.get(Experience, exp_id)
+    if not exp:
+        return jsonify(err(C.ERR_NOT_FOUND, "experience not found")), 404
+    d = exp.definition_dict
+    if not d.get("scenes"):
+        return jsonify(err(C.ERR_VALIDATION,
+                           "experience has no scene definition")), 400
+    cref = canonicalize_scene_refs(d)
+    if cref["rewrites"]:
+        exp.definition_dict = d
+        db.session.commit()
+        log_event("experience_updated",
+                  f"{exp.name}: {len(cref['rewrites'])} scene "
+                  f"reference(s) repaired",
+                  data={"experience_id": exp.id,
+                        "rewrites": cref["rewrites"]})
+    res = validate_definition(_compiled_definition(exp),
+                              resolve=_resolvers())
+    return jsonify(ok({
+        "changed": bool(cref["rewrites"]),
+        "rewrites": [{"where": w, "from": o, "to": n}
+                     for w, o, n in cref["rewrites"]],
+        "ambiguous": [{"where": w, "ref": r}
+                      for w, r in cref["ambiguous"]],
+        "missing": [{"where": w, "ref": r}
+                    for w, r in cref["missing"]],
+        "errors": res["errors"], "warnings": res["warnings"],
+        "experience": exp.to_dict()}))
 
 
 @bp.route("/api/<exp_id>/publish", methods=["POST"])
@@ -856,6 +892,10 @@ def api_package_import_confirm():
     if mode == "cancel":
         return jsonify(ok({"cancelled": True}))
     pkg, report = staged["pkg"], staged["report"]
+    if report["errors"] or not report["definition"]:
+        return jsonify(err(C.ERR_VALIDATION,
+                           "staged package failed validation — re-run "
+                           "import")), 400
     defn = report["definition"]
     exp_meta = pkg.get("experience") or {}
     unresolved = report["unresolved"]
