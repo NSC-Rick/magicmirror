@@ -38,6 +38,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   nothing is published. Sequence experiences keep the legacy path.
   Failed adapter results (`ok:false`) are surfaced as errors instead
   of being reported as success.
+- **Asset browser opens above the cue editor.** Both Experience Lab
+  dialogs shared `.modal-back` (`z-index:200`), so the picker's DOM
+  position under the cue modal left it unreachable — ONP authoring
+  blocked. `#assetModal` now carries `.nested` (`z-index:210`), the
+  host dialog is set `inert` while the picker is open (pointer/Tab
+  can't reach it), focus moves into the picker and restores to the
+  invoking control on close, Esc/backdrop-click cancels without
+  touching cue state, and all preview `<video>`/`<audio>` elements are
+  paused and cleared on close. Audited other Studio pages — only the
+  Lab nests modals.
 
 ## [0.7.2] — 2026-12-08
 
