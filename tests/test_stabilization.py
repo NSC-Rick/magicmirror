@@ -201,7 +201,7 @@ def test_black_plays_internal_surface(runtime_ctx):
     eng = runtime_ctx.media
     result = eng.black()
     assert result["black"] is True
-    assert result["surface"] == "black_frame"
+    assert result["surface"] in ("underlay", "black_frame")
     assert eng.tracker.internal is True
     assert eng.tracker.status == "stopped"
 
@@ -210,7 +210,7 @@ def test_black_endpoint_reports_surface(runtime_client):
     r = runtime_client.post("/api/v1/playback/black", headers=AUTH)
     d = r.get_json()["data"]
     assert d["black"] is True
-    assert d["surface"] == "black_frame"
+    assert d["surface"] in ("underlay", "black_frame")
     assert d["state"] == "DORMANT"
 
 
@@ -565,6 +565,7 @@ class _FakeVlcPlayer:
 
     def stop(self):
         self.stopped = True
+        self.stop_thread = threading.current_thread().name
 
     def set_fullscreen(self, flag):
         self.fullscreen.append(flag)
@@ -633,7 +634,15 @@ def _libvlc_backend(monkeypatch, display_cfg=None, display_size=None):
     backend = LibVlcBackend(_Cfg(), tracker, cfg,
                             display_size or {"w": 600, "h": 1024},
                             lambda *a: None)
+    backend._exec.wait_idle()       # drain init_player command
     return backend, tracker
+
+
+def _play(backend, *args, **kwargs):
+    """backend.play is async (executor thread) — wait for execution."""
+    h = backend.play(*args, **kwargs)
+    backend._exec.wait_idle()
+    return h
 
 
 def test_libvlc_backend_play_no_nameerror(monkeypatch, tmp_path):
@@ -642,7 +651,7 @@ def test_libvlc_backend_play_no_nameerror(monkeypatch, tmp_path):
     backend, tracker = _libvlc_backend(monkeypatch)
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"\x00")
-    handle = backend.play(clip, media_type="video")
+    handle = _play(backend, clip, media_type="video")
     assert handle is not None
     assert backend._player.played is True
 
@@ -652,7 +661,7 @@ def test_libvlc_image_gets_image_duration(monkeypatch, tmp_path):
     backend, _ = _libvlc_backend(monkeypatch)
     img = tmp_path / "still.png"
     img.write_bytes(b"\x00")
-    backend.play(img, media_type="image")
+    _play(backend, img, media_type="image")
     opts = backend._inst.medias[-1].options
     assert "image-duration=-1" in opts
 
@@ -662,7 +671,7 @@ def test_libvlc_video_no_image_duration(monkeypatch, tmp_path):
     backend, _ = _libvlc_backend(monkeypatch)
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video")
+    _play(backend, clip, media_type="video")
     opts = backend._inst.medias[-1].options
     assert not any(o.startswith("image-duration") for o in opts)
 
@@ -672,7 +681,7 @@ def test_libvlc_omitted_media_type_no_image_duration(monkeypatch, tmp_path):
     backend, _ = _libvlc_backend(monkeypatch)
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip)
+    _play(backend, clip)
     opts = backend._inst.medias[-1].options
     assert not any(o.startswith("image-duration") for o in opts)
 
@@ -681,14 +690,14 @@ def test_libvlc_loop_option(monkeypatch, tmp_path):
     backend, _ = _libvlc_backend(monkeypatch)
     clip = tmp_path / "idle.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip, loop=True, media_type="video")
+    _play(backend, clip, loop=True, media_type="video")
     opts = backend._inst.medias[-1].options
     assert "input-repeat=-1" in opts
 
 
 def test_libvlc_engine_startup_black(monkeypatch, tmp_path):
     """The actual crash path: MediaEngine.black() → _play_internal →
-    backend.play(loop=True, media_type='image'). Previously NameError."""
+    _play(backend, loop=True, media_type='image'). Previously NameError."""
     monkeypatch.setitem(sys.modules, "vlc", _fake_vlc_module())
     from runtime.media_engine import MediaEngine
     from runtime.config import Config as RuntimeConfig
@@ -698,12 +707,14 @@ def test_libvlc_engine_startup_black(monkeypatch, tmp_path):
         "media_dir": str(tmp_path / "m"),
         "log_file": str(tmp_path / "l" / "r.log"),
         "player": "libvlc", "state_timeouts": {},
-        "display": {"resolution": "600x1024"},
+        "display": {"resolution": "600x1024",
+                    "persistent_underlay": False},
     })
     eng = MediaEngine(cfg)
     assert eng.backend.name == "libvlc"
     result = eng.black()
     assert result["black"] is True
+    eng.backend._exec.wait_idle()
     opts = eng.backend._inst.medias[-1].options
     assert "image-duration=-1" in opts
     assert "input-repeat=-1" in opts  # internal surfaces loop
@@ -721,16 +732,19 @@ def test_libvlc_engine_return_to_black(monkeypatch, tmp_path):
         "media_dir": str(tmp_path / "m"),
         "log_file": str(tmp_path / "l" / "r.log"),
         "player": "libvlc", "state_timeouts": {},
-        "display": {"resolution": "600x1024"},
+        "display": {"resolution": "600x1024",
+                    "persistent_underlay": False},
     })
     eng = MediaEngine(cfg)
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"\x00")
     eng.play(clip, media_type="video")
+    eng.backend._exec.wait_idle()
     assert not any(o.startswith("image-duration")
                    for o in eng.backend._inst.medias[-1].options)
     result = eng.black()
     assert result["black"] is True
+    eng.backend._exec.wait_idle()
     assert "image-duration=-1" in eng.backend._inst.medias[-1].options
 
 
@@ -742,7 +756,7 @@ def test_libvlc_geometry_options_still_applied(monkeypatch, tmp_path):
                                   "scaling_mode": "fit"})
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video",
+    _play(backend, clip, media_type="video",
                  meta={"width": 720, "height": 1280})
     opts = backend._inst.medias[-1].options
     vf = [o for o in opts if o.startswith("video-filter=croppadd")]
@@ -874,7 +888,7 @@ def test_underlay_created_on_first_play(monkeypatch, tmp_path):
     backend.set_underlay_source(_black(tmp_path))
     clip = tmp_path / "c.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video")
+    _play(backend, clip, media_type="video")
     assert backend._u_player is not None
     assert backend._u_inst is not backend._inst       # isolated instance
     opts = backend._u_inst.medias[-1].options
@@ -895,7 +909,7 @@ def test_underlay_maps_before_content(monkeypatch, tmp_path):
     backend.ensure_underlay = lambda: (order.append("u"), orig())[1]
     clip = tmp_path / "c.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video")
+    _play(backend, clip, media_type="video")
     assert order == ["u"]
 
 
@@ -906,10 +920,10 @@ def test_underlay_persists_across_transitions(monkeypatch, tmp_path):
     backend.set_underlay_source(_black(tmp_path))
     clip = tmp_path / "c.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video")
+    _play(backend, clip, media_type="video")
     u = backend._u_player
-    backend.play(clip, media_type="video")
-    backend.play(tmp_path / ".black.png", loop=True, media_type="image")
+    _play(backend, clip, media_type="video")
+    _play(backend, tmp_path / ".black.png", loop=True, media_type="image")
     assert backend._u_player is u                    # same surface
     assert len(backend._u_inst.medias) == 1          # never re-created
 
@@ -921,12 +935,13 @@ def test_underlay_released_in_maintenance(monkeypatch, tmp_path):
     backend.set_underlay_source(_black(tmp_path))
     clip = tmp_path / "c.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video")
+    _play(backend, clip, media_type="video")
     u = backend._u_player
     backend.release()
+    backend._exec.wait_idle()
     assert u.released is True
     assert backend._u_player is None
-    backend.play(clip, media_type="video")           # rebuilt on resume
+    _play(backend, clip, media_type="video")           # rebuilt on resume
     assert backend._u_player is not None
 
 
@@ -936,7 +951,7 @@ def test_underlay_disabled_by_config(monkeypatch, tmp_path):
     backend.set_underlay_source(_black(tmp_path))
     clip = tmp_path / "c.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video")
+    _play(backend, clip, media_type="video")
     assert backend._u_player is None
 
 
@@ -948,11 +963,12 @@ def test_underlay_skipped_when_windowed(monkeypatch, tmp_path):
     backend.set_underlay_source(_black(tmp_path))
     clip = tmp_path / "c.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video")
+    _play(backend, clip, media_type="video")
     assert backend._u_player is None
     # Re-enabling fullscreen live must restore the underlay.
     backend._display_cfg["fullscreen"] = True
     backend.reapply_geometry()
+    backend._exec.wait_idle()
     assert backend._u_player is not None
 
 
@@ -971,6 +987,7 @@ def test_engine_startup_underlay(monkeypatch, tmp_path):
         "display": {"resolution": "600x1024"},
     })
     eng = MediaEngine(cfg)
+    eng.backend._exec.wait_idle()
     assert eng.backend._u_player is not None
     assert str(eng.backend._u_inst.medias[-1].path).endswith(".black.png")
 
@@ -989,12 +1006,15 @@ def test_underlay_live_toggle(monkeypatch, tmp_path):
         "display": {"resolution": "600x1024"},
     })
     eng = MediaEngine(cfg)
+    eng.backend._exec.wait_idle()
     assert eng.backend._u_player is not None
     problems, applied = eng.set_display_config({"persistent_underlay": False})
     assert not problems
     assert "persistent_underlay" in applied["applied_now"]
+    eng.backend._exec.wait_idle()
     assert eng.backend._u_player is None
     eng.set_display_config({"persistent_underlay": True})
+    eng.backend._exec.wait_idle()
     assert eng.backend._u_player is not None
 
 
@@ -1018,7 +1038,7 @@ def test_libvlc_offsets_attach_canvas_filter(monkeypatch, tmp_path):
         monkeypatch, display_cfg={"offset_y": 100})
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video",
+    _play(backend, clip, media_type="video",
                  meta={"width": 720, "height": 1280})
     vf = [o for o in backend._inst.medias[-1].options
           if o.startswith("video-filter=")]
@@ -1033,7 +1053,7 @@ def test_libvlc_offsets_skipped_when_dims_unknown(monkeypatch, tmp_path):
         monkeypatch, display_cfg={"offset_y": 50})
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video")
+    _play(backend, clip, media_type="video")
     assert backend._offsets_skipped
     assert not any(o.startswith("video-filter")
                    for o in backend._inst.medias[-1].options)
@@ -1049,7 +1069,7 @@ def test_libvlc_image_offset_uses_ihdr_dims(monkeypatch, tmp_path):
         monkeypatch, display_cfg={"offset_x": 40})
     img = tmp_path / "still.png"
     img.write_bytes(dmod.black_png_bytes(100, 200))
-    backend.play(img, media_type="image")
+    _play(backend, img, media_type="image")
     vf = [o for o in backend._inst.medias[-1].options
           if o.startswith("video-filter=")]
     assert vf, "expected a crop/pad filter for image offsets"
@@ -1060,7 +1080,7 @@ def test_last_geometry_reports_offset_diagnostics(monkeypatch, tmp_path):
         monkeypatch, display_cfg={"offset_y": 30})
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video",
+    _play(backend, clip, media_type="video",
                  meta={"width": 720, "height": 1280})
     backend._apply_geometry_now()
     g = backend.last_geometry
@@ -1087,13 +1107,13 @@ def test_bake_plan_produced_when_enabled(monkeypatch, tmp_path):
     backend._canvas_dir = tmp_path / ".canvas"
     clip = tmp_path / "c.mp4"; clip.write_bytes(b"\x00")
     meta = {"width": 720, "height": 1280}
-    media, plan = backend._media_with_options(
+    spec, plan = backend._media_spec(
         clip, False, meta, media_type="video")
     assert plan is not None and "skipped" not in plan
     assert plan["spec"]["canvas"] == [1080, 1920]
     assert plan["spec"]["y"] == 100
     assert plan["dst"].parent == tmp_path / ".canvas"
-    assert not any(o.startswith("video-filter") for o in media.options)
+    assert not any(o.startswith("video-filter") for o in spec["options"])
 
 
 def test_bake_plan_none_without_need(monkeypatch, tmp_path):
@@ -1103,10 +1123,10 @@ def test_bake_plan_none_without_need(monkeypatch, tmp_path):
         {"offset_y": 0, "offset_x": 0, "scale_percent": 100,
          "scaling_mode": "fit"})
     clip = tmp_path / "c.mp4"; clip.write_bytes(b"\x00")
-    media, plan = backend._media_with_options(
+    spec, plan = backend._media_spec(
         clip, False, {"width": 720, "height": 1280}, media_type="video")
     assert plan is None
-    assert not any(o.startswith("video-filter") for o in media.options)
+    assert not any(o.startswith("video-filter") for o in spec["options"])
 
 
 def test_bake_plan_skips_when_dims_unknown(monkeypatch, tmp_path):
@@ -1115,7 +1135,7 @@ def test_bake_plan_skips_when_dims_unknown(monkeypatch, tmp_path):
     monkeypatch.setattr("runtime.media_engine.dmod.ffprobe_dims",
                         lambda p: (0, 0))
     clip = tmp_path / "c.mp4"; clip.write_bytes(b"\x00")
-    media, plan = backend._media_with_options(clip, False, {},
+    spec, plan = backend._media_spec(clip, False, {},
                                               media_type="video")
     assert plan is None   # bake collapsed to honest skip diagnostic
     assert "dimensions unknown" in backend._offsets_skipped
@@ -1142,10 +1162,10 @@ def test_internal_frames_skip_positioning(monkeypatch, tmp_path):
     img = tmp_path / ".black.png"
     img.write_bytes(__import__("runtime.display", fromlist=["dmod"])
                     .black_png_bytes(64, 64))
-    media, plan = backend._media_with_options(img, True, {},
+    spec, plan = backend._media_spec(img, True, {},
                                               media_type="image")
     assert plan is None
-    assert not any(o.startswith("video-filter") for o in media.options)
+    assert not any(o.startswith("video-filter") for o in spec["options"])
 
 
 def test_bake_then_play_swaps_canvas(monkeypatch, tmp_path):
@@ -1166,7 +1186,7 @@ def test_bake_then_play_swaps_canvas(monkeypatch, tmp_path):
             return self.returncode
     monkeypatch.setattr("runtime.media_engine.subprocess.Popen", _Proc)
 
-    handle = backend.play(clip, media_type="video",
+    handle = _play(backend, clip, media_type="video",
                           meta={"width": 720, "height": 1280})
     for _ in range(100):          # let the bake thread run
         if backend._player.played and backend._baked:
@@ -1198,7 +1218,7 @@ def test_bake_failure_falls_back_to_original(monkeypatch, tmp_path):
             return self.returncode
     monkeypatch.setattr("runtime.media_engine.subprocess.Popen", _BadProc)
 
-    backend.play(clip, media_type="video",
+    _play(backend, clip, media_type="video",
                  meta={"width": 720, "height": 1280})
     for _ in range(100):
         if "bake failed" in str(backend._offsets_skipped or ""):
@@ -1215,10 +1235,10 @@ def test_filter_mode_still_attaches_video_filter(monkeypatch, tmp_path):
     backend, _ = _libvlc_backend(monkeypatch, display_cfg=cfg,
                                  display_size={"w": 1080, "h": 1920})
     clip = tmp_path / "c.mp4"; clip.write_bytes(b"\x00")
-    media, plan = backend._media_with_options(
+    spec, plan = backend._media_spec(
         clip, False, {"width": 720, "height": 1280}, media_type="video")
     assert plan is None
-    filt = [o for o in media.options if o.startswith("video-filter")]
+    filt = [o for o in spec["options"] if o.startswith("video-filter")]
     assert filt and "croppadd" in filt[0]
 
 
@@ -1312,27 +1332,30 @@ def _evt_types(backend):
     return ET
 
 
+SEAM_CFG = {"seamless_transitions": True}
+
+
 def test_swap_holds_outgoing_until_incoming_maps(monkeypatch, tmp_path):
     """play() must NOT stop the outgoing player — its window holds the
     last frame until the incoming player's first frame is up (vout)."""
-    backend, _ = _libvlc_backend(monkeypatch)
+    backend, _ = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
     ET = _evt_types(backend)
     c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
     c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
-    backend.play(c1, media_type="video")
+    _play(backend, c1, media_type="video")
     old = backend._player
-    backend.play(c2, media_type="video")
+    _play(backend, c2, media_type="video")
     new = backend._player
     assert new is not old, "second play must use the other player slot"
     assert old.stopped is False, \
         "outgoing player stopped before incoming first frame — black gap"
     # incoming vout maps → commit on the dispatcher thread: old released
     new.em.fire(ET.MediaPlayerVout)
-    for _ in range(200):
-        if backend._swap_pending is None:
-            break
-        time.sleep(0.01)
+    # the commit is queued to the executor — _swap_pending clears inline
+    # when the commit is submitted, so wait for the queue to drain
+    backend._exec.wait_idle()
     assert old.stopped is True
+    assert old.stop_thread == "media-vlc-executor"
     assert backend._swap_pending is None
 
 
@@ -1342,9 +1365,9 @@ def test_swap_timeout_releases_outgoing(monkeypatch, tmp_path):
     backend, _ = _libvlc_backend(monkeypatch)
     c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
     c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
-    backend.play(c1, media_type="video")
+    _play(backend, c1, media_type="video")
     old = backend._player
-    backend.play(c2, media_type="video")
+    _play(backend, c2, media_type="video")
     backend._swap_timeout()
     assert old.stopped is True
     assert backend._swap_pending is None
@@ -1354,13 +1377,13 @@ def test_stale_player_events_ignored(monkeypatch, tmp_path):
     """Events from the outgoing player slot must not corrupt the incoming
     clip's tracker — a late 'stopped' on the old player isn't the new
     clip stopping."""
-    backend, tracker = _libvlc_backend(monkeypatch)
+    backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
     ET = _evt_types(backend)
     c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
     c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
-    backend.play(c1, media_type="video")
+    _play(backend, c1, media_type="video")
     old = backend._player
-    backend.play(c2, media_type="video")
+    _play(backend, c2, media_type="video")
     tracker.status = "active"
     old.em.fire(ET.MediaPlayerStopped)      # stale slot event
     assert tracker.status == "active"       # untouched
@@ -1370,15 +1393,16 @@ def test_end_hold_pauses_and_completes(monkeypatch, tmp_path):
     """Within HOLD_EARLY_MS of EOF the player pauses (frame held on
     screen), the tracker reports COMPLETED, and 'ended' is delivered —
     a follow-up play() then swaps over the held frame with no gap."""
-    backend, tracker = _libvlc_backend(monkeypatch)
+    backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
     clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
     delivered = []
     backend._on_event = lambda n, s: delivered.append(n)
-    backend.play(clip, media_type="video")
+    _play(backend, clip, media_type="video")
     tracker.status = "active"
     tracker.duration_ms = 10000
     tracker.position_ms = 9700              # 300ms from end < 450ms
     backend._maybe_hold()
+    backend._exec.wait_idle()
     assert backend._player.paused == 1
     assert tracker.status == "completed"
     assert backend._holding is True
@@ -1386,14 +1410,15 @@ def test_end_hold_pauses_and_completes(monkeypatch, tmp_path):
 
 
 def test_end_hold_skipped_for_loop_and_short_clip(monkeypatch, tmp_path):
-    backend, tracker = _libvlc_backend(monkeypatch)
+    backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
     clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
-    backend.play(clip, loop=True, media_type="video")
+    _play(backend, clip, loop=True, media_type="video")
     tracker.status = "active"
     tracker.loop = True
     tracker.duration_ms = 10000
     tracker.position_ms = 9700
     backend._maybe_hold()
+    backend._exec.wait_idle()
     assert backend._player.paused is None   # looping — no hold
     assert backend._holding is False
 
@@ -1402,27 +1427,29 @@ def test_paused_event_doesnt_clobber_completed_during_hold(
         monkeypatch, tmp_path):
     """Our own hold-pause fires a 'paused' event — it must not flip the
     tracker back to paused."""
-    backend, tracker = _libvlc_backend(monkeypatch)
+    backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
     ET = _evt_types(backend)
     clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video")
+    _play(backend, clip, media_type="video")
     tracker.status = "active"
     tracker.duration_ms = 10000
     tracker.position_ms = 9700
     backend._maybe_hold()
+    backend._exec.wait_idle()
     backend._player.em.fire(ET.MediaPlayerPaused)
     assert tracker.status == "completed"
 
 
 def test_stop_releases_both_players(monkeypatch, tmp_path):
-    backend, _ = _libvlc_backend(monkeypatch)
+    backend, _ = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
     c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
     c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
-    backend.play(c1, media_type="video")
+    _play(backend, c1, media_type="video")
     p1 = backend._player
-    backend.play(c2, media_type="video")
+    _play(backend, c2, media_type="video")
     p2 = backend._player
     backend.stop()
+    backend._exec.wait_idle()
     assert p1.stopped and p2.stopped
     assert backend._swap_pending is None
 
@@ -1458,9 +1485,9 @@ def test_vout_event_does_not_stop_outgoing_inline(monkeypatch, tmp_path):
     ET = _evt_types(backend)
     c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
     c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
-    backend.play(c1, media_type="video")
+    _play(backend, c1, media_type="video")
     old = backend._player
-    backend.play(c2, media_type="video")
+    _play(backend, c2, media_type="video")
     new = backend._player
     new.em.fire(ET.MediaPlayerVout)
     # synchronous part is done — old player must still be running here
@@ -1478,7 +1505,7 @@ def test_tracker_position_never_calls_libvlc(monkeypatch, tmp_path):
     the status path: tracker_position serves the event-cached values."""
     backend, tracker = _libvlc_backend(monkeypatch)
     clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video")
+    _play(backend, clip, media_type="video")
 
     def hang(*a):
         threading.Event().wait()            # blocks forever
@@ -1496,7 +1523,7 @@ def test_tracker_position_never_calls_libvlc(monkeypatch, tmp_path):
 def test_status_polling_concurrent_with_handoffs(monkeypatch, tmp_path):
     """Rapid status polls during repeated dual-player swaps — the
     failure shape that accumulated 49 wedged HTTP threads on the Pi."""
-    backend, tracker = _libvlc_backend(monkeypatch)
+    backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
     clips = []
     for i in range(6):
         c = tmp_path / f"c{i}.mp4"; c.write_bytes(b"\x00"); clips.append(c)
@@ -1515,7 +1542,7 @@ def test_status_polling_concurrent_with_handoffs(monkeypatch, tmp_path):
     for t in threads:
         t.start()
     for c in clips:
-        backend.play(c, media_type="video")
+        _play(backend, c, media_type="video")
         backend._swap_timeout()
     stop.set()
     for t in threads:
@@ -1528,7 +1555,7 @@ def test_set_volume_queued_not_inline(monkeypatch, tmp_path):
     must queue it to the dispatcher, not call it on the caller thread."""
     backend, _ = _libvlc_backend(monkeypatch)
     clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
-    backend.play(clip, media_type="video")
+    _play(backend, clip, media_type="video")
     p = backend._player
     p.volume = None
     backend.set_volume(42)
@@ -1547,9 +1574,9 @@ def test_seamless_off_restores_legacy_play(monkeypatch, tmp_path):
         monkeypatch, display_cfg={"seamless_transitions": False})
     c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
     c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
-    backend.play(c1, media_type="video")
+    _play(backend, c1, media_type="video")
     old = backend._player
-    backend.play(c2, media_type="video")
+    _play(backend, c2, media_type="video")
     assert old.stopped is True               # immediate stop, no handoff
     assert backend._swap_pending is None
     # and the end-hold is disabled too
@@ -1557,5 +1584,111 @@ def test_seamless_off_restores_legacy_play(monkeypatch, tmp_path):
     tracker.duration_ms = 10000
     tracker.position_ms = 9700
     backend._maybe_hold()
-    assert backend._player.paused is None
+    backend._exec.wait_idle()
+    # no end-hold (paused != 1) — the 0 is the legacy stop's
+    # unpause-before-stop safety, not a hold
+    assert backend._player.paused in (None, 0)
     assert backend._holding is False
+
+
+# ---------------------------------------------------------------------------
+# v0.6.10 — executor containment: blocked native calls must not wedge callers
+# ---------------------------------------------------------------------------
+
+def test_blocked_stop_contained_by_executor(monkeypatch, tmp_path):
+    """The v0.6.9 physical wedge: a native stop() that never returns. The
+    executor owns the call — callers (director/API threads) must return
+    immediately, status stays cached-serving, and the watchdog reports
+    the stall instead of piling up blocked threads."""
+    backend, tracker = _libvlc_backend(
+        monkeypatch, display_cfg=SEAM_CFG)
+    backend._exec._stall_s = 0.4          # shrink the watchdog window
+    stalls = []
+    backend._on_event = (
+        lambda n, s: stalls.append(n) if n == "executor_stall" else None)
+    c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
+    _play(backend, c1, media_type="video")
+    old = backend._player
+    wedge = threading.Event()
+    old.stop = lambda: wedge.wait()       # native hang — can never return
+
+    # Second play queues a swap commit whose stop() wedges on the
+    # executor — this call itself must not block.
+    t0 = time.time()
+    _play(backend, c2, media_type="video")
+    backend._exec.wait_idle(timeout=0.01)   # drains what it can
+    new = backend._player
+    new.em.fire(_evt_types(backend).MediaPlayerVout)
+    t0 = time.time()
+    backend.stop()                          # control path stays responsive
+    assert time.time() - t0 < 0.5
+    # status surface is cached — never touches the wedged player
+    t0 = time.time()
+    backend.tracker_position()
+    assert time.time() - t0 < 0.5
+    # watchdog surfaces the stall honestly
+    deadline = time.time() + 3
+    while time.time() < deadline and "executor_stall" not in stalls:
+        time.sleep(0.05)
+    assert "executor_stall" in stalls
+    assert backend.executor_state()["in_flight"] in (
+        "swap_commit", "stop")
+    wedge.set()
+
+
+def test_blocked_set_media_contained_by_executor(monkeypatch, tmp_path):
+    """A wedged set_media (the v0.6.9 dump's other victim: HTTP thread in
+    libvlc_media_player_set_media) — play() itself must return fast, the
+    queue bounds further commands, and control calls stay sub-second."""
+    backend, _ = _libvlc_backend(monkeypatch)
+    backend._exec._stall_s = 60             # no watchdog wait in this test
+    clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
+    _play(backend, clip, media_type="video")
+    wedge = threading.Event()
+    for p in backend._players.values():
+        p.set_media = lambda m: wedge.wait()
+    t0 = time.time()
+    handle = backend.play(clip, media_type="video")
+    assert time.time() - t0 < 0.5          # submission only — non-blocking
+    t0 = time.time()
+    backend.stop()
+    backend.set_volume(50)
+    backend.reapply_geometry()
+    assert time.time() - t0 < 0.5          # all control paths bounded
+    # the wedged play is in-flight (or about to be after the control-
+    # priority stop jumps the queue) — poll for the executor to show it
+    deadline = time.time() + 2
+    while time.time() < deadline:
+        st = backend.executor_state()
+        if st["in_flight"] == "play" or (
+                st["in_flight"] is None and st["queue_depth"] == 0):
+            break
+        time.sleep(0.02)
+    wedge.set()
+    backend._exec.wait_idle()
+    assert backend._player.played is True  # unwedges and completes
+
+
+def test_executor_queue_full_rejects_honestly(monkeypatch, tmp_path):
+    """When the native path is wedged, submissions past the bound must
+    fail fast — never accumulate blocked callers like v0.6.9's 49
+    wedged HTTP threads."""
+    backend, _ = _libvlc_backend(monkeypatch)
+    backend._exec._stall_s = 60
+    clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
+    _play(backend, clip, media_type="video")
+    wedge = threading.Event()
+    for p in backend._players.values():
+        p.set_media = lambda m: wedge.wait()
+        p.stop = lambda: wedge.wait()
+    backend.play(clip, media_type="video")   # wedges the executor
+    time.sleep(0.2)
+    assert backend._exec._in_flight is not None
+    rejected = False
+    for _ in range(backend._exec._q.maxsize + 10):
+        if not backend._exec.submit("flood", lambda: None):
+            rejected = True
+            break
+    assert rejected                          # bounded queue rejects
+    wedge.set()

@@ -111,7 +111,8 @@ class RuntimeContext:
 
     def _on_player_event(self, name, snapshot):
         etype = {"playing": "playback_started", "ended": "playback_completed",
-                 "stopped": "playback_stopped", "error": "playback_failed"}.get(name)
+                 "stopped": "playback_stopped", "error": "playback_failed",
+                 "executor_stall": "media_executor_stall"}.get(name)
         if etype:
             self.events.log(etype, f"{name}: {snapshot.get('asset_name')}",
                             device_id=self.config.device_id,

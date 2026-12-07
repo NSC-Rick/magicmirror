@@ -200,6 +200,51 @@ on hardware**. Simulated paths are covered by automated tests
   → departure → recovery → `experience_completed`, cooldown set.
 - Reproduce any run from `/experiences/log?exec_id=…`.
 
+## v0.6.10 — Playback executor architecture (Pi 5)
+
+v0.6.9 removed libvlc from status paths but the event *dispatcher*
+still ran `old.stop()` inline (the swap commit) — it wedged on the
+paused held player, and request threads backed up behind the next
+`set_media`. v0.6.10 puts a single **`media-vlc-executor` thread** in
+exclusive ownership of every content-player libVLC call; request,
+director, dispatcher and timer threads only *submit* closures, so a
+wedged native call can never block them. A `media-vlc-watchdog` thread
+reports any command in-flight >8 s as a `media_executor_stall` event;
+`playback_status` exposes `executor.{queue_depth, in_flight, stalled}`.
+Stops unpause first (paused-input `stop()` is the libvlc hang).
+`black()` is idempotent — with the underlay it's a content `stop`, no
+black-png player churn.
+
+**Default playback = legacy (v0.6.7) single-player semantics** —
+`display.seamless_transitions` now defaults to `false`. Seamless is
+not validated until it passes the acceptance runs below.
+
+**Physical validation (owner: Rick)**:
+
+1. `git pull`, restart `magicmirror-runtime`.
+2. **Legacy gate — 20 consecutive ONP runs** (transitions OFF, the
+   default): awakening→greeting auto-advance, both
+   `playback_completed` events, monitor responsive every poll, no
+   frozen frames, Recovery returns to black. Capture
+   `kill -USR1 <pid>` stacks + `journalctl -u magicmirror-runtime -n 300`
+   on ANY stall before restarting.
+3. **Seamless gate — 50 consecutive runs**: Studio → Display →
+   Transitions → **Seamless dual-player** → Apply, then run ONP
+   repeatedly. No black flashes, no clipped dialogue (report any
+   truncated line — that would mean the early hold fires too soon),
+   monitor responsive, honest `media_executor_stall` events instead of
+   silent wedges if the native path stalls.
+4. Abort / E-STOP mid-clip during a stall attempt must still respond —
+   the control path never touches libvlc directly now.
+5. Verify `GET /playback/status` shows `executor.stalled: false` in
+   normal operation.
+
+**Deferred (documented, not shipped)**: a wedged native call cannot be
+cancelled from Python — the executor stays blocked and reports it.
+The real cure is process isolation (playback in a supervised
+subprocess the runtime can kill + respawn); deferred until the
+executor architecture proves out physically.
+
 ## v0.6.9 — Playback concurrency hardening (Pi 5)
 
 v0.6.8's seamless swap worked visually but physical polling wedged the

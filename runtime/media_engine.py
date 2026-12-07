@@ -17,8 +17,10 @@ Wayland WAYLAND_DISPLAY/XDG_RUNTIME_DIR) so the surface lands on the real
 monitor. Cursor hiding uses VLC's --mouse-hide-timeout.
 """
 
+import itertools
 import logging
 import os
+import queue
 import shutil
 import subprocess
 import threading
@@ -257,6 +259,94 @@ class PlayerBackend(ABC):
 # libvlc backend — persistent surface, full lifecycle
 # ---------------------------------------------------------------------------
 
+class _VlcExecutor:
+    """The ONLY thread allowed to make content-player libVLC calls
+    (v0.6.10). HTTP, director, timer and audio threads submit command
+    closures; a bounded priority queue keeps a wedged native call from
+    accumulating blocked request threads — submissions are rejected
+    honestly when the queue is full, and a watchdog reports stalls in
+    status instead of letting them pile up silently.
+
+    A blocked libvlc call CANNOT be cancelled from Python — the executor
+    wedges, the queue fills, callers get an immediate failure, and the
+    watchdog surfaces the stall. Process isolation is the only real
+    cure; it is documented as deferred (commissioning doc).
+    """
+
+    PRIO_CONTROL = 0     # stop/release/swap/abort-path preempt queued plays
+    PRIO_NORMAL = 1      # plays, volume, fullscreen, geometry
+
+    def __init__(self, maxsize=64, stall_s=8.0, on_stall=None):
+        self._q = queue.PriorityQueue(maxsize=maxsize)
+        self._seq = itertools.count()
+        self._in_flight = None           # (cmd_name, monotonic_ts)
+        self._stall_s = stall_s
+        self._on_stall = on_stall
+        self._stall_reported = False
+        threading.Thread(target=self._run, daemon=True,
+                         name="media-vlc-executor").start()
+        threading.Thread(target=self._watchdog, daemon=True,
+                         name="media-vlc-watchdog").start()
+
+    def submit(self, name, fn, priority=PRIO_NORMAL):
+        try:
+            self._q.put_nowait((priority, next(self._seq), name, fn))
+            return True
+        except queue.Full:
+            log.error("vlc executor queue full — rejected '%s'", name)
+            return False
+
+    def _run(self):
+        while True:
+            _pri, _seq, name, fn = self._q.get()
+            self._in_flight = (name, time.monotonic())
+            try:
+                fn()
+            except Exception as e:
+                log.warning("vlc executor: '%s' failed: %s", name, e)
+            finally:
+                self._in_flight = None
+                self._q.task_done()
+
+    def _watchdog(self):
+        while True:
+            f = self._in_flight
+            stalled = bool(
+                f and time.monotonic() - f[1] > self._stall_s)
+            if stalled and not self._stall_reported:
+                self._stall_reported = True
+                log.error("vlc executor STALLED in '%s' — a native libvlc "
+                          "call is not returning; playback control is "
+                          "degraded until it unwedges", f[0])
+                if self._on_stall:
+                    try:
+                        self._on_stall(f[0])
+                    except Exception:
+                        pass
+            elif not stalled:
+                self._stall_reported = False
+            time.sleep(1.0)
+
+    def state(self):
+        f = self._in_flight
+        return {"queue_depth": self._q.qsize(),
+                "in_flight": f[0] if f else None,
+                "in_flight_ms":
+                    round((time.monotonic() - f[1]) * 1000) if f else 0,
+                "stalled": bool(
+                    f and time.monotonic() - f[1] > self._stall_s)}
+
+    def wait_idle(self, timeout=5.0):
+        """Test helper — block until the queue drains. Never used on
+        request paths (bounded submissions only)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._q.empty() and self._in_flight is None:
+                return True
+            time.sleep(0.01)
+        return False
+
+
 class LibVlcBackend(PlayerBackend):
     name = "libvlc"
     supports_offsets = True
@@ -300,8 +390,7 @@ class LibVlcBackend(PlayerBackend):
         # the v0.6.7 physical freeze (Santa frame stuck, no
         # playback_completed, snapshot() HTTP timeout). Callbacks enqueue;
         # a dispatcher thread delivers them — libvlc threads never block.
-        import queue as _queue
-        self._evt_q = _queue.Queue()
+        self._evt_q = queue.Queue()
         self._evt_thread = threading.Thread(
             target=self._drain_events, daemon=True,
             name="media-engine-events")
@@ -321,16 +410,23 @@ class LibVlcBackend(PlayerBackend):
         self._swap_timer = None
         self._holding = False          # end-of-clip frame held for next play
         self._geom_pending_timer = False  # single-flight geometry apply
+        self._underlay_wanted = False
+        # THE executor — the only thread allowed to touch content players.
         for k, v in (config.display_env or {}).items():
             os.environ.setdefault(k, str(v))
-        self._player = self._ensure_player(0)
+        self._exec = _VlcExecutor(on_stall=self._on_executor_stall)
+        self._exec.submit("init_player", lambda: self._ensure_player(0))
+
+    def _on_executor_stall(self, cmd):
+        self._on_event("executor_stall",
+                       {"command": cmd, "backend": self.name})
 
     # -- player lifecycle ------------------------------------------------------
 
     def _ensure_player(self, idx=None):
-        """Create the media_player on demand. After release() (maintenance)
-        the player is gone and must be rebuilt — this also rebuilds its
-        video window on the display session."""
+        """EXECUTOR-SIDE: create the media_player on demand. After
+        release() (maintenance) the player is gone and must be rebuilt —
+        this also rebuilds its video window on the display session."""
         if idx is None:
             idx = self._active if self._active is not None else 0
         p = self._players.get(idx)
@@ -339,6 +435,8 @@ class LibVlcBackend(PlayerBackend):
         p = self._inst.media_player_new()
         p.audio_set_volume(self.volume)
         self._players[idx] = p
+        if idx == self._active:
+            self._player = p
         self._attach_events(p, idx)
         log.info("libvlc media_player created (slot %d)", idx)
         return p
@@ -384,13 +482,10 @@ class LibVlcBackend(PlayerBackend):
         if name in ("vout", "playing") and \
                 self._swap_pending is not None:
             # Incoming player's first frame is up — the handoff is done.
-            # The commit calls old.stop() — a BLOCKING libvlc call — so it
-            # is queued for the dispatcher thread; running it here (the
-            # libvlc event thread) would recreate the v0.6.7 deadlock.
-            try:
-                self._evt_q.put_nowait(("__swap__", {}))
-            except Exception:
-                pass
+            # The commit calls old.stop() — a native call that can wedge
+            # (the v0.6.9 executor stall) — so it goes to the executor
+            # queue; nothing native runs on this callback thread.
+            self._queue_swap_commit()
         if t.internal:
             # internal frames (black surface, test pattern): keep the
             # lifecycle clean AND reset view state so stale calibration
@@ -445,24 +540,6 @@ class LibVlcBackend(PlayerBackend):
         while True:
             name, snapshot = self._evt_q.get()
             try:
-                if name == "__swap__":
-                    self._swap_commit()
-                    continue
-                if name == "__volume__":
-                    for p in self._players.values():
-                        try:
-                            p.audio_set_volume(snapshot)
-                        except Exception:
-                            pass
-                    continue
-                if name == "__fullscreen__":
-                    p = self._player
-                    if p is not None:
-                        try:
-                            p.set_fullscreen(bool(snapshot))
-                        except Exception:
-                            pass
-                    continue
                 if name == "time":
                     self._maybe_hold()
                 self._on_event(name, snapshot)
@@ -470,11 +547,12 @@ class LibVlcBackend(PlayerBackend):
                 pass
 
     def _maybe_hold(self):
-        """End-of-clip frame hold — pauses the player just before EOF so
-        its vout keeps the final frame on screen. The director/engine then
+        """End-of-clip frame hold — queues a pause just before EOF so the
+        vout keeps the final frame on screen. The director/engine then
         have MEDIA_END_HOLD_S to issue the next play, which swaps a fresh
-        player in over the held frame: no black gap. set_pause is done
-        HERE (our dispatcher thread), never on the libvlc event thread."""
+        player in over the held frame: no black gap. set_pause is a native
+        call — it runs on the EXECUTOR thread (single owner), never on
+        the libvlc event thread or the dispatcher."""
         t = self._tracker
         if (self._holding or t.internal or t.loop
                 or not self._seamless()
@@ -484,45 +562,53 @@ class LibVlcBackend(PlayerBackend):
         remaining = t.duration_ms - t.position_ms
         if not (0 < remaining <= C.MEDIA_END_HOLD_EARLY_MS):
             return
-        p = self._player
-        if p is None:
-            return
-        self._holding = True          # set BEFORE the call — the 'paused'
-        try:                          # event it fires must see the flag
-            p.set_pause(1)
-        except Exception:
-            self._holding = False
-            return
-        t.status = C.PB_COMPLETED
-        self._finish()
-        log.info("holding final frame %dms before end "
-                 "(seamless transition window)", remaining)
-        # Deliver 'ended' through the normal path — the tracker already
-        # reads COMPLETED, so downstream semantics (cue completion,
-        # playback_completed event, deferred return-to-black) are
-        # identical to a natural end.
-        self._on_event("ended", t.snapshot())
+        slot = self._active
+        self._holding = True          # set BEFORE submission — the async
+        def _do():                    # 'paused' event must see the flag
+            p = self._players.get(slot)
+            if p is None:
+                self._holding = False
+                return
+            try:
+                p.set_pause(1)
+            except Exception:
+                self._holding = False
+                return
+            t.status = C.PB_COMPLETED
+            self._finish()
+            log.info("holding final frame %dms before end "
+                     "(seamless transition window)", remaining)
+            # 'ended' goes back through the event queue — the tracker
+            # already reads COMPLETED, so downstream semantics (cue
+            # completion, playback_completed, deferred black) are
+            # identical to a natural end.
+            try:
+                self._evt_q.put_nowait(("ended", t.snapshot()))
+            except Exception:
+                pass
+        self._exec.submit("hold", _do)
 
-    def _swap_commit(self):
-        """Incoming vout is up — release the outgoing player's window."""
+    def _queue_swap_commit(self):
+        """Incoming vout is up — queue the outgoing player's release on
+        the executor (old.stop() is a native call, and stopping a paused
+        input is exactly the wedge this executor contains)."""
         old = self._swap_pending
         self._swap_pending = None
         if self._swap_timer:
             self._swap_timer.cancel()
             self._swap_timer = None
         if old is not None:
-            try:
-                old.stop()
-            except Exception:
-                pass
-            log.info("seamless swap: outgoing player released")
+            self._exec.submit(
+                "swap_commit", lambda p=old: self._stop_player(p),
+                _VlcExecutor.PRIO_CONTROL)
+            log.info("seamless swap commit queued")
 
     def _swap_timeout(self):
         if self._swap_pending is not None:
             log.warning("incoming vout never mapped within %.1fs — "
                         "releasing outgoing player",
                         C.MEDIA_SWAP_TIMEOUT_S)
-        self._swap_commit()
+        self._queue_swap_commit()
 
     def _finish(self, error=None):
         h = self._handle
@@ -538,12 +624,13 @@ class LibVlcBackend(PlayerBackend):
 
     def _schedule_geometry(self, internal=False):
         self._geometry_pending = not internal
-        # Single-flight: geometry application does native vout calls that
-        # can block on a wedged input — never let pending timers pile up.
+        # Single-flight, executor-side: geometry application does native
+        # vout calls that can block — never on caller threads, never
+        # let pending applies pile up.
         if self._geom_pending_timer:
             return
         self._geom_pending_timer = True
-        threading.Timer(0, self._apply_geometry_guarded).start()
+        self._exec.submit("geometry", self._apply_geometry_guarded)
 
     def _apply_geometry_guarded(self):
         self._geom_pending_timer = False
@@ -631,10 +718,10 @@ class LibVlcBackend(PlayerBackend):
         log.info("geometry applied: %s", geom)
 
     def _seamless(self):
-        """v0.6.9 deployment fallback — display.seamless_transitions=False
-        restores the v0.6.7 single-player semantics (physically
-        validated) without a redeploy."""
-        return bool(self._display_cfg.get("seamless_transitions", True))
+        """Legacy (v0.6.7) semantics are the DEFAULT until seamless
+        transitions pass physical commissioning — an absent key means
+        legacy, not seamless."""
+        return bool(self._display_cfg.get("seamless_transitions", False))
 
     def reapply_geometry(self):
         """Called by MediaEngine when display config changes."""
@@ -644,14 +731,18 @@ class LibVlcBackend(PlayerBackend):
         # The player call goes through the dispatcher — set_fullscreen is
         # a native call that can block on a held/transitioning input.
         fs = bool(self._display_cfg.get("fullscreen", True))
-        try:
-            self._evt_q.put_nowait(("__fullscreen__", fs))
-        except Exception:
-            pass
-        if fs:
-            self.ensure_underlay()
-        else:
-            self.drop_underlay()
+        def _do():
+            p = self._player
+            if p is not None:
+                try:
+                    p.set_fullscreen(fs)
+                except Exception:
+                    pass
+            if fs:
+                self._ensure_underlay_now()
+            else:
+                self._drop_underlay_now()
+        self._exec.submit("fullscreen", _do)
 
     def reapply_offsets(self, position_ms):
         """Offsets live in media options (croppadd) — they can only change
@@ -679,10 +770,30 @@ class LibVlcBackend(PlayerBackend):
     def set_underlay_source(self, path):
         self._underlay_path = str(path) if path else None
 
+    @property
+    def supports_underlay_black(self):
+        """The persistent black underlay can serve as the dormant black
+        surface — stopping content exposes pure black without any
+        media cycle on the content players."""
+        return self._underlay_enabled and bool(self._underlay_path)
+
     def ensure_underlay(self):
-        if not self._underlay_enabled or self._u_player is not None:
-            return
-        if not self._underlay_path:
+        """Queue underlay creation — the actual libvlc calls run on the
+        executor thread. CONTROL priority so it orders ahead of the
+        content stop in black() transitions."""
+        self._underlay_wanted = True
+        self._exec.submit("ensure_underlay", self._ensure_underlay_now,
+                          _VlcExecutor.PRIO_CONTROL)
+
+    def drop_underlay(self):
+        self._underlay_wanted = False
+        self._exec.submit("drop_underlay", self._drop_underlay_now,
+                          _VlcExecutor.PRIO_CONTROL)
+
+    def _ensure_underlay_now(self):
+        """EXECUTOR-SIDE underlay creation."""
+        if (not self._underlay_wanted or not self._underlay_enabled
+                or self._u_player is not None or not self._underlay_path):
             return
         if not self._display_cfg.get("fullscreen", True):
             return  # windowed mode — a fullscreen underlay would cover it
@@ -705,7 +816,8 @@ class LibVlcBackend(PlayerBackend):
             log.warning("black underlay unavailable: %s", e)
             self._u_inst = self._u_player = None
 
-    def drop_underlay(self):
+    def _drop_underlay_now(self):
+        """EXECUTOR-SIDE underlay release."""
         p, self._u_player, self._u_inst = self._u_player, None, None
         if p is None:
             return
@@ -721,38 +833,42 @@ class LibVlcBackend(PlayerBackend):
 
     # -- surface --------------------------------------------------------------
 
-    def _media_with_options(self, path, loop, meta, start_ms=None,
-                            media_type=None, _skip_positioning=False):
-        media = self._inst.media_new(str(path))
+    def _media_spec(self, path, loop, meta, start_ms=None,
+                    media_type=None, _skip_positioning=False):
+        """Pure-python playback plan — computes media options + positioning
+        decisions with NO libvlc calls (safe on request/director threads).
+        The spec is executed later on the executor thread."""
+        options = []
         if loop:
-            media.add_option("input-repeat=-1")
+            options.append("input-repeat=-1")
         if media_type == "image":
             # VLC's image demuxer defaults to ~10s per image; -1 = hold.
-            media.add_option("image-duration=-1")
+            options.append("image-duration=-1")
         if start_ms:
-            media.add_option(f"start-time={max(0, start_ms) / 1000.0}")
+            options.append(f"start-time={max(0, start_ms) / 1000.0}")
+        spec = {"path": str(path), "options": options}
         cfg = self._display_cfg
         ox, oy = cfg.get("offset_x", 0), cfg.get("offset_y", 0)
         # Internal frames (black surface, test pattern) never carry
         # calibration — skip positioning work for them entirely.
         if self._tracker.internal or _skip_positioning:
-            return media, None
+            return spec, None
         if cfg.get("positioning_mode", "filter") == "bake":
             plan = canvas_bake_plan(cfg, self._display_size,
                                     self._canvas_dir, path, meta,
                                     media_type)
             if plan and "skipped" not in plan:
-                return media, plan
+                return spec, plan
             if plan:
                 self._offsets_skipped = (
                     f"{plan['skipped']} — offsets not applied")
                 log.warning("offsets (%s,%s) skipped: %s",
                             ox, oy, self._offsets_skipped)
-            return media, None
+            return spec, None
         need = (ox or oy or cfg.get("scale_percent", 100) != 100
                 or cfg.get("scaling_mode", "fit") != "fit")
         if not need:
-            return media, None
+            return spec, None
         vw, vh, src = self._source_dims(path, meta)
         if not (vw and vh):
             # Honest diagnostics: calibration requested but inapplicable.
@@ -760,7 +876,7 @@ class LibVlcBackend(PlayerBackend):
                 "video dimensions unknown — offsets not applied")
             log.warning("offsets (%s,%s) skipped: %s",
                         ox, oy, self._offsets_skipped)
-            return media, None
+            return spec, None
         self._offsets_skipped = None
         disp = self._display_size or {}
         mode = cfg.get("scaling_mode", "fit")
@@ -771,24 +887,24 @@ class LibVlcBackend(PlayerBackend):
             # crop+pad canvas in *video* px — the fullscreen
             # surface never moves; content is positioned inside
             # it. See display.canvas_geometry for the math.
-            media.add_option(f"video-filter={geom['filter']}")
+            options.append(f"video-filter={geom['filter']}")
             self._last_filter = geom["filter"]
             log.info("offsets via %s (src=%s rect=%s)",
                      geom["filter"], src, geom["content_rect"])
         else:
             log.info("offsets (%s,%s) resolve to identity — "
                      "content already fills the canvas", ox, oy)
-        return media, None
+        return spec, None
 
     def _source_dims(self, path, meta):
         return _source_dims(path, meta)
 
-    def _bake_then_play(self, handle, player, plan, loop, media_type,
+    def _bake_then_play(self, handle, slot, plan, loop, media_type,
                         start_ms):
-        """Bake the canvas file with ffmpeg, then swap it in for playback.
-        Async so play() doesn't block the API/scene thread on a transcode.
-        If this play was superseded (stop/new play), the handle is already
-        done and we abandon the bake result."""
+        """Bake the canvas file with ffmpeg, then queue playback on the
+        executor. Async so play() doesn't block the API/scene thread on
+        a transcode. If this play was superseded (stop/new play), the
+        handle is already done and we abandon the bake result."""
         try:
             self._canvas_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:
@@ -813,31 +929,44 @@ class LibVlcBackend(PlayerBackend):
                 self._bake_proc = None
         if self._handle is not handle or handle.done.is_set():
             return  # superseded while baking — drop the result
-        if self._player is None:
-            return  # released (maintenance) during bake
         if not ok:
             self._offsets_skipped = (
                 f"canvas bake failed: {err or 'unknown'} — "
                 "playing original unpositioned")
             log.warning(self._offsets_skipped)
-            media, _ = self._media_with_options(
+            spec, _ = self._media_spec(
                 plan["src"], loop, None, start_ms,
                 media_type=media_type, _skip_positioning=True)
-            player.set_media(media)
-            player.play()
+            self._exec.submit("play", lambda: self._exec_play(slot, spec))
             return
         self._baked = (plan["spec"]["canvas"][0],
                        plan["spec"]["canvas"][1])
         log.info("canvas baked -> %s rect=%s", dst, plan["content_rect"])
-        media = self._inst.media_new(str(dst))
+        options = []
         if loop:
-            media.add_option("input-repeat=-1")
+            options.append("input-repeat=-1")
         if media_type == "image":
-            media.add_option("image-duration=-1")
+            options.append("image-duration=-1")
         if start_ms:
-            media.add_option(f"start-time={max(0, start_ms) / 1000.0}")
-        player.set_media(media)
-        player.play()
+            options.append(f"start-time={max(0, start_ms) / 1000.0}")
+        spec = {"path": str(dst), "options": options}
+        self._exec.submit("play_baked",
+                          lambda: self._exec_play(slot, spec))
+
+    def _exec_play(self, slot, spec):
+        """EXECUTOR-SIDE: all native calls live here — media_new/options,
+        set_media, play, fullscreen. Never call from a request thread."""
+        p = self._ensure_player(slot)
+        media = self._inst.media_new(spec["path"])
+        for opt in spec["options"]:
+            media.add_option(opt)
+        p.set_media(media)
+        p.play()
+        if self._display_cfg.get("fullscreen", True):
+            try:
+                p.set_fullscreen(True)
+            except Exception:
+                pass
 
     def _kill_bake_proc(self):
         p = self._bake_proc
@@ -854,30 +983,34 @@ class LibVlcBackend(PlayerBackend):
 
     def play(self, path, loop=False, media_type=None, meta=None, start_ms=None):
         self.ensure_underlay()
+        self._kill_bake_proc()
+        self._cancel_swap_timer()
         if self._seamless():
-            old = self._player
-            nxt = 1 - (self._active or 0)
-            player = self._ensure_player(nxt)
-            self._kill_bake_proc()
-            self._cancel_swap_timer()
             # Seamless handoff: do NOT stop the outgoing player — its
             # window holds the last frame (or keeps playing) until the
-            # incoming player's first frame maps on top. _swap_commit
-            # releases it.
-            self._swap_pending = old
+            # incoming player's first frame maps on top. A previously
+            # pending outgoing player is dropped now — the newest window
+            # will cover it regardless.
+            prev = self._swap_pending
+            if prev is not None:
+                self._exec.submit(
+                    "stop_stale", lambda p=prev: self._stop_player(p),
+                    _VlcExecutor.PRIO_CONTROL)
+            self._swap_pending = self._player
             self._swap_timer = threading.Timer(
                 C.MEDIA_SWAP_TIMEOUT_S, self._swap_timeout)
             self._swap_timer.daemon = True
             self._swap_timer.start()
+            nxt = 1 - (self._active or 0)
         else:
-            # Legacy (v0.6.7): single player, stop then play — validated
-            # on the physical Pi, kept as the seamless-off fallback.
+            # Legacy (v0.6.7): single player, stop then play — the
+            # physically validated baseline. Queued ahead of the play.
             nxt = 0
-            player = self._ensure_player(0)
-            self.stop()
-            self._player = player
+            self._swap_pending = None
+            self._exec.submit("stop", self._stop_all_players,
+                              _VlcExecutor.PRIO_CONTROL)
         self._active = nxt
-        self._player = player
+        self._player = self._players.get(nxt)
         self._holding = False
         self._last_filter = None
         self._offsets_skipped = None
@@ -889,7 +1022,7 @@ class LibVlcBackend(PlayerBackend):
         t.position_ms = None
         t.duration_ms = None
         handle = PlaybackHandle()
-        media, bake = self._media_with_options(
+        spec, bake = self._media_spec(
             path, loop, meta, start_ms, media_type=media_type)
         self._handle = handle
         self._geometry_pending = True
@@ -898,30 +1031,39 @@ class LibVlcBackend(PlayerBackend):
             # Status stays 'starting' — Studio sees the delay honestly.
             threading.Thread(
                 target=self._bake_then_play,
-                args=(handle, player, bake, loop, media_type, start_ms),
+                args=(handle, nxt, bake, loop, media_type, start_ms),
                 daemon=True).start()
         else:
-            player.set_media(media)
-            player.play()
-        if self._display_cfg.get("fullscreen", True):
-            try:
-                player.set_fullscreen(True)
-            except Exception:
-                pass
+            self._exec.submit("play", lambda: self._exec_play(nxt, spec))
         handle._cancel = self.stop
-        log.info("play %s loop=%s", path, loop)
+        log.info("play queued %s loop=%s", path, loop)
         return handle
+
+    def _stop_player(self, p):
+        """Never stop a PAUSED input directly — libvlc 3.0 can wedge
+        inside media_player_stop waiting for the input thread to leave
+        the pause cond-wait (the v0.6.9 physical executor stall).
+        Unpause first, then stop."""
+        try:
+            p.set_pause(0)
+        except Exception:
+            pass
+        try:
+            p.stop()
+        except Exception:
+            pass
+
+    def _stop_all_players(self):
+        for p in list(self._players.values()):
+            self._stop_player(p)
 
     def stop(self):
         self._kill_bake_proc()
         self._cancel_swap_timer()
         self._swap_pending = None
         self._holding = False
-        for p in self._players.values():
-            try:
-                p.stop()
-            except Exception:
-                pass
+        self._exec.submit("stop", self._stop_all_players,
+                          _VlcExecutor.PRIO_CONTROL)
         if self._handle and not self._handle.done.is_set():
             self._handle.finish()
 
@@ -929,32 +1071,43 @@ class LibVlcBackend(PlayerBackend):
         """Release the video surface — destroys the media_player so its
         window closes and the desktop becomes accessible (maintenance).
         The underlay must go too or maintenance would still show black."""
-        self.drop_underlay()
-        self.stop()
-        for p in self._players.values():
-            try:
-                p.set_fullscreen(False)
-            except Exception:
-                pass
-            try:
-                p.release()
-            except Exception:
-                pass
-        self._players = {}
+        self._kill_bake_proc()
+        self._cancel_swap_timer()
+        self._swap_pending = None
+        self._holding = False
+        self._underlay_wanted = False
+
+        def _do():
+            self._drop_underlay_now()
+            for p in list(self._players.values()):
+                self._stop_player(p)
+                try:
+                    p.set_fullscreen(False)
+                except Exception:
+                    pass
+                try:
+                    p.release()
+                except Exception:
+                    pass
+            self._players = {}
+        self._exec.submit("release", _do, _VlcExecutor.PRIO_CONTROL)
         self._player = None
         self._active = 0
-        log.info("libvlc player released — surface dropped")
+        log.info("libvlc player release queued — surface dropping")
 
     def set_volume(self, level):
         super().set_volume(level)
-        # Native calls go through the dispatcher — audio_set_volume can
-        # block on the player's native lock (the v0.6.9 wedge: a held or
-        # transitioning input holds it), and HTTP/audio-pump threads must
-        # never wait on libvlc.
-        try:
-            self._evt_q.put_nowait(("__volume__", self.volume))
-        except Exception:
-            pass
+        v = self.volume
+        def _do():
+            for p in list(self._players.values()):
+                try:
+                    p.audio_set_volume(v)
+                except Exception:
+                    pass
+        self._exec.submit("volume", _do)
+
+    def executor_state(self):
+        return self._exec.state()
 
     def tracker_position(self):
         """CACHED position/duration from the event-driven tracker — never
@@ -1228,6 +1381,7 @@ class MediaEngine:
         self._end_black = False      # auto-return to black on clip end/error
         self._test_timer = None
         self._black_timer = None     # deferred black during a frame hold
+        self._black_shown = False    # dormant black already on surface
         self._ensure_black_frame()
         # Persistent black underlay below every content vout — the first
         # window mapped, before any playback can expose the desktop.
@@ -1447,6 +1601,7 @@ class MediaEngine:
             self._cancel_test()
             self._generation += 1
             self._surface_released = False
+            self._black_shown = False
             self._end_black = bool(end_black) and not loop
             t = self.tracker
             t.asset_id = asset_id
@@ -1487,6 +1642,7 @@ class MediaEngine:
         t = self.tracker
         t.internal = True
         self._end_black = False
+        self._black_shown = False     # caller sets True for black surfaces
         prev_status = t.status
         self.backend.play(path, loop=True, media_type="image")
         # Preserve terminal states — Studio must still observe 'completed'
@@ -1497,8 +1653,19 @@ class MediaEngine:
         t.position_ms = None
         t.duration_ms = None
 
+    def _black_via_underlay(self):
+        """The persistent black underlay already covers the whole surface
+        — stopping content exposes pure black. Cheaper and more robust
+        than decoding a black frame through the content player (and
+        idempotent — a stopped surface stays black)."""
+        return bool(
+            self.display_cfg.get("persistent_underlay", True)
+            and self.display_cfg.get("fullscreen", True)
+            and getattr(self.backend, "supports_underlay_black", False))
+
     def black(self, _gen=None):
-        """Dormant black — persistent surface holds a pure black frame."""
+        """Dormant black — idempotent: an already-black surface
+        acknowledges without another media cycle."""
         with self._play_lock:
             if _gen is not None and _gen != self._generation:
                 # Deferred black lost the race to a new play() — its
@@ -1510,8 +1677,26 @@ class MediaEngine:
             self._surface_released = False
             self.tracker.asset_id = None
             self.tracker.asset_name = None
+            if self._black_shown:
+                return {"black": True, "surface": "underlay",
+                        "idempotent": True}
+            if self._black_via_underlay():
+                t = self.tracker
+                t.internal = True
+                self._end_black = False
+                prev = t.status
+                self.backend.ensure_underlay()
+                self.backend.stop()
+                t.status = (prev if prev in (C.PB_COMPLETED, C.PB_FAILED)
+                            else C.PB_STOPPED)
+                t.position_ms = None
+                t.duration_ms = None
+                self._black_shown = True
+                log.info("black surface via persistent underlay")
+                return {"black": True, "surface": "underlay"}
             if self._ensure_black_frame():
                 self._play_internal(self.black_frame)
+                self._black_shown = True
                 log.info("black surface active")
                 return {"black": True, "surface": "black_frame"}
             # PNG unusable — still keep the surface up; VLC's window
@@ -1575,6 +1760,7 @@ class MediaEngine:
             self._cancel_test()
             self._current = None
             self._surface_released = True
+            self._black_shown = False
             self.backend.release()
             self.tracker.status = C.PB_STOPPED
             log.info("surface released (maintenance)")
@@ -1596,4 +1782,8 @@ class MediaEngine:
             self.tracker.position_ms = pos
         if dur and dur > 0:
             self.tracker.duration_ms = dur
-        return self.tracker.snapshot()
+        snap = self.tracker.snapshot()
+        es = getattr(self.backend, "executor_state", None)
+        if es:
+            snap["executor"] = es()
+        return snap

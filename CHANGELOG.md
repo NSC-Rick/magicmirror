@@ -5,6 +5,69 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.10] — 2026-12-07
+
+### Architecture — single executor owns all content-player libVLC ops
+
+Physical v0.6.9 failure: the event dispatcher wedged inside
+`libvlc_media_player_stop()` (the swap commit releasing the paused,
+held outgoing player — a known libvlc 3.0 hang), and an HTTP request
+thread backed up behind it in `libvlc_media_player_set_media()`.
+Symptom-level fixes cannot contain a native call that never returns —
+the wedge just moves to whichever thread calls libvlc. v0.6.10 makes
+native-call wedging a *contained* failure instead of a cascade:
+
+- **`_VlcExecutor`** (`media-vlc-executor` thread) is the only thread
+  allowed to touch content `media_player`s: create, `set_media`,
+  `play`, `stop`, `set_pause`, `release`, swap commits, volume,
+  fullscreen, geometry, underlay. Request threads, the director, the
+  event dispatcher, and timers only *submit* closures — they can never
+  block inside libvlc.
+- **Bounded `PriorityQueue` (64)** — `stop`/`release`/`swap_commit` are
+  CONTROL priority (preempt queued plays), plays/geometry/volume are
+  NORMAL. A full queue rejects honestly instead of accumulating blocked
+  callers (the v0.6.9 shape: 49 wedged HTTP threads).
+- **Independent watchdog** (`media-vlc-watchdog`) reports stalls >8 s
+  as `media_executor_stall` events + `executor.in_flight` in
+  `playback_status` — a wedged native call is visible, not silent.
+  Blocked native calls cannot be cancelled from Python; honest
+  rejection + stall reporting is the containment. Process isolation is
+  documented as the deferred real cure.
+- **Unpause-before-stop** — `player.stop()` on a paused input is the
+  libvlc hang that wedged the v0.6.9 dispatcher. Every stop path
+  (`_stop_player`) now `set_pause(0)` first.
+- **Playback planning split** — `_media_spec()` computes all media
+  options + positioning decisions in pure Python on the caller thread;
+  the executor only executes the spec. No native calls outside the
+  executor thread.
+- **Idempotent black** — `black()` on an already-black surface
+  acknowledges without another media cycle; with the persistent
+  underlay, black = stop content (underlay exposed), no black-png
+  player churn. `MediaEngine.black()`→`backend.stop()` now returns
+  immediately — the v0.6.9 `go_dormant`→`set_media` wedge cannot recur.
+- The libvlc→dispatcher event queue (v0.6.7) is unchanged: callbacks
+  still never block; the dispatcher only delivers events + submits
+  executor commands.
+
+### Changed — seamless defaults OFF pending commissioning
+
+- `display.seamless_transitions` now defaults to **false** — the
+  physically validated v0.6.7 single-player semantics are the baseline
+  until seamless passes the Pi 5 acceptance runs (Studio → Display →
+  Transitions to opt in). The dual-player/hold code path is preserved
+  and exercised by tests but no longer default-on.
+
+### Tests
+
+- 3 new containment tests: permanently blocked `stop()` and
+  `set_media()` leave request threads sub-second, status cached-serving,
+  watchdog reporting `media_executor_stall`, control paths bounded;
+  full-queue rejection is honest.
+- Updated for async execution: play/stop/geometry/underlay asserts
+  drain the executor; swap-commit asserts verify it runs on the
+  `media-vlc-executor` thread, never the libvlc callback thread.
+- Suite 471.
+
 ## [0.6.9] — 2026-12-06
 
 ### Fixed — status endpoints must never touch libvlc (physical wedge)
