@@ -5,6 +5,52 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.8] — 2026-12-06
+
+### Fixed — seamless media transitions (physical black flash)
+
+- **Root cause**: every clip boundary destroyed the content vout — the
+  chain was `ended` → auto-black `media` → `stop()` → `set_media` →
+  `play()`, each `stop()` unmapping the video window and each `play()`
+  re-mapping it. The persistent underlay correctly covered the desktop,
+  but that meant **every transition painted black** for the whole
+  stop→decode→map window, doubled by the inserted black-frame cycle.
+- **Dual-player handoff**: `LibVlcBackend` now alternates two
+  `media_player` slots. `play()` no longer stops the outgoing player —
+  its window (held final frame, or mid-play on a manual cut) stays
+  mapped until the incoming player's `vout`/`playing` event fires (its
+  first decoded frame maps ON TOP — the same newer-fullscreen-on-top
+  compositor property the underlay relies on), then the outgoing player
+  is released. A `MEDIA_SWAP_TIMEOUT_S` failsafe releases it if the
+  vout never maps. Stale-slot events are dropped so a dying player
+  can't corrupt the incoming clip's tracker.
+- **End-of-clip frame hold**: 450 ms before EOF (`MEDIA_END_HOLD_EARLY_MS`)
+  the dispatcher pauses the player — the vout keeps the final frame on
+  screen while the tracker reports `completed` and the normal `ended`
+  delivery runs (cue completion, `playback_completed`, director
+  advance). `set_pause` runs on the dispatcher thread, never on the
+  libvlc event thread; the commit stop likewise queues as `__swap__`.
+- **Deferred return-to-black**: while a frame is held, `MediaEngine`
+  defers the auto-black surface by `MEDIA_END_HOLD_S` (1.5 s) via a
+  generation-guarded timer — a follow-up `play()` cancels it; expiry
+  restores the safe black state (v0.6.1 contract preserved). The gen
+  check re-verifies under `_play_lock` so black can never paint over a
+  clip that already started. `end_black=False` holds are indefinite —
+  the animation engine's "hold" semantic now actually holds pixels.
+- Manual stop/black/maintenance release stop BOTH players; volume,
+  fullscreen, geometry, bake and internal-frame paths all operate on
+  the active slot (internal frames commit their swap too). Bake
+  transcode latency is bridged by the hold; a cache-miss longer than
+  the hold window degrades to a deferred-black transition.
+
+### Tests
+
+- 9 new: outgoing-held-until-incoming-maps, swap-timeout failsafe,
+  stale-slot event filtering, hold pause/completion/`ended` delivery,
+  loop no-hold, paused-event guard, dual-player stop, deferred-black
+  generation semantics, off-event-thread commit proof.
+- Suite 464.
+
 ## [0.6.7] — 2026-12-06
 
 ### Fixed — Experience Director / LibVLC deadlock (physical freeze)

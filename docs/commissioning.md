@@ -200,6 +200,37 @@ on hardware**. Simulated paths are covered by automated tests
   → departure → recovery → `experience_completed`, cooldown set.
 - Reproduce any run from `/experiences/log?exec_id=…`.
 
+## v0.6.8 — Seamless media transitions (Pi 5)
+
+v0.6.7 sequencing worked but every clip boundary flashed black: the
+content vout was destroyed and recreated per clip (`stop` →
+`set_media` → `play`), and the auto-black frame played between them —
+the underlay correctly hid the desktop, but black is what it shows.
+v0.6.8 keeps TWO media_players: the outgoing player holds its final
+frame (paused just before EOF) until the incoming player's first frame
+maps on top, then it's released. No window-less gap ⇒ no black flash.
+
+**Instrumentation in journald**: `holding final frame Nms before end`,
+`seamless swap: outgoing player released`, and the failsafe
+`incoming vout never mapped` — `journalctl -u magicmirror-runtime -f`
+shows the exact transition timing per clip.
+
+**Physical validation (owner: Rick)**:
+
+1. `git pull`, restart `magicmirror-runtime`.
+2. Run ONP: awakening → greeting → engagement — each boundary must cut
+   straight to the next clip's first frame, no black dip.
+3. Recovery scene still returns the surface to black; a lone clip
+   followed by nothing returns to black after ~1.5 s hold.
+4. Manual override mid-clip: new content cuts instantly over the old
+   (no black gap); abort/estop unchanged.
+5. Mixer still controls clip audio during and across transitions.
+6. Repeat the two-clip run ≥20× — consistent, no freeze, monitor stays
+   responsive; if anything looks wrong capture
+   `kill -USR1 $(pidof ...)` stacks + journalctl before restarting.
+7. Positioning: calibrated offsets/bake still apply — check
+   `backend_geometry` if a clip lands wrong.
+
 ## v0.6.7 — Experience Director deadlock fix (Pi 5)
 
 v0.6.6 fixed the self-abort but physical testing froze mid-experience:

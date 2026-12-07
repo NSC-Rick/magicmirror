@@ -460,6 +460,12 @@ PLAYBACK_STATUSES = [
     PB_COMPLETED, PB_STOPPED, PB_FAILED,
 ]
 
+# Seamless media transitions (v0.6.8) — dual-player handoff + frame hold.
+MEDIA_END_HOLD_EARLY_MS = 450    # pause this far before EOF to hold last frame
+MEDIA_END_HOLD_S = 1.5           # max wait for a follow-up play before black
+MEDIA_SWAP_TIMEOUT_S = 2.5       # failsafe: release outgoing player if the
+                                 # incoming vout never maps
+
 # ---------------------------------------------------------------------------
 # ESP32 coprocessor (simulated in v0.2)
 # ---------------------------------------------------------------------------
@@ -568,7 +574,7 @@ RENDERING_MODES = [
 APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
-VERSION = "0.6.7"
+VERSION = "0.6.8"
 
 
 # ---------------------------------------------------------------------------

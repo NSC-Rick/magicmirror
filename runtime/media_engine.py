@@ -306,45 +306,73 @@ class LibVlcBackend(PlayerBackend):
             target=self._drain_events, daemon=True,
             name="media-engine-events")
         self._evt_thread.start()
+        # Dual-player seamless transitions (v0.6.8): play() swaps between
+        # two player slots. The outgoing player keeps its vout (paused on
+        # the final frame via the end-hold, or mid-play on a manual cut)
+        # until the incoming player's first frame maps ON TOP — window
+        # stacking on the compositor puts the newer fullscreen window above
+        # (the same property the underlay relies on) — so no black/underlay
+        # exposure ever appears between clips.
+        self._players = {}             # slot -> media_player
+        self._active = 0               # slot receiving the next play's events
+        self._player = None            # ACTIVE player (compat: all single-
+                                       # player call sites use it)
+        self._swap_pending = None      # outgoing player awaiting handoff
+        self._swap_timer = None
+        self._holding = False          # end-of-clip frame held for next play
         for k, v in (config.display_env or {}).items():
             os.environ.setdefault(k, str(v))
-        self._ensure_player()
+        self._player = self._ensure_player(0)
 
     # -- player lifecycle ------------------------------------------------------
 
-    def _ensure_player(self):
+    def _ensure_player(self, idx=None):
         """Create the media_player on demand. After release() (maintenance)
         the player is gone and must be rebuilt — this also rebuilds its
         video window on the display session."""
-        if self._player is not None:
-            return self._player
-        self._player = self._inst.media_player_new()
-        self._player.audio_set_volume(self.volume)
-        self._attach_events()
-        log.info("libvlc media_player created")
-        return self._player
+        if idx is None:
+            idx = self._active if self._active is not None else 0
+        p = self._players.get(idx)
+        if p is not None:
+            return p
+        p = self._inst.media_player_new()
+        p.audio_set_volume(self.volume)
+        self._players[idx] = p
+        self._attach_events(p, idx)
+        log.info("libvlc media_player created (slot %d)", idx)
+        return p
 
     # -- libvlc event wiring -------------------------------------------------
 
-    def _attach_events(self):
-        em = self._player.event_manager()
+    def _attach_events(self, player, idx):
+        em = player.event_manager()
         vlc = self._vlc
         em.event_attach(vlc.EventType.MediaPlayerPlaying,
-                        lambda e: self._evt("playing"))
+                        lambda e, _i=idx: self._evt_for(_i, "playing"))
         em.event_attach(vlc.EventType.MediaPlayerPaused,
-                        lambda e: self._evt("paused"))
+                        lambda e, _i=idx: self._evt_for(_i, "paused"))
         em.event_attach(vlc.EventType.MediaPlayerStopped,
-                        lambda e: self._evt("stopped"))
+                        lambda e, _i=idx: self._evt_for(_i, "stopped"))
         em.event_attach(vlc.EventType.MediaPlayerEndReached,
-                        lambda e: self._evt("ended"))
+                        lambda e, _i=idx: self._evt_for(_i, "ended"))
         em.event_attach(vlc.EventType.MediaPlayerEncounteredError,
-                        lambda e: self._evt("error"))
+                        lambda e, _i=idx: self._evt_for(_i, "error"))
         em.event_attach(vlc.EventType.MediaPlayerLengthChanged,
-                        lambda e: self._evt("length", e.u.new_length))
+                        lambda e, _i=idx: self._evt_for(
+                            _i, "length", e.u.new_length))
         em.event_attach(vlc.EventType.MediaPlayerTimeChanged,
-                        lambda e: self._evt("time", e.u.new_time))
+                        lambda e, _i=idx: self._evt_for(
+                            _i, "time", e.u.new_time))
         em.event_attach(vlc.EventType.MediaPlayerVout,
-                        lambda e: self._evt("vout"))
+                        lambda e, _i=idx: self._evt_for(_i, "vout"))
+
+    def _evt_for(self, idx, name, value=None):
+        """Per-player callback entry — events from the OUTGOING player of a
+        swap (or any stale slot) are dropped so a dying player can't
+        corrupt the incoming clip's tracker state."""
+        if idx != self._active:
+            return
+        self._evt(name, value)
 
     def _evt(self, name, value=None):
         """libvlc event callback — runs on libvlc's own threads and must
@@ -352,6 +380,16 @@ class LibVlcBackend(PlayerBackend):
         fan-out (handle_event -> director._lock, end-black, logging) is
         queued for the dispatcher thread."""
         t = self._tracker
+        if name in ("vout", "playing") and \
+                self._swap_pending is not None:
+            # Incoming player's first frame is up — the handoff is done.
+            # The commit calls old.stop() — a BLOCKING libvlc call — so it
+            # is queued for the dispatcher thread; running it here (the
+            # libvlc event thread) would recreate the v0.6.7 deadlock.
+            try:
+                self._evt_q.put_nowait(("__swap__", {}))
+            except Exception:
+                pass
         if t.internal:
             # internal frames (black surface, test pattern): keep the
             # lifecycle clean AND reset view state so stale calibration
@@ -371,7 +409,10 @@ class LibVlcBackend(PlayerBackend):
             elif name == "vout":
                 self._schedule_geometry()
             elif name == "paused":
-                t.status = C.PB_PAUSED
+                if not self._holding:
+                    # an end-hold pause reports COMPLETED, not paused —
+                    # the frame freezes but the clip is logically done
+                    t.status = C.PB_PAUSED
             elif name == "stopped":
                 if t.status not in (C.PB_COMPLETED, C.PB_FAILED):
                     t.status = C.PB_STOPPED
@@ -403,9 +444,68 @@ class LibVlcBackend(PlayerBackend):
         while True:
             name, snapshot = self._evt_q.get()
             try:
+                if name == "__swap__":
+                    self._swap_commit()
+                    continue
+                if name == "time":
+                    self._maybe_hold()
                 self._on_event(name, snapshot)
             except Exception:
                 pass
+
+    def _maybe_hold(self):
+        """End-of-clip frame hold — pauses the player just before EOF so
+        its vout keeps the final frame on screen. The director/engine then
+        have MEDIA_END_HOLD_S to issue the next play, which swaps a fresh
+        player in over the held frame: no black gap. set_pause is done
+        HERE (our dispatcher thread), never on the libvlc event thread."""
+        t = self._tracker
+        if (self._holding or t.internal or t.loop
+                or t.status != C.PB_ACTIVE
+                or not t.duration_ms or t.position_ms is None):
+            return
+        remaining = t.duration_ms - t.position_ms
+        if not (0 < remaining <= C.MEDIA_END_HOLD_EARLY_MS):
+            return
+        p = self._player
+        if p is None:
+            return
+        self._holding = True          # set BEFORE the call — the 'paused'
+        try:                          # event it fires must see the flag
+            p.set_pause(1)
+        except Exception:
+            self._holding = False
+            return
+        t.status = C.PB_COMPLETED
+        self._finish()
+        log.info("holding final frame %dms before end "
+                 "(seamless transition window)", remaining)
+        # Deliver 'ended' through the normal path — the tracker already
+        # reads COMPLETED, so downstream semantics (cue completion,
+        # playback_completed event, deferred return-to-black) are
+        # identical to a natural end.
+        self._on_event("ended", t.snapshot())
+
+    def _swap_commit(self):
+        """Incoming vout is up — release the outgoing player's window."""
+        old = self._swap_pending
+        self._swap_pending = None
+        if self._swap_timer:
+            self._swap_timer.cancel()
+            self._swap_timer = None
+        if old is not None:
+            try:
+                old.stop()
+            except Exception:
+                pass
+            log.info("seamless swap: outgoing player released")
+
+    def _swap_timeout(self):
+        if self._swap_pending is not None:
+            log.warning("incoming vout never mapped within %.1fs — "
+                        "releasing outgoing player",
+                        C.MEDIA_SWAP_TIMEOUT_S)
+        self._swap_commit()
 
     def _finish(self, error=None):
         h = self._handle
@@ -647,7 +747,8 @@ class LibVlcBackend(PlayerBackend):
     def _source_dims(self, path, meta):
         return _source_dims(path, meta)
 
-    def _bake_then_play(self, handle, plan, loop, media_type, start_ms):
+    def _bake_then_play(self, handle, player, plan, loop, media_type,
+                        start_ms):
         """Bake the canvas file with ffmpeg, then swap it in for playback.
         Async so play() doesn't block the API/scene thread on a transcode.
         If this play was superseded (stop/new play), the handle is already
@@ -686,8 +787,8 @@ class LibVlcBackend(PlayerBackend):
             media, _ = self._media_with_options(
                 plan["src"], loop, None, start_ms,
                 media_type=media_type, _skip_positioning=True)
-            self._player.set_media(media)
-            self._player.play()
+            player.set_media(media)
+            player.play()
             return
         self._baked = (plan["spec"]["canvas"][0],
                        plan["spec"]["canvas"][1])
@@ -699,16 +800,44 @@ class LibVlcBackend(PlayerBackend):
             media.add_option("image-duration=-1")
         if start_ms:
             media.add_option(f"start-time={max(0, start_ms) / 1000.0}")
-        self._player.set_media(media)
-        self._player.play()
+        player.set_media(media)
+        player.play()
+
+    def _kill_bake_proc(self):
+        p = self._bake_proc
+        if p and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+
+    def _cancel_swap_timer(self):
+        if self._swap_timer:
+            self._swap_timer.cancel()
+            self._swap_timer = None
 
     def play(self, path, loop=False, media_type=None, meta=None, start_ms=None):
         self.ensure_underlay()
-        player = self._ensure_player()
-        self.stop()
+        old = self._player
+        nxt = 1 - (self._active or 0)
+        player = self._ensure_player(nxt)
+        self._kill_bake_proc()
+        self._cancel_swap_timer()
+        # Seamless handoff: do NOT stop the outgoing player — its window
+        # holds the last frame (or keeps playing) until the incoming
+        # player's first frame maps on top. _swap_commit releases it.
+        self._swap_pending = old
+        self._swap_timer = threading.Timer(
+            C.MEDIA_SWAP_TIMEOUT_S, self._swap_timeout)
+        self._swap_timer.daemon = True
+        self._swap_timer.start()
+        self._active = nxt
+        self._player = player
+        self._holding = False
         self._last_filter = None
         self._offsets_skipped = None
         self._baked = None
+        self._finish()                 # close the previous handle
         self._last_play = (str(path), loop, media_type, meta or {})
         t = self._tracker
         t.status = C.PB_STARTING
@@ -724,7 +853,7 @@ class LibVlcBackend(PlayerBackend):
             # Status stays 'starting' — Studio sees the delay honestly.
             threading.Thread(
                 target=self._bake_then_play,
-                args=(handle, bake, loop, media_type, start_ms),
+                args=(handle, player, bake, loop, media_type, start_ms),
                 daemon=True).start()
         else:
             player.set_media(media)
@@ -734,22 +863,20 @@ class LibVlcBackend(PlayerBackend):
                 player.set_fullscreen(True)
             except Exception:
                 pass
-        handle._cancel = player.stop
+        handle._cancel = self.stop
         log.info("play %s loop=%s", path, loop)
         return handle
 
     def stop(self):
-        p = self._bake_proc
-        if p and p.poll() is None:
+        self._kill_bake_proc()
+        self._cancel_swap_timer()
+        self._swap_pending = None
+        self._holding = False
+        for p in self._players.values():
             try:
-                p.terminate()
+                p.stop()
             except Exception:
                 pass
-        try:
-            if self._player is not None:
-                self._player.stop()
-        except Exception:
-            pass
         if self._handle and not self._handle.done.is_set():
             self._handle.finish()
 
@@ -759,26 +886,27 @@ class LibVlcBackend(PlayerBackend):
         The underlay must go too or maintenance would still show black."""
         self.drop_underlay()
         self.stop()
-        try:
-            if self._player is not None:
-                self._player.set_fullscreen(False)
-        except Exception:
-            pass
-        try:
-            if self._player is not None:
-                self._player.release()
-        except Exception:
-            pass
+        for p in self._players.values():
+            try:
+                p.set_fullscreen(False)
+            except Exception:
+                pass
+            try:
+                p.release()
+            except Exception:
+                pass
+        self._players = {}
         self._player = None
+        self._active = 0
         log.info("libvlc player released — surface dropped")
 
     def set_volume(self, level):
         super().set_volume(level)
-        try:
-            if self._player is not None:
-                self._player.audio_set_volume(self.volume)
-        except Exception:
-            pass
+        for p in self._players.values():
+            try:
+                p.audio_set_volume(self.volume)
+            except Exception:
+                pass
 
     def tracker_position(self):
         try:
@@ -1050,6 +1178,7 @@ class MediaEngine:
         self._generation = 0
         self._end_black = False      # auto-return to black on clip end/error
         self._test_timer = None
+        self._black_timer = None     # deferred black during a frame hold
         self._ensure_black_frame()
         # Persistent black underlay below every content vout — the first
         # window mapped, before any playback can expose the desktop.
@@ -1145,12 +1274,35 @@ class MediaEngine:
         # frame frozen or the desktop exposed. (Animation-driven clips set
         # _end_black=False; the animation engine owns those transitions.)
         if name in ("ended", "error") and self._end_black:
-            log.info("playback %s — returning to black surface", name)
-            # Off the libvlc event thread (reentrancy), but without the old
-            # 0.2s delay that widened the window-less gap at clip end.
-            threading.Thread(target=self.black, daemon=True).start()
+            if name == "ended" and getattr(self.backend, "_holding", False):
+                # v0.6.8: the backend is holding the clip's final frame
+                # fullscreen — defer the black surface briefly so a
+                # follow-up play() (scene transition) can swap over the
+                # held frame with zero black exposure. If none arrives,
+                # _deferred_black restores the safe state anyway.
+                self._defer_black()
+            else:
+                log.info("playback %s — returning to black surface", name)
+                # Off the libvlc event thread (reentrancy), but without the
+                # old 0.2s delay that widened the window-less gap.
+                threading.Thread(target=self.black, daemon=True).start()
         if self._on_event_cb:
             self._on_event_cb(name, snapshot)
+
+    def _defer_black(self):
+        gen = self._generation
+        self._black_timer = threading.Timer(
+            C.MEDIA_END_HOLD_S, self._deferred_black, args=(gen,))
+        self._black_timer.daemon = True
+        self._black_timer.start()
+        log.info("final frame held — black deferred %.1fs",
+                 C.MEDIA_END_HOLD_S)
+
+    def _deferred_black(self, generation):
+        if generation != self._generation:
+            return   # a new play arrived — the swap took over seamlessly
+        log.info("no follow-up playback — restoring black surface")
+        self.black(_gen=generation)
 
     # -- display configuration ---------------------------------------------------
 
@@ -1291,9 +1443,14 @@ class MediaEngine:
         t.position_ms = None
         t.duration_ms = None
 
-    def black(self):
+    def black(self, _gen=None):
         """Dormant black — persistent surface holds a pure black frame."""
         with self._play_lock:
+            if _gen is not None and _gen != self._generation:
+                # Deferred black lost the race to a new play() — its
+                # generation bumped while we waited on _play_lock; never
+                # paint black over a clip that already started.
+                return {"black": False, "superseded": True}
             self._cancel_test()
             self._current = None
             self._surface_released = False
@@ -1354,6 +1511,9 @@ class MediaEngine:
         if self._test_timer:
             self._test_timer.cancel()
             self._test_timer = None
+        if self._black_timer:
+            self._black_timer.cancel()
+            self._black_timer = None
 
     def release_surface(self):
         """Maintenance mode — drop the video surface so the desktop shows."""
