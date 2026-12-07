@@ -315,10 +315,24 @@ def api_deploy(exp_id):
     if sel_err:
         code, msg = sel_err
         return jsonify(err(code, msg)),             404 if code == "not_found" else 422
+    ad = get_adapter(device)
     try:
-        result = get_adapter(device).deploy_experience(exp.to_dict())
+        if (exp.kind or "sequence") == "directed":
+            # directed exps deploy the published compiled definition —
+            # never the editable draft (drafts may be invalid).
+            if not exp.published_dict.get("scenes"):
+                return jsonify(err(
+                    C.ERR_VALIDATION,
+                    "no published definition — publish first")), 400
+            result = ad.deploy_definition(exp.published_dict)
+        else:
+            result = ad.deploy_experience(exp.to_dict())
     except DeviceError as e:
         return jsonify(err(e.code, str(e))), 502
+    if isinstance(result, dict) and result.get("ok") is False:
+        e2 = result.get("error") or {}
+        return jsonify(err(e2.get("code", "deploy_failed"),
+                           e2.get("message", "deploy failed"))), 400
     log_event("experience_executed", f"experience {exp.name} deployed",
               device_id=device.id, data={"experience_id": exp.id})
     return jsonify(ok({"deployed": exp.id, "runtime": result.get("data", {})}))
@@ -337,11 +351,29 @@ def api_execute(exp_id):
     if sel_err:
         code, msg = sel_err
         return jsonify(err(code, msg)),             404 if code == "not_found" else 422
+    ad = get_adapter(device)
     try:
-        result = get_adapter(device).execute_experience(
-            experience_id=exp.id, experience=exp.to_dict())
+        if (exp.kind or "sequence") == "directed":
+            # directed exps execute the deployed published definition via
+            # the director — the draft is never pushed to the runtime.
+            if not exp.published_dict.get("scenes"):
+                return jsonify(err(
+                    C.ERR_VALIDATION,
+                    "no published definition — publish first")), 400
+            try:
+                ad.deploy_definition(exp.published_dict)
+            except DeviceError:
+                pass                    # already deployed/active
+            result = ad.director_start(experience_id=exp.id)
+        else:
+            result = ad.execute_experience(
+                experience_id=exp.id, experience=exp.to_dict())
     except DeviceError as e:
         return jsonify(err(e.code, str(e))), 502
+    if isinstance(result, dict) and result.get("ok") is False:
+        e2 = result.get("error") or {}
+        return jsonify(err(e2.get("code", "execute_failed"),
+                           e2.get("message", "execute failed"))), 400
     log_event("experience_executed", f"experience {exp.name} executed",
               device_id=device.id, data={"experience_id": exp.id})
     return jsonify(ok({"executed": exp.id, "runtime": result.get("data", {})}))
@@ -367,7 +399,13 @@ def api_stop():
 
 @bp.route("/api/<exp_id>/definition", methods=["PUT"])
 def api_definition_put(exp_id):
-    """Replace the draft directed definition (entry/activation/scenes)."""
+    """Replace the draft directed definition (entry/activation/scenes).
+
+    Canonicalizes unambiguous scene references (display names / case
+    variants → canonical ids) before storing — the same resolution the
+    package importer applies. Ambiguous/unresolvable refs are kept
+    verbatim and reported by validation: drafts may be invalid, but
+    only the publish gate promotes them."""
     exp = db.session.get(Experience, exp_id)
     if not exp:
         return jsonify(err(C.ERR_NOT_FOUND, "experience not found")), 404
@@ -376,6 +414,7 @@ def api_definition_put(exp_id):
     if not isinstance(d, dict) or "scenes" not in d:
         return jsonify(err(C.ERR_VALIDATION,
                            "definition.scenes required")), 400
+    cref = canonicalize_scene_refs(d)
     exp.kind = "directed"
     if exp.status != "published":
         exp.status = "draft"
@@ -384,6 +423,11 @@ def api_definition_put(exp_id):
     res = validate_definition(_compiled_definition(exp),
                               resolve=_resolvers())
     return jsonify(ok({"experience": exp.to_dict(),
+                       "canonicalized": [
+                           {"where": w, "from": o, "to": n}
+                           for w, o, n in cref["rewrites"]],
+                       "ambiguous": [{"where": w, "ref": r}
+                                     for w, r in cref["ambiguous"]],
                        "errors": res["errors"],
                        "warnings": res["warnings"]}))
 

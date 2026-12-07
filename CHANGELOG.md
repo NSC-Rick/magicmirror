@@ -25,6 +25,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and re-validates.
 - **Import confirm defense:** rejects a staged preview whose analysis
   carried errors or produced no definition.
+- **`PUT /api/<id>/definition` now canonicalizes** scene refs before
+  storing (same resolution as import — `canonicalized`/`ambiguous` in
+  the response) — the write path that could persist name refs is
+  closed at source. Validation still runs and reports, and invalid
+  drafts remain editable-but-unpublishable.
+- **Draft/publish boundary hardened.** `POST /api/<id>/deploy` and
+  `/execute` for directed experiences no longer push the draft: deploy
+  sends the **published** compiled definition via
+  `/experiences/definition` (validated again in `director.deploy`),
+  execute deploys-if-needed + `director_start`s it; both refuse when
+  nothing is published. Sequence experiences keep the legacy path.
+  Failed adapter results (`ok:false`) are surfaced as errors instead
+  of being reported as success.
 
 ## [0.7.2] — 2026-12-08
 

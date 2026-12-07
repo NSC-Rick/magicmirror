@@ -407,10 +407,22 @@ def test_import_stores_canonical_ids(client):
     assert not v["data"]["errors"], v["data"]["errors"]
 
 
+def _put_raw_def(client, eid, defn):
+    """Write a definition directly to the model — bypasses PUT
+    canonicalization, simulating legacy-persisted broken refs."""
+    from studio.extensions import db as _db
+    from studio.models import Experience
+    with client.application.app_context():
+        exp = _db.session.get(Experience, eid)
+        exp.definition_dict = defn
+        _db.session.commit()
+
+
 def test_repair_fixes_stored_definition(client):
-    """A defn persisted with name refs (e.g. via definition PUT — the
-    authoring surface stores then validates) is repaired in place."""
-    eid = _mk_exp(client, name="Broken Refs", defn=_name_ref_defn())
+    """A defn persisted with name refs (pre-canonicalization store) is
+    repaired in place."""
+    eid = _mk_exp(client, name="Broken Refs", defn=GOOD_DEF)
+    _put_raw_def(client, eid, _name_ref_defn())
     # stored verbatim — Designer validation reports the defects
     v = client.get(f"/experiences/api/{eid}/validate").get_json()
     assert any("missing scene 'Manifestation'" in e
@@ -432,7 +444,8 @@ def test_repair_non_destructive_on_unresolvable(client):
             "scenes": [{"id": "a", "name": "A",
                         "completion": "all_cues_done", "next": "Ghost",
                         "cues": [{"id": "x", "type": "media.black"}]}]}
-    eid = _mk_exp(client, name="Still Broken", defn=defn)
+    eid = _mk_exp(client, name="Still Broken", defn=GOOD_DEF)
+    _put_raw_def(client, eid, defn)
     r = client.post(f"/experiences/api/{eid}/repair-scene-refs")
     body = r.get_json()["data"]
     assert r.status_code == 200
@@ -447,7 +460,8 @@ def test_repair_non_destructive_on_unresolvable(client):
 def test_repaired_experience_rehearses(client):
     """Repaired defn passes simulated rehearsal (entry scene real,
     transitions fire)."""
-    eid = _mk_exp(client, name="Rehearse Me", defn=_name_ref_defn())
+    eid = _mk_exp(client, name="Rehearse Me", defn=GOOD_DEF)
+    _put_raw_def(client, eid, _name_ref_defn())
     client.post(f"/experiences/api/{eid}/repair-scene-refs")
     r = client.post("/experiences/api/rehearse",
                     json={"experience_id": eid})
@@ -479,3 +493,105 @@ def test_export_reimport_canonical_roundtrip(client):
     s = got["data"]["definition"]["scenes"][0]
     assert s["next"] == "manifestation"
     assert s["timeout_behavior"] == "scene:manifestation"
+
+
+# ---------------------------------------------------------------------------
+# draft/publish boundary — invalid drafts never reach published or runtime
+# ---------------------------------------------------------------------------
+
+GOOD_DEF = {
+    "entry_scene": "s1",
+    "scenes": [
+        {"id": "s1", "stage": "engagement", "completion": "all_cues_done",
+         "cues": [{"id": "c1", "type": "media.black"}]},
+    ],
+}
+
+BROKEN_REF_DEF = {
+    "entry_scene": "s1",
+    "scenes": [{"id": "s1", "completion": "all_cues_done",
+                "next": "Ghost",
+                "cues": [{"id": "x", "type": "media.black"}]}],
+}
+
+
+def _publish(client, eid):
+    return client.post(f"/experiences/api/{eid}/publish")
+
+
+def test_definition_put_canonicalizes(client):
+    """PUT now resolves unambiguous name refs before storing — the
+    vector that persisted 'Manifestation' refs is closed at source."""
+    eid = _mk_exp(client, name="PUT canon", defn=False)
+    r = client.put(f"/experiences/api/{eid}/definition",
+                   json={"definition": _name_ref_defn()})
+    body = r.get_json()["data"]
+    assert r.status_code == 200
+    assert body["canonicalized"], "expected rewrites reported"
+    d = client.get(f"/experiences/api/{eid}/definition").get_json()
+    s = d["data"]["definition"]["scenes"][0]
+    assert s["next"] == "manifestation"
+    assert not body["errors"]
+
+
+def test_broken_draft_never_clobbers_published(client):
+    """An invalid draft may persist for authoring, but publish is
+    blocked and the last-good published definition is untouched."""
+    eid = _mk_exp(client, name="Boundary", defn=GOOD_DEF)
+    r = _publish(client, eid)
+    assert r.status_code == 200, r.get_json()
+    published_before = client.get(
+        f"/experiences/api/{eid}/definition").get_json()["data"]
+    pub_def = published_before["published"]
+    assert pub_def["scenes"][0]["id"] == "s1"
+
+    # corrupt the draft with an unresolvable ref
+    client.put(f"/experiences/api/{eid}/definition",
+               json={"definition": BROKEN_REF_DEF})
+    v = client.get(f"/experiences/api/{eid}/validate").get_json()
+    assert any("missing scene 'Ghost'" in e
+               for e in v["data"]["errors"])
+
+    # publish refuses; published definition is byte-identical
+    r = _publish(client, eid)
+    assert r.status_code == 400
+    after = client.get(
+        f"/experiences/api/{eid}/definition").get_json()["data"]
+    assert after["published"] == pub_def
+    assert after["definition"]["scenes"][0]["next"] == "Ghost"  # draft kept
+
+
+def test_directed_deploy_sends_published_not_draft(client):
+    """api_deploy for a directed exp pushes the published compiled
+    definition — an invalid draft never leaves Studio."""
+    eid = _mk_exp(client, name="Deploy Boundary", defn=GOOD_DEF)
+    assert _publish(client, eid).status_code == 200
+    client.put(f"/experiences/api/{eid}/definition",
+               json={"definition": BROKEN_REF_DEF})
+    r = client.post(f"/experiences/api/{eid}/deploy")
+    assert r.status_code == 200, r.get_json()   # published defn deploys
+    # the sim runtime's director holds the *published* defn —
+    # it entered _defs (only reachable via validated deploy)
+    st = client.get("/experiences/api/monitor").get_json()["data"]
+    deployed = st["director"]["deployed"]
+    assert eid in deployed
+
+
+def test_unpublished_directed_deploy_execute_refused(client):
+    eid = _mk_exp(client, name="No Publish", defn=GOOD_DEF)
+    r = client.post(f"/experiences/api/{eid}/deploy")
+    assert r.status_code == 400
+    assert "publish first" in r.get_json()["error"]["message"]
+    r = client.post(f"/experiences/api/{eid}/execute")
+    assert r.status_code == 400
+    assert "publish first" in r.get_json()["error"]["message"]
+
+
+def test_put_canonicalized_draft_publishes(client):
+    """PUT-canonicalized drafts are publishable — the whole
+    name-ref → canonical-id → publish path closes the loop."""
+    eid = _mk_exp(client, name="Canon Publish", defn=False)
+    client.put(f"/experiences/api/{eid}/definition",
+               json={"definition": _name_ref_defn()})
+    r = _publish(client, eid)
+    assert r.status_code == 200, r.get_json()
