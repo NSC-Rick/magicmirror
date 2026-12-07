@@ -5,13 +5,17 @@ Deterministic: engines run with auto_tick=False and an injected clock;
 the SimulatedMicProvider.feed() primitive drives frames synchronously.
 """
 
+import time
 import types
+from types import SimpleNamespace
+
 import pytest
 
 from runtime.interaction import (InteractionEngine, SimulatedMicProvider,
                                  ArecordMicProvider, make_provider,
                                  validate_interaction_config,
                                  INTERACTION_DEFAULTS)
+from runtime.interaction.providers import arecord_devices
 
 
 def _mk(cfg=None, playback=None, auto=False):
@@ -233,7 +237,9 @@ def test_arecord_devices_parsing(monkeypatch):
                         types.SimpleNamespace(stdout=out))
     from runtime.interaction.providers import arecord_devices
     devs = arecord_devices()
-    assert devs == [{"id": "hw:2,0", "name": "HD Pro Webcam C920"}]
+    assert devs == [{"id": "plughw:CARD=C920,DEV=0", "hw_id": "hw:2,0",
+                     "card_name": "C920",
+                     "name": "HD Pro Webcam C920"}]
 
 
 def test_rms_dbfs():
@@ -324,3 +330,117 @@ def test_contract_accepts_interaction_cues():
               "interaction.error"):
         assert e in EVENT_TYPES
     assert RESOURCE_BY_CUE["interaction.await"] == "microphone"
+
+
+# ---------------------------------------------------------------------
+# v0.7.2 — live commissioning defects & instrumentation
+# ---------------------------------------------------------------------
+
+class TestCommissioningV072:
+    def test_margin_mapping_sensitivity(self):
+        """Commissioned geometry: ambient -41.5, TV -34, speech -29.
+        60% must catch speech (-32.3 threshold) and reject TV."""
+        p = SimulatedMicProvider({"sensitivity": 60,
+                                  "ambient_dbfs": -41.5})
+        assert p.derived_margin_db() == pytest.approx(9.2, abs=0.01)
+        assert p.threshold_dbfs() == pytest.approx(-32.3, abs=0.01)
+        assert p._is_speaking(-29.0) is True     # guest speech
+        assert p._is_speaking(-34.0) is False    # TV background
+
+    def test_higher_sensitivity_lower_margin(self):
+        p = SimulatedMicProvider({})
+        p.sensitivity = 20
+        m_low = p.derived_margin_db()
+        p.sensitivity = 90
+        m_high = p.derived_margin_db()
+        assert m_low > m_high
+        assert SimulatedMicProvider(
+            {"sensitivity": 100}).derived_margin_db() == pytest.approx(2.0)
+
+    def test_margin_db_explicit_override(self):
+        p = SimulatedMicProvider({"sensitivity": 60,
+                                  "ambient_dbfs": -41.5,
+                                  "margin_db": 4.0})
+        st = p.status()
+        assert p.threshold_dbfs() == pytest.approx(-37.5)
+        assert st["margin_db"] == pytest.approx(4.0)
+        assert st["margin_source"] == "explicit"
+
+    def test_update_config_margin_db_and_readback(self):
+        events = []
+        e, events, _t = _mk({"sensitivity": 60, "ambient_dbfs": -41.5})
+        r = e.update_config({"margin_db": 11.0})
+        assert e.provider.margin_db == pytest.approx(11.0)
+        assert r["readback"]["threshold_dbfs"] == pytest.approx(-30.5)
+        assert r["readback"]["margin_db"] == pytest.approx(11.0)
+        # clearing the override restores sensitivity-derived margin
+        r2 = e.update_config({"margin_db": None})
+        assert e.provider.margin_db is None
+        assert r2["readback"]["margin_db"] == pytest.approx(9.2)
+
+    def test_sensitivity_change_moves_threshold_immediately(self):
+        events = []
+        e, events, _t = _mk({"sensitivity": 30, "ambient_dbfs": -41.5})
+        t0 = e.provider.threshold_dbfs()
+        r = e.update_config({"sensitivity": 80})
+        t1 = e.provider.threshold_dbfs()
+        assert t1 < t0
+        assert r["readback"]["threshold_dbfs"] == pytest.approx(t1)
+
+    def test_margin_db_bounds_validation(self):
+        clean, errors = validate_interaction_config({"margin_db": 50})
+        assert any("margin_db" in er for er in errors)
+        assert clean["margin_db"] is None
+        clean, _ = validate_interaction_config({"margin_db": "abc"})
+        assert clean["margin_db"] is None
+        clean, _ = validate_interaction_config({"margin_db": 7.5})
+        assert clean["margin_db"] == pytest.approx(7.5)
+
+    def test_capture_status_honest_when_stream_dead(self):
+        p = ArecordMicProvider({})
+        p._open = True
+        p._connected = False                 # reader exited (defunct arecord)
+        assert p.capturing() is False
+        st = p.status()
+        assert st["capturing"] is False      # never "healthy" while dead
+        p._connected = True
+        p._proc = None
+        assert p.capturing() is False        # no live subprocess
+        class P:                             # live proc but stalled frames
+            def poll(self): return None
+        p._proc = P()
+        p._last_capture = time.time() - 10
+        assert p.capturing() is False
+        p._last_capture = time.time()
+        assert p.capturing() is True
+
+    def test_level_history_rolling(self):
+        p = SimulatedMicProvider({})
+        for i in range(10):
+            p._emit_level(-50.0 + i)
+        hist = p.status()["level_history"]
+        assert len(hist) == 10
+        assert hist[-1][1] == pytest.approx(-41.0)
+        assert p.status()["peak_dbfs"] == pytest.approx(-41.0)
+        for i in range(700):
+            p._emit_level(-55.0)
+        assert len(p._history) == 600        # bounded 30 s window
+
+    def test_arecord_parse_stable_plug_ids(self, monkeypatch):
+        import subprocess as sp
+        monkeypatch.setattr("runtime.interaction.providers.shutil.which",
+                            lambda c: "/usr/bin/arecord")
+        sample = (
+            "**** List of CAPTURE Hardware Devices ****\n"
+            "card 1: Device_1 [USB Audio Device], device 0: USB Audio"
+            " [USB Audio]\n"
+            "  Subdevices: 1/1\n"
+            "card 0: Headphones [bcm2835 Headphones], device 0: bcm2835"
+            " [bcm2835]\n"
+        )
+        monkeypatch.setattr(sp, "run",
+            lambda *a, **k: SimpleNamespace(stdout=sample))
+        devs = arecord_devices()
+        assert devs[0]["id"] == "plughw:CARD=Device_1,DEV=0"
+        assert devs[0]["hw_id"] == "hw:1,0"
+        assert devs[1]["id"] == "plughw:CARD=Headphones,DEV=0"

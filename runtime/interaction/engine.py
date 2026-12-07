@@ -60,6 +60,8 @@ INTERACTION_DEFAULTS = {
     "response_timeout_s": 10,
     "max_duration_s": 30,
     "suppress_ms": 500,            # post-playback acoustic-echo suppression
+    "margin_db": None,             # explicit dB margin over ambient —
+                                   # overrides sensitivity-derived margin
 }
 
 _BOUNDS = {
@@ -105,6 +107,17 @@ def validate_interaction_config(cfg):
         except (TypeError, ValueError):
             errors.append("ambient_dbfs must be numeric or null")
             clean["ambient_dbfs"] = None
+    mg = clean.get("margin_db")
+    if mg is not None:
+        try:
+            mg = float(mg)
+            if not (0.0 <= mg <= 30.0):
+                errors.append(f"margin_db out of range 0..30, got {mg}")
+                mg = None
+            clean["margin_db"] = mg
+        except (TypeError, ValueError):
+            errors.append("margin_db must be numeric or null")
+            clean["margin_db"] = None
     if clean["min_speech_ms"] >= clean["end_silence_ms"] * 2:
         errors.append("min_speech_ms should stay well under "
                       "end_silence_ms")
@@ -324,7 +337,7 @@ class InteractionEngine:
             if k in cfg:
                 self._cfg[k] = clean[k]
                 applied[k] = clean[k]
-        for k in ("device", "sensitivity", "ambient_dbfs"):
+        for k in ("device", "sensitivity", "ambient_dbfs", "margin_db"):
             if k in cfg:
                 self._cfg[k] = clean[k]
                 applied[k] = clean[k]
@@ -332,11 +345,22 @@ class InteractionEngine:
             self.provider.sensitivity = self._cfg["sensitivity"]
         if "ambient_dbfs" in applied:
             self.provider.ambient_dbfs = self._cfg["ambient_dbfs"]
+        if "margin_db" in applied:
+            self.provider.margin_db = self._cfg["margin_db"]
         if "device" in applied:
             self.provider.select_device(self._cfg["device"])
+        # readback — Studio shows the effective detection geometry
+        readback = {"threshold_dbfs":
+                    round(self.provider.threshold_dbfs(), 1),
+                    "margin_db":
+                    round(self.provider.effective_margin_db(), 1),
+                    "ambient_dbfs": self.provider.ambient_dbfs,
+                    "sensitivity": self.provider.sensitivity,
+                    "device": self.provider.device}
         if errors:
-            return {"applied": applied, "errors": errors}
-        return {"applied": applied}
+            return {"applied": applied, "errors": errors,
+                    "readback": readback}
+        return {"applied": applied, "readback": readback}
 
     def status(self):
         return {"state": self.state, "session": self.session,

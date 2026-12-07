@@ -5,6 +5,42 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.2] — 2026-12-08
+
+### Fixed — GIE live commissioning defects (Pi 5)
+
+- **Detection margin retuned.** Sensitivity now maps to a 20→2 dB
+  margin above ambient (was 30→5): at 60% the threshold sits at
+  ambient+9.2 dB (−32.3 dBFS on the commissioned rig), so normal
+  speech at −29 dBFS detects while TV background at −34 dBFS does not.
+  `update_config` applies sensitivity immediately and returns a
+  `readback` block (threshold/margin/ambient/device) so Studio shows
+  the applied values, not intent.
+- **Capture device enumeration broken in Studio.** Interaction routes
+  read `devices`/`events` off the API envelope instead of `data` —
+  always empty. Routes now unwrap `data` consistently.
+- **Stable ALSA identifiers.** `arecord -l` enumeration now emits
+  `plughw:CARD=<name>,DEV=<n>` as the primary id (survives card
+  re-enumeration across reboots/unplugs); numeric `hw:X,Y` kept as
+  `hw_id` for diagnostics.
+- **Honest capture health.** `capturing` is no longer just "opened":
+  for arecord it requires an open session AND a live subprocess AND
+  frames flowing (stall >3 s fails). A defunct arecord can never
+  report healthy capture again. Status exposes `proc_alive` and
+  `frame_age_s`.
+
+### Added — Interaction Lab instrumentation
+
+- `margin_db` config: explicit detection margin in dB above ambient,
+  overriding the sensitivity-derived value (0–30, validated; null
+  restores derived). `margin_db` + `margin_source` in provider status.
+- Rolling 30 s level history (600×50 ms frames, stats only — no raw
+  audio), `peak_dbfs` over the window, and a canvas chart in the Lab:
+  level trace, speech-frame markers, ambient + threshold + peak
+  reference lines.
+- Level row now shows speaking/listening badges, live margin, and the
+  full ambient+margin→threshold equation.
+
 ## [0.7.1] — 2026-12-07
 
 ### Added — Experience Packages (import/export)

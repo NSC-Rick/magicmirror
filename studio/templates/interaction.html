@@ -39,6 +39,14 @@
     <div class="meter"><div id="levelBar" class="meter-fill"
          style="width:0%"></div></div>
     <div id="levelInfo" class="dim mono">—</div>
+    <canvas id="levelChart" width="560" height="120"
+            style="width:100%;height:120px;background:#0d1220;border-radius:6px;margin-top:6px"></canvas>
+    <div id="chartLegend" class="dim" style="font-size:11px">
+      30 s level history · <span style="color:#22d3ee">ambient</span> ·
+      <span style="color:#f59e0b">threshold</span> ·
+      <span style="color:#34d399">speech frames</span> ·
+      <span style="color:#f87171">peak</span>
+    </div>
   </div>
 
   <div class="card">
@@ -65,6 +73,13 @@
         <input type="number" id="cfg_maxdur" min="2" max="300"></div>
       <div><label>Echo suppression (ms)</label>
         <input type="number" id="cfg_suppress" min="0" max="5000"></div>
+    </div>
+    <div class="form-row">
+      <div><label title="Explicit detection margin in dB above ambient — overrides the sensitivity-derived margin. Leave empty to use sensitivity.">
+        Margin (dB over ambient) <span class="dim">advanced</span></label>
+        <input type="number" id="cfg_margin" min="0" max="30" step="0.5"
+               placeholder="derived"></div>
+      <div id="marginInfo" class="dim" style="align-self:end"></div>
     </div>
     <button class="btn" onclick="saveCfg()">Apply detection config</button>
     <div id="cfgErr" class="err"></div>
@@ -155,9 +170,22 @@ function render() {
   $('levelBar').style.width = pct + '%';
   $('levelBar').className = 'meter-fill' +
     (lv != null && lv >= (prov.threshold_dbfs || 0) ? ' hot' : '');
-  $('levelInfo').textContent =
-    `level ${dbfs(lv)}  ·  speaking ${lv != null &&
-      lv >= (prov.threshold_dbfs || 0) ? 'yes' : 'no'}`;
+  const speaking = lv != null && lv >= (prov.threshold_dbfs || 0);
+  const listening = SNAP && SNAP.state === 'listening';
+  $('levelInfo').innerHTML =
+    `level <b>${dbfs(lv)}</b> · peak <b>${dbfs(prov.peak_dbfs)}</b> · ` +
+    `margin <b>${prov.margin_db ?? '?'} dB</b>` +
+    (prov.margin_source ? ` <span class="dim">(${prov.margin_source})</span>` : '') +
+    ` · <span class="badge ${speaking ? 'ok' : ''}">${speaking ? 'SPEECH' : 'quiet'}</span>` +
+    ` <span class="badge ${listening ? 'cyan' : ''}">${listening ? 'LISTENING' : (SNAP ? SNAP.state : '—')}</span>`;
+  const c2 = (SNAP && SNAP.config) || {};
+  $('marginInfo').innerHTML =
+    `ambient ${dbfs(prov.ambient_dbfs)} + margin ` +
+    `<b>${prov.margin_db ?? '?'}</b> → threshold ` +
+    `<b>${dbfs(prov.threshold_dbfs)}</b>`;
+  if (document.activeElement !== $('cfg_margin'))
+    $('cfg_margin').value = c2.margin_db ?? '';
+  drawChart(prov);
   // config form (don't clobber focused fields)
   const c = (SNAP && SNAP.config) || {};
   const map = {cfg_sensitivity: 'sensitivity',
@@ -177,6 +205,51 @@ function render() {
 
 function dbfs(v) {
   return v == null ? '—' : (Math.round(v * 10) / 10) + ' dBFS';
+}
+
+function drawChart(prov) {
+  const cv = document.getElementById('levelChart');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const hist = prov.level_history || [];
+  const lo = -80, hi = 0;                       // dBFS window
+  const y = v => H - (Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo) * H;
+  const drawLine = (v, color, dash) => {
+    if (v == null) return;
+    ctx.strokeStyle = color; ctx.lineWidth = 1;
+    ctx.setLineDash(dash || []);
+    ctx.beginPath(); ctx.moveTo(0, y(v)); ctx.lineTo(W, y(v)); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = color; ctx.font = '10px monospace';
+    ctx.fillText(Math.round(v) + 'dB', 4, y(v) - 2);
+  };
+  if (!hist.length) {
+    ctx.fillStyle = '#4b5563'; ctx.font = '12px sans-serif';
+    ctx.fillText('waiting for frames…', 8, H / 2);
+    drawLine(prov.ambient_dbfs, '#22d3ee', [4, 4]);
+    drawLine(prov.threshold_dbfs, '#f59e0b');
+    return;
+  }
+  const n = hist.length;
+  const xstep = W / Math.max(1, n - 1);
+  // speech markers (behind trace)
+  ctx.fillStyle = 'rgba(52,211,153,0.18)';
+  hist.forEach((f, i) => {
+    if (f[2]) ctx.fillRect(i * xstep, 0, xstep + 1, H);
+  });
+  // level trace
+  ctx.strokeStyle = '#a5b4fc'; ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  hist.forEach((f, i) => {
+    const yy = y(f[1]);
+    i ? ctx.lineTo(i * xstep, yy) : ctx.moveTo(0, yy);
+  });
+  ctx.stroke();
+  drawLine(prov.ambient_dbfs, '#22d3ee', [4, 4]);
+  drawLine(prov.threshold_dbfs, '#f59e0b');
+  drawLine(prov.peak_dbfs, '#f87171', [2, 4]);
 }
 
 async function ctl(action) {
@@ -221,8 +294,13 @@ async function saveCfg() {
        end_silence_ms: +$('cfg_end_silence').value,
        response_timeout_s: +$('cfg_timeout').value,
        max_duration_s: +$('cfg_maxdur').value,
-       suppress_ms: +$('cfg_suppress').value});
-    toast('config applied'); refresh();
+       suppress_ms: +$('cfg_suppress').value,
+       margin_db: $('cfg_margin').value === '' ? null
+                  : +$('cfg_margin').value});
+    const rb = (r.data || r).readback || (r.readback || {});
+    toast('applied — threshold ' +
+      (rb.threshold_dbfs != null ? rb.threshold_dbfs + ' dBFS' : '?'));
+    refresh();
   } catch (e) {
     $('cfgErr').textContent = e.message;
     toast(e.message, 'err');

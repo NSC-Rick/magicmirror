@@ -88,8 +88,11 @@ def api_status():
         d = ad.interaction_devices()
     except (DeviceError, AttributeError) as ex:
         return jsonify(err("device_error", str(ex))), 502
-    return jsonify({**r, "devices": d.get("devices", []),
-                    "provider_name": d.get("provider")})
+    # adapters return the {ok,data} envelope — unwrap before merging
+    dd = d.get("data", d) if isinstance(d, dict) else {}
+    return jsonify({**r, "devices": dd.get("devices", []),
+                    "provider_name": dd.get("provider"),
+                    "provider_simulated": dd.get("simulated")})
 
 
 @bp.route("/api/config", methods=["GET", "POST"])
@@ -146,6 +149,7 @@ def api_events():
         r = ad.events(limit=int(p.get("limit", 100)))
     except (DeviceError, AttributeError) as ex:
         return jsonify(err("device_error", str(ex))), 502
-    evts = [ev for ev in (r.get("events") or [])
+    dd = r.get("data", r) if isinstance(r, dict) else {}
+    evts = [ev for ev in (dd.get("events") or [])
             if (ev.get("event_type") or "").startswith("interaction.")]
     return jsonify(ok({"events": evts}))

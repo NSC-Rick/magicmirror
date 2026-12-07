@@ -637,9 +637,11 @@ never blocked by a missing mic).
 **Hardware setup**:
 
 1. Plug a USB microphone (or USB sound card + mic) into the Pi.
-2. `arecord -l` — note the card/device (e.g. `card 2, device 0` →
-   `hw:2,0`).
-3. In `config.yaml` set `interaction.device: "hw:2,0"` and
+2. `arecord -l` — note the card name (v0.7.2+ prefers the stable
+   `plughw:CARD=<name>,DEV=<n>` form shown in the Lab device list;
+   `hw:X,Y` still works but can shift across reboots).
+3. In `config.yaml` set
+   `interaction.device: "plughw:CARD=Device_1,DEV=0"` and
    `interaction.provider: arecord` (or leave `auto`); restart
    `magicmirror-runtime`.
 4. Studio → **Interaction Lab** → pick the device → **Calibrate
@@ -648,6 +650,24 @@ never blocked by a missing mic).
 5. Arm a session, speak normally, watch the level meter + state chips:
    `armed → listening → speech_active → end_of_speech_candidate →
    response_complete`. Tune `sensitivity`/`end_silence_ms` for the room.
+
+### v0.7.2 — detection geometry (reference measurements)
+
+Commissioned rig: ambient −41.5 dBFS · TV background −34 · speech −29.
+
+- `sensitivity` maps to a **20→2 dB margin above ambient**
+  (0%→20 dB, 60%→9.2 dB, 100%→2 dB). 60% gives a −32.3 dBFS
+  threshold: speech detects, TV does not.
+- **Margin (dB) override** in the Lab sets `margin_db` directly
+  (0–30) for rooms the slider can't express; clear the field to return
+  to sensitivity-derived margins. Apply shows the runtime's reported
+  threshold (readback), not intent.
+- The Lab chart plots a rolling 30 s level trace with ambient,
+  threshold and peak reference lines plus speech-frame markers —
+  verify quiet-room frames stay below the threshold line before
+  arming.
+- `capturing` in status is honest: open + live subprocess + frames
+  within 3 s. `proc_alive`/`frame_age_s` expose the subprocess state.
 6. Run Operation North Pole (seed rev 3): the listen scene's arm waits
    until Santa's question clip finishes (+ `suppress_ms` echo window);
    a spoken reply drives `interaction.response_complete` → the Tinsel

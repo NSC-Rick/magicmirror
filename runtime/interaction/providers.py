@@ -21,6 +21,7 @@ import struct
 import subprocess
 import threading
 import time
+from collections import deque
 
 log = logging.getLogger("runtime.interaction")
 
@@ -38,6 +39,9 @@ class AudioInputProvider:
         self.on_device_event = None  # (kind, info) ->
         self.ambient_dbfs = cfg.get("ambient_dbfs")
         self.sensitivity = float(cfg.get("sensitivity", 60))
+        # explicit detection margin in dB above ambient — overrides the
+        # sensitivity-derived value when set (advanced commissioning)
+        self.margin_db = cfg.get("margin_db")
         self.device = cfg.get("device")
         self.sample_rate = int(cfg.get("sample_rate", 16000))
         self.channels = int(cfg.get("channels", 1))
@@ -45,14 +49,26 @@ class AudioInputProvider:
         self._last_capture = None
         self._last_level = None
         self._calibrating = None     # {"until": ts, "samples": []}
+        # rolling 30 s level history at ~50 ms cadence (600 frames) —
+        # statistics only, no raw audio
+        self._history = deque(maxlen=600)
 
     # -- VAD policy --------------------------------------------------------
+    def derived_margin_db(self):
+        """Sensitivity 0..100 → 20dB..2dB margin above ambient.
+        Commissioning reference (Pi, USB mic): ambient -41.5, TV -34,
+        speech -29 → 60% (9.2dB margin → threshold -32.3) catches speech
+        and rejects TV background."""
+        return 20.0 - (max(0.0, min(100.0, self.sensitivity)) * 0.18)
+
+    def effective_margin_db(self):
+        return self.margin_db if self.margin_db is not None \
+            else self.derived_margin_db()
+
     def threshold_dbfs(self):
-        """Speech threshold = ambient + margin; sensitivity 0..100 maps
-        to a 30dB..5dB margin above ambient."""
+        """Speech threshold = ambient + margin."""
         base = self.ambient_dbfs if self.ambient_dbfs is not None else -60.0
-        margin = 30.0 - (max(0.0, min(100.0, self.sensitivity)) * 0.25)
-        return base + margin
+        return base + self.effective_margin_db()
 
     def _is_speaking(self, level_dbfs):
         return level_dbfs is not None and \
@@ -60,6 +76,8 @@ class AudioInputProvider:
 
     def _emit_level(self, level_dbfs):
         speaking = self._is_speaking(level_dbfs)
+        self._history.append((time.time(),
+                              round(level_dbfs, 1), speaking))
         cal = self._calibrating
         if cal is not None:
             cal["samples"].append(level_dbfs)
@@ -122,16 +140,27 @@ class AudioInputProvider:
         return self._calibrating is not None
 
     def status(self):
+        hist = list(self._history)
         return {"provider": self.name, "simulated": self.simulated,
-                "capturing": self._open, "device": self.device,
+                "capturing": self.capturing(), "device": self.device,
                 "sample_rate": self.sample_rate,
                 "channels": self.channels,
                 "ambient_dbfs": self.ambient_dbfs,
-                "threshold_dbfs": self.threshold_dbfs(),
+                "margin_db": round(self.effective_margin_db(), 1),
+                "margin_source": ("explicit" if self.margin_db is not None
+                                  else "sensitivity"),
+                "threshold_dbfs": round(self.threshold_dbfs(), 1),
                 "sensitivity": self.sensitivity,
                 "calibrating": self.calibrating(),
                 "level_dbfs": self._last_level,
+                "peak_dbfs": max((lv for _, lv, _ in hist), default=None),
+                "level_history": hist,          # rolling ~30 s, 50 ms frames
                 "last_capture": self._last_capture}
+
+    def capturing(self):
+        """Honest capture status — subclassed where the transport can die
+        independently of the open flag."""
+        return self._open
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +266,9 @@ class SimulatedMicProvider(AudioInputProvider):
 
 def arecord_devices():
     """Enumerate ALSA capture devices via `arecord -l`.
-    Returns [{"id": "hw:X,Y", "name": ...}]."""
+    `id` is the stable CARD-name form (plughw:CARD=X,DEV=Y) — survives
+    card re-enumeration across reboots/unplugs; `hw_id` is the numeric
+    alias for diagnostics."""
     if not shutil.which("arecord"):
         return []
     try:
@@ -253,10 +284,17 @@ def arecord_devices():
         try:
             card = int(line.split()[1].rstrip(":"))
             dev = int(line.split("device ")[1].split(":")[0])
-            name = line.split("[")[1].split("]")[0] if "[" in line else line
+            # 'card 1: Device_1 [USB Audio Device], device 0: ...'
+            card_name = line.split("card ", 1)[1].split("[")[0]
+            card_name = card_name.split(":")[-1].split(",")[0].strip()
+            name = line.split("[")[1].split("]")[0] if "[" in line \
+                else line
         except (ValueError, IndexError):
             continue
-        devs.append({"id": f"hw:{card},{dev}", "name": name.strip()})
+        devs.append({"id": f"plughw:CARD={card_name},DEV={dev}",
+                     "hw_id": f"hw:{card},{dev}",
+                     "card_name": card_name,
+                     "name": name.strip()})
     return devs
 
 
@@ -398,11 +436,28 @@ class ArecordMicProvider(AudioInputProvider):
             self._reopen_at = time.time() + 0.5
         return {"selected": device_id}
 
+    def capturing(self):
+        """Honest status: open AND subprocess alive AND frames flowing.
+        A defunct arecord never reports active capture."""
+        if not self._open or not self._connected:
+            return False
+        if self._proc is None or self._proc.poll() is not None:
+            return False
+        # frames must be flowing (stall > 3 s = not capturing)
+        if self._last_capture is None or \
+                time.time() - self._last_capture > 3.0:
+            return False
+        return True
+
     def status(self):
         st = super().status()
         st.update({
             "connected": self._connected,
             "arecord_available": self.available(),
+            "proc_alive": self._proc is not None
+                          and self._proc.poll() is None,
+            "frame_age_s": (round(time.time() - self._last_capture, 1)
+                            if self._last_capture else None),
             "devices": self.devices(),
             "last_error": self._last_error})
         return st
