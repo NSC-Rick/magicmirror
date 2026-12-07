@@ -291,6 +291,21 @@ class LibVlcBackend(PlayerBackend):
         self._underlay_enabled = bool(
             display_cfg.get("persistent_underlay", True))
         self.last_geometry = None          # observability: last applied calc
+        # libvlc 3.0 invokes media_player event callbacks ON the emitting
+        # (input/vout) thread. _evt must never block — _on_event fans out
+        # to handle_event (director._lock), events.log, and end-of-media
+        # black transitions, any of which can wait on locks. If a runtime
+        # thread holds director._lock while blocked in media_player_stop()
+        # waiting for THIS input thread, that is a circular deadlock —
+        # the v0.6.7 physical freeze (Santa frame stuck, no
+        # playback_completed, snapshot() HTTP timeout). Callbacks enqueue;
+        # a dispatcher thread delivers them — libvlc threads never block.
+        import queue as _queue
+        self._evt_q = _queue.Queue()
+        self._evt_thread = threading.Thread(
+            target=self._drain_events, daemon=True,
+            name="media-engine-events")
+        self._evt_thread.start()
         for k, v in (config.display_env or {}).items():
             os.environ.setdefault(k, str(v))
         self._ensure_player()
@@ -332,6 +347,10 @@ class LibVlcBackend(PlayerBackend):
                         lambda e: self._evt("vout"))
 
     def _evt(self, name, value=None):
+        """libvlc event callback — runs on libvlc's own threads and must
+        NEVER block. Cheap tracker updates happen inline; the _on_event
+        fan-out (handle_event -> director._lock, end-black, logging) is
+        queued for the dispatcher thread."""
         t = self._tracker
         if t.internal:
             # internal frames (black surface, test pattern): keep the
@@ -373,9 +392,20 @@ class LibVlcBackend(PlayerBackend):
         except Exception:
             pass
         try:
-            self._on_event(name, t.snapshot())
+            self._evt_q.put_nowait((name, t.snapshot()))
         except Exception:
             pass
+
+    def _drain_events(self):
+        """Deliver queued libvlc events to _on_event in FIFO order, off
+        libvlc's threads. Blocking here (e.g. on director._lock) is safe —
+        libvlc is fully decoupled and always drains first."""
+        while True:
+            name, snapshot = self._evt_q.get()
+            try:
+                self._on_event(name, snapshot)
+            except Exception:
+                pass
 
     def _finish(self, error=None):
         h = self._handle

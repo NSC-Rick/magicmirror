@@ -455,3 +455,124 @@ def test_manual_category_trigger_still_aborts_experience(runtime_ctx):
     ev = _wait_terminal(ctx, timeout=6)
     assert any(e["event_type"] == "experience_aborted" for e in ev), \
         "manual category trigger must abort the active experience"
+
+
+# ---------------------------------------------------------------------------
+# Concurrency — v0.6.7 physical deadlock: director._lock held during a
+# media.play -> player.stop() while a libvlc event-thread callback blocked
+# on that same lock inside handle_event => circular freeze. These tests
+# exercise the runtime-side contract: snapshot() must stay responsive and
+# events arriving on other threads must not wedge the run.
+# ---------------------------------------------------------------------------
+
+import threading  # noqa: E402
+
+
+def test_director_snapshot_responsive_under_contention(runtime_ctx):
+    """snapshot() must degrade to a busy snapshot, never hang — the
+    Execution Monitor HTTP handler calls it directly."""
+    d = runtime_ctx.director
+    d._lock.acquire()          # simulate _pump holding the lock
+    result = {}
+
+    def probe():
+        result["snap"] = d.snapshot(wait_s=0.5)
+
+    t = threading.Thread(target=probe)
+    t0 = time.time()
+    t.start(); t.join(timeout=4)
+    d._lock.release()
+    assert not t.is_alive(), "snapshot() hung while _lock was held"
+    assert time.time() - t0 < 3
+    assert result["snap"].get("busy") is True
+    assert result["snap"]["state"] == "busy"
+
+
+def test_director_concurrent_status_polling_during_run(runtime_ctx):
+    """Polling snapshot() + playback_status() from another thread while
+    scenes transition must not stall or corrupt the run."""
+    ctx = runtime_ctx
+    _reg_asset(ctx, "awake1", "awake.mp4",
+               {"category": "awakening", "character_id": "santa",
+                "duration_ms": 80})
+    _reg_asset(ctx, "greet1", "greet.mp4",
+               {"category": "greeting", "character_id": "santa",
+                "duration_ms": 80})
+    ctx.active_character = "santa"
+    ctx.director.deploy(_onp_two_scene_def())
+    stop = threading.Event()
+    errors = []
+
+    def poll():
+        while not stop.is_set():
+            try:
+                ctx.director.snapshot(wait_s=0.1)
+                ctx.media.playback_status()
+            except Exception as e:
+                errors.append(e)
+            time.sleep(0.005)
+
+    t = threading.Thread(target=poll, daemon=True)
+    t.start()
+    ctx.director.start("onp")
+    ev = _wait_terminal(ctx)
+    stop.set(); t.join(timeout=2)
+    types = [e["event_type"] for e in ev]
+    assert not errors
+    assert "experience_completed" in types
+    assert "experience_aborted" not in types
+
+
+def test_director_consecutive_two_clip_executions(runtime_ctx):
+    """Five consecutive two-clip runs (physical gate asks for 20 on Pi)
+    — each must complete with both categories played, no wedging."""
+    ctx = runtime_ctx
+    _reg_asset(ctx, "awake1", "awake.mp4",
+               {"category": "awakening", "character_id": "santa",
+                "duration_ms": 50})
+    _reg_asset(ctx, "greet1", "greet.mp4",
+               {"category": "greeting", "character_id": "santa",
+                "duration_ms": 50})
+    ctx.active_character = "santa"
+    ctx.director.deploy(_onp_two_scene_def())
+    for run in range(5):
+        ctx.director.start("onp")
+        ev = _wait_terminal(ctx)
+        types = [e["event_type"] for e in ev]
+        assert "experience_completed" in types, \
+            f"run {run}: did not complete: {types}"
+        assert "experience_faulted" not in types, \
+            f"run {run}: faulted: {types}"
+        # _finish() logs the terminal event just before clearing _exec —
+        # wait for state=idle (serialized by _lock) before restarting.
+        for _ in range(100):
+            if ctx.director.snapshot()["state"] == "idle":
+                break
+            time.sleep(0.05)
+        time.sleep(0.05)
+
+
+def test_director_event_from_other_thread_during_transition(runtime_ctx):
+    """An async playback event arriving on a foreign thread mid-run
+    (the libvlc-event shape) must be handled without deadlock."""
+    ctx = runtime_ctx
+    _reg_asset(ctx, "awake1", "awake.mp4",
+               {"category": "awakening", "character_id": "santa",
+                "duration_ms": 8000})   # long clip — run stays active
+    ctx.active_character = "santa"
+    defn = _onp_two_scene_def()
+    ctx.director.deploy(defn)
+    ctx.director.start("onp")
+    time.sleep(0.3)
+    done = threading.Event()
+
+    def foreign_event():
+        ctx.director.handle_event(
+            {"event": "esp32.presence", "params": {"present": True}})
+        done.set()
+
+    t = threading.Thread(target=foreign_event)
+    t.start()
+    assert done.wait(timeout=3), \
+        "handle_event from a foreign thread deadlocked during a run"
+    t.join()

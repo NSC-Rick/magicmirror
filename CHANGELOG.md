@@ -5,6 +5,48 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.7] — 2026-12-06
+
+### Fixed — Experience Director / LibVLC deadlock (physical freeze)
+
+- **Root cause (circular lock wait)**: libvlc 3.0 invokes media_player
+  event callbacks **on the emitting input/vout thread**. `LibVlcBackend._evt`
+  fanned out synchronously to `director.handle_event` → `director._lock`.
+  Meanwhile the director loop held `_lock` inside `sub.execute` →
+  `media.play` → `player.stop()`, which waits for that very input thread
+  to quiesce. Two-way deadlock: the `ended` event died mid-delivery (no
+  `playback_completed`), the vout froze on the last frame, and
+  `snapshot()` → `_lock` hung the Execution Monitor HTTP request —
+  exactly matching the physical Pi symptoms (alive, low CPU, monitor
+  timeout, frozen Santa frame).
+- `LibVlcBackend._evt` now only does cheap inline tracker updates and
+  enqueues `(name, snapshot)` onto a `queue.Queue`; a daemon
+  `media-engine-events` dispatcher thread delivers events to
+  `_on_event` in FIFO order. libvlc callback threads can never block on
+  runtime locks — the circular wait cannot form. Tracker updates stay
+  inline so `playback_status`/`is_done` remain realtime.
+- `ExperienceDirector.snapshot()` is now non-blocking: subsystem
+  availability is probed outside the lock and the exec-state read uses
+  a bounded acquire (`wait_s`, default 0.75 s) — a contended director
+  returns a `{"state": "busy"}` snapshot instead of hanging the
+  Execution Monitor request.
+
+### Added — deadlock forensics
+
+- `runtime.main` registers `faulthandler` on `SIGUSR1` (POSIX):
+  `kill -USR1 <pid>` dumps every Python thread's stack to journald —
+  zero-dependency thread capture on the Pi before any restart.
+
+### Tests — concurrency suite
+
+- `_evt` returns in <0.5 s even when `_on_event` is wedged (the
+  callback-nonblocking invariant), and queued events deliver FIFO.
+- `snapshot()` returns a busy snapshot under `_lock` contention.
+- Concurrent `snapshot()`/`playback_status()` polling during a live
+  two-scene run; a foreign-thread `handle_event` mid-run; five
+  consecutive two-clip executions — all complete cleanly.
+- Suite 455.
+
 ## [0.6.6] — 2026-12-05
 
 ### Fixed — Experience Director sequencing (Operation North Pole)

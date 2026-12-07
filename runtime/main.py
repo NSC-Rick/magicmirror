@@ -410,6 +410,16 @@ def main():
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    # `kill -USR1 <pid>` dumps every thread's Python stack to stderr
+    # (journald) — zero-dependency deadlock forensics for the Pi.
+    try:
+        import faulthandler, signal
+        sig = getattr(signal, "SIGUSR1", None)
+        if sig is not None:                      # POSIX only
+            faulthandler.register(sig)
+            log.info("faulthandler armed: kill -USR1 dumps thread stacks")
+    except Exception:
+        pass
     config = Config.load()
     if getattr(config, "_token_ephemeral", False):
         log.warning("No api_token configured — generated an ephemeral "

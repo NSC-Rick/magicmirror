@@ -10,6 +10,8 @@ of physical correctness.
 import base64
 import struct
 import sys
+import threading
+import time
 import types
 import zlib
 from unittest.mock import patch
@@ -1246,3 +1248,38 @@ def test_resolution_change_expands_limits_same_request(monkeypatch, tmp_path):
     eng.set_display_config({"resolution": "1080x1920",
                             "offset_y": 1500})
     assert eng.display_cfg["offset_y"] == 1500  # within ±1920 now
+
+
+# ---------------------------------------------------------------------------
+# libvlc event-thread decoupling (v0.6.7 physical deadlock)
+# ---------------------------------------------------------------------------
+
+def test_libvlc_callback_never_blocks(monkeypatch, tmp_path):
+    """_evt runs on libvlc's input thread — if it blocks (e.g. on
+    director._lock held by a thread waiting inside player.stop()), the
+    input thread wedges and stop() deadlocks forever. The callback must
+    enqueue and return instantly even when _on_event is wedged."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    gate = threading.Event()
+    backend._on_event = lambda *a: gate.wait()   # simulate blocked fan-out
+    t0 = time.time()
+    backend._evt("ended")
+    elapsed = time.time() - t0
+    gate.set()
+    assert elapsed < 0.5, f"_evt blocked {elapsed:.2f}s on the event thread"
+    assert tracker.status == "completed"      # tracker still updated inline
+
+
+def test_libvlc_events_delivered_in_order(monkeypatch, tmp_path):
+    """Queued events reach _on_event FIFO, off the libvlc thread."""
+    backend, _ = _libvlc_backend(monkeypatch)
+    seen = []
+    backend._on_event = lambda n, s: seen.append(n)
+    backend._evt("playing")
+    backend._evt("stopped")
+    backend._evt("ended")
+    for _ in range(200):
+        if len(seen) >= 3:
+            break
+        time.sleep(0.01)
+    assert seen[:3] == ["playing", "stopped", "ended"]

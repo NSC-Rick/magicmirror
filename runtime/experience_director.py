@@ -910,8 +910,27 @@ class ExperienceDirector:
             self._thread.join(timeout=2)
 
     # ------------------------------------------------------------- monitor
-    def snapshot(self):
-        with self._lock:
+    def snapshot(self, wait_s=0.75):
+        """Execution monitor — must stay responsive even while _pump holds
+        the lock inside subsystem calls (media commands can block on
+        libvlc for bounded periods). Subsystem availability is probed
+        OUTSIDE the lock (it may do I/O); the exec-state read uses a
+        bounded acquire and degrades to a busy snapshot rather than
+        hanging the HTTP request — the v0.6.7 freeze showed
+        snapshot() behind a deadlocked lock kills the monitor."""
+        subs = {n: {"simulated": s.simulated,
+                    "available": s.available()}
+                for n, s in self.subsystems.items()}
+        if not self._lock.acquire(timeout=wait_s):
+            return {"state": "busy",
+                    "busy": True,
+                    "presence": self._presence["state"],
+                    "deployed": {eid: {"version": d["experience"]
+                                       .get("version"),
+                                       "name": d["experience"].get("name")}
+                                 for eid, d in self._defs.items()},
+                    "subsystems": subs}
+        try:
             ex = self._exec
             base = {
                 "state": "idle" if not ex else "running",
@@ -922,9 +941,7 @@ class ExperienceDirector:
                 "cooldown_s_remaining": max(
                     0.0, round(self._cooldown_until - self.now(), 1)),
                 "deployed": self.deployed(),
-                "subsystems": {n: {"simulated": s.simulated,
-                                   "available": s.available()}
-                               for n, s in self.subsystems.items()},
+                "subsystems": subs,
             }
             if not ex:
                 return base
@@ -944,3 +961,5 @@ class ExperienceDirector:
                 "auto": ex["auto"], "warnings": ex["warnings"][-10:],
             })
             return base
+        finally:
+            self._lock.release()

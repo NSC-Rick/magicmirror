@@ -200,6 +200,58 @@ on hardware**. Simulated paths are covered by automated tests
   → departure → recovery → `experience_completed`, cooldown set.
 - Reproduce any run from `/experiences/log?exec_id=…`.
 
+## v0.6.7 — Experience Director deadlock fix (Pi 5)
+
+v0.6.6 fixed the self-abort but physical testing froze mid-experience:
+Santa's awakening frame stuck, no `playback_completed`, Execution
+Monitor HTTP timeout, process alive at low CPU. Root cause: a circular
+lock wait — the director loop held `director._lock` inside
+`player.stop()` (which waits for libvlc's input thread), while that
+same input thread was delivering an event callback that blocked on the
+director's lock. v0.6.7 decouples libvlc callbacks onto a queued
+dispatcher thread and makes `snapshot()` non-blocking.
+
+### Thread-stack capture — run BEFORE restarting the frozen runtime
+
+The frozen instance (PID 141603) can still yield definitive stacks:
+
+```bash
+# Zero-install option A — py-spy (install once):
+pip install py-spy          # or: pipx install py-spy
+py-spy dump --pid 141603 | tee /tmp/mm_stacks.txt
+
+# Option B — if py-spy unavailable: gdb python backtrace
+sudo gdb -p 141603 -batch -ex 'thread apply all py-bt' 2>/dev/null \
+    | tee /tmp/mm_stacks.txt
+```
+
+Expected signatures confirming the deadlock: a director thread inside
+`media.play` → `stop` → libvlc call, a libvlc thread inside `_evt` →
+`handle_event`, and an HTTP thread inside `snapshot`. After capture,
+restart is safe. **Going forward** (v0.6.7+): `kill -USR1 <pid>` dumps
+all thread stacks to journald — no tools needed:
+`journalctl -u magicmirror-runtime -n 200`.
+
+### Physical validation (owner: Rick)
+
+1. `git pull` on the Pi, restart `magicmirror-runtime`.
+2. Run ONP end-to-end: awakening plays to completion → greeting starts
+   automatically → `experience_completed`. Event log shows
+   `playback_started` + `playback_completed` for BOTH clips.
+3. During playback, poll `GET /api/v1/experiences/director` in a loop —
+   it must respond every time (may briefly return `state: "busy"`).
+4. Manual override still works: trigger a category from Control Center
+   mid-experience → `experience_aborted`.
+5. Repeat the two-clip experience ≥20 consecutive runs — all complete.
+6. No desktop flicker; underlay intact; mixer still controls audio.
+
+### Secondary cue failures (config, not deadlock)
+
+`perimeter` lighting zone is not in `ESP32_ZONES`, and audio assets
+`magical_chime`/`christmas_soundscape` aren't on the device — cue
+failures follow their `on_failure` policy. Fix in the experience
+definition / media library, not runtime.
+
 ## v0.6.4 — Positioning validation fix (Pi 5)
 
 v0.6.3's VLC-filter canvas produced no visible movement on the
