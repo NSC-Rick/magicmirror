@@ -576,3 +576,143 @@ def test_director_event_from_other_thread_during_transition(runtime_ctx):
     assert done.wait(timeout=3), \
         "handle_event from a foreign thread deadlocked during a run"
     t.join()
+
+
+# ---------------------------------------------------------------------------
+# ONP farewell defect — full-stack regression against the REAL LibVlcBackend
+# (stub vlc module). A scene-boundary media.play cue with adapter completion
+# must wait for the NEW clip's real end even though the outgoing clip's dying
+# events land on the same player slot while the tracker is already armed.
+# ---------------------------------------------------------------------------
+
+import sys  # noqa: E402
+
+from shared import constants as C  # noqa: E402
+
+
+def _libvlc_ctx(monkeypatch, tmp_path):
+    from tests.test_stabilization import _fake_vlc_module
+    monkeypatch.setitem(sys.modules, "vlc", _fake_vlc_module())
+    from runtime.config import Config as RuntimeConfig
+    from runtime.main import create_app as create_runtime_app
+    cfg = RuntimeConfig({
+        "device_id": "t-mirror", "api_token": "t",
+        "media_dir": str(tmp_path / "rtm"),
+        "log_file": str(tmp_path / "logs" / "rt.log"),
+        "player": "libvlc", "state_timeouts": {}})
+    return create_runtime_app(cfg).ctx
+
+
+def _wait_scene(ctx, scene_id, timeout=5):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if ctx.director.snapshot().get("scene_id") == scene_id:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_farewell_clip_survives_dying_player_events(monkeypatch, tmp_path):
+    """reveal -> farewell -> recovery with adapter-tracked clips: the
+    outgoing clip's dying Stopped lands on the same slot after f_clip
+    armed the tracker — it must not complete the cue and skip the
+    farewell clip into recovery."""
+    ctx = _libvlc_ctx(monkeypatch, tmp_path)
+    backend = ctx.media.backend
+    backend._exec.wait_idle()
+    _reg_asset(ctx, "clip-a", "a.mp4", {"duration_ms": 8000})
+    _reg_asset(ctx, "clip-b", "b.mp4", {"duration_ms": 8000})
+    defn = {
+        "experience": {"id": "onp", "name": "ONP", "version": 1,
+                       "entry_scene": "reveal",
+                       "activation": {"auto": False}},
+        "scenes": [
+            {"id": "reveal", "stage": "engagement",
+             "completion": "all_cues_done",
+             "cues": [{"id": "v_clip", "type": "media.play",
+                       "params": {"asset_id": "clip-a"},
+                       "completion": {"type": "adapter"}}],
+             "transitions": [{"event": "playback_completed",
+                              "to_scene": "farewell"}]},
+            {"id": "farewell", "stage": "departure",
+             "completion": "all_cues_done", "next": "recovery",
+             "cues": [{"id": "f_clip", "type": "media.play",
+                       "params": {"asset_id": "clip-b"},
+                       "required": True,
+                       "completion": {"type": "adapter"}}]},
+            {"id": "recovery", "stage": "recovery",
+             "completion": "all_cues_done",
+             "cues": [{"id": "r_black", "type": "media.black"}]},
+        ],
+    }
+    ctx.director.deploy(defn)
+    ctx.director.start("onp")
+    p = backend._players[backend._active]
+    p.em.fire(1)                             # reveal clip playing
+    assert ctx.media.tracker.status == C.PB_ACTIVE
+    p.em.fire(4)                             # reveal clip ends -> transition
+    assert _wait_scene(ctx, "farewell")
+    assert ctx.media.tracker.status == C.PB_STARTING
+    p.em.fire(3)                             # outgoing clip's dying Stopped
+    time.sleep(0.4)                          # several director ticks pass
+    assert ctx.director.snapshot().get("scene_id") == "farewell", \
+        "stale Stopped completed f_clip — farewell skipped into recovery"
+    p.em.fire(1)                             # farewell clip's real Playing
+    assert ctx.media.tracker.status == C.PB_ACTIVE
+    p.em.fire(4)                             # its real End
+    ev = _wait_terminal(ctx)
+    etypes = [e["event_type"] for e in ev]
+    assert "experience_completed" in etypes
+    assert "experience_aborted" not in etypes
+
+
+def test_stale_stop_skip_reproduces_defect_semantics(monkeypatch, tmp_path):
+    """Consecutive runs stay stable — the ten-performance gate."""
+    ctx = _libvlc_ctx(monkeypatch, tmp_path)
+    backend = ctx.media.backend
+    backend._exec.wait_idle()
+    _reg_asset(ctx, "clip-a", "a.mp4", {"duration_ms": 8000})
+    _reg_asset(ctx, "clip-b", "b.mp4", {"duration_ms": 8000})
+    defn = {
+        "experience": {"id": "onp", "name": "ONP", "version": 1,
+                       "entry_scene": "reveal",
+                       "activation": {"auto": False}},
+        "scenes": [
+            {"id": "reveal", "stage": "engagement",
+             "completion": "all_cues_done",
+             "cues": [{"id": "v_clip", "type": "media.play",
+                       "params": {"asset_id": "clip-a"},
+                       "completion": {"type": "adapter"}}],
+             "transitions": [{"event": "playback_completed",
+                              "to_scene": "farewell"}]},
+            {"id": "farewell", "stage": "departure",
+             "completion": "all_cues_done", "next": "recovery",
+             "cues": [{"id": "f_clip", "type": "media.play",
+                       "params": {"asset_id": "clip-b"},
+                       "required": True,
+                       "completion": {"type": "adapter"}}]},
+            {"id": "recovery", "stage": "recovery",
+             "completion": "all_cues_done",
+             "cues": [{"id": "r_black", "type": "media.black"}]},
+        ],
+    }
+    ctx.director.deploy(defn)
+    for run in range(5):
+        ctx.director.start("onp")
+        p = backend._players[backend._active]
+        p.em.fire(1)
+        p.em.fire(4)
+        assert _wait_scene(ctx, "farewell"), f"run {run}: never entered"
+        p.em.fire(3)                         # stale Stopped mid-arm
+        time.sleep(0.3)
+        assert ctx.director.snapshot().get("scene_id") == "farewell", \
+            f"run {run}: farewell skipped"
+        p.em.fire(1)
+        p.em.fire(4)
+        ev = _wait_terminal(ctx)
+        assert "experience_completed" in \
+            [e["event_type"] for e in ev], f"run {run} did not complete"
+        for _ in range(100):
+            if ctx.director.snapshot()["state"] == "idle":
+                break
+            time.sleep(0.05)

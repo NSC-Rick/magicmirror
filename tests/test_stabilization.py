@@ -1827,3 +1827,147 @@ def test_prebake_noop_in_filter_mode(runtime_ctx):
     runtime_ctx.media.set_display_config({"positioning_mode": "filter"})
     res = runtime_ctx.media.prebake_canvases([{"path": "x.mp4"}])
     assert res["started"] is False
+
+
+# --------------------------------------------------------------------------
+# ONP transition defects — stale terminal events from the outgoing media,
+# boot player warm-up, and vout-grace swap commits.
+#
+# (1) Farewell skip: legacy (non-seamless) plays reuse slot 0 and queue the
+# old player's stop() immediately before _exec_play — the dying player's
+# Stopped lands AFTER play() marked the tracker STARTING. Pre-fix it wrote
+# PB_STOPPED, which adapter-tracked cue completion reads as done: the scene
+# advanced and recovery's media.black killed the launch mid-arm.
+# (2) Cold-run flash: content players never decoded at boot (the underlay
+# serves black on its own instance) — the first transition paid full
+# codec/vout-init cost inside the handoff window, and swap commit fired on
+# 'playing' before the incoming frame actually mapped.
+# --------------------------------------------------------------------------
+
+from shared import constants as C  # noqa: E402
+
+EVT = types.SimpleNamespace(PLAYING=1, PAUSED=2, STOPPED=3, ENDED=4,
+                            ERROR=5, LENGTH=6, TIME=7, VOUT=8)
+
+
+def _fire(backend, slot, et):
+    backend._players[slot].em.fire(et)
+
+
+def _clip(tmp_path, name):
+    p = tmp_path / name
+    p.write_bytes(b"\x00")
+    return p
+
+
+def test_stale_stop_does_not_clobber_arming_play(monkeypatch, tmp_path):
+    """The outgoing clip's dying Stopped lands after the next play()
+    armed the tracker — it must not mark the incoming clip stopped
+    (adapter cue completion reads STOPPED as done → scene skips)."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
+    _fire(backend, 0, EVT.PLAYING)
+    _fire(backend, 0, EVT.ENDED)          # clip A ends → scene transition
+    assert tracker.status == C.PB_COMPLETED
+    backend.play(_clip(tmp_path, "b.mp4"), media_type="video")
+    assert tracker.status == C.PB_STARTING
+    _fire(backend, 0, EVT.STOPPED)        # outgoing media's dying event
+    assert tracker.status == C.PB_STARTING
+    backend._exec.wait_idle()
+    _fire(backend, 0, EVT.PLAYING)        # the incoming clip's real events
+    assert tracker.status == C.PB_ACTIVE
+    _fire(backend, 0, EVT.ENDED)
+    assert tracker.status == C.PB_COMPLETED
+
+
+def test_stale_ended_does_not_complete_arming_play(monkeypatch, tmp_path):
+    backend, tracker = _libvlc_backend(monkeypatch)
+    _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
+    _fire(backend, 0, EVT.PLAYING)
+    backend.play(_clip(tmp_path, "b.mp4"), media_type="video")
+    assert tracker.status == C.PB_STARTING
+    _fire(backend, 0, EVT.ENDED)
+    assert tracker.status == C.PB_STARTING
+
+
+def test_legit_stop_and_pause_still_apply(monkeypatch, tmp_path):
+    backend, tracker = _libvlc_backend(monkeypatch)
+    _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
+    _fire(backend, 0, EVT.PLAYING)
+    _fire(backend, 0, EVT.PAUSED)
+    assert tracker.status == C.PB_PAUSED
+    _fire(backend, 0, EVT.STOPPED)
+    assert tracker.status == C.PB_STOPPED
+
+
+def test_boot_warmup_decodes_both_slots_without_tracker(
+        monkeypatch, tmp_path):
+    backend, tracker = _libvlc_backend(monkeypatch)
+    backend._exec.wait_idle()              # init_players → slots 0 + 1
+    assert set(backend._players) == {0, 1}
+    backend.warm_players(str(tmp_path / "black.png"))
+    backend._exec.wait_idle()
+    assert backend._warm_slots == {0, 1}
+    for p in backend._players.values():
+        assert p.played and p.media is not None
+    assert "image-duration=-1" in backend._inst.medias[-1].options
+    _fire(backend, 0, EVT.VOUT)            # first mapped frame → stop
+    _fire(backend, 1, EVT.PLAYING)
+    backend._exec.wait_idle()
+    assert backend._players[0].stopped and backend._players[1].stopped
+    # warm cycles never touch the tracker or emit lifecycle events
+    assert tracker.status is None
+    _fire(backend, 0, EVT.STOPPED)
+    _fire(backend, 1, EVT.STOPPED)
+    assert not backend._warm_slots
+
+
+def test_warm_stop_cannot_kill_rearmed_slot(monkeypatch, tmp_path):
+    """A warm_stop queued just as a real play re-arms the slot must
+    no-op — stopping there would kill live playback."""
+    backend, _ = _libvlc_backend(
+        monkeypatch, display_cfg={"seamless_transitions": True})
+    backend.warm_players(str(tmp_path / "black.png"))
+    backend._exec.wait_idle()
+    backend.play(_clip(tmp_path, "a.mp4"), media_type="video")
+    backend._exec.wait_idle()              # exec_play armed slot 1
+    backend._warm_stop(1)                  # stale warm-stop — must no-op
+    backend._exec.wait_idle()
+    assert not backend._players[1].stopped
+
+
+def test_seamless_commit_waits_for_vout(monkeypatch, tmp_path):
+    """'playing' alone must not release the outgoing frame — commit
+    waits for the incoming player's mapped vout."""
+    backend, _ = _libvlc_backend(
+        monkeypatch, display_cfg={"seamless_transitions": True})
+    _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
+    _fire(backend, 1, EVT.PLAYING)
+    backend.play(_clip(tmp_path, "b.mp4"), media_type="video")
+    backend._exec.wait_idle()
+    old = backend._players[1]              # clip A's player — the outgoing
+    _fire(backend, 0, EVT.PLAYING)         # media started — no frame yet
+    assert backend._swap_pending is not None
+    assert not old.stopped
+    _fire(backend, 0, EVT.VOUT)            # first frame up → commit
+    backend._exec.wait_idle()
+    assert old.stopped
+
+
+def test_seamless_commit_grace_when_vout_never_fires(
+        monkeypatch, tmp_path):
+    """Platforms that never emit MediaPlayerVout still commit — the
+    grace deadline releases the outgoing frame (bounded, not polling)."""
+    backend, _ = _libvlc_backend(
+        monkeypatch, display_cfg={"seamless_transitions": True})
+    _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
+    _fire(backend, 1, EVT.PLAYING)
+    backend.play(_clip(tmp_path, "b.mp4"), media_type="video")
+    backend._exec.wait_idle()
+    old = backend._players[1]              # clip A's player — the outgoing
+    _fire(backend, 0, EVT.PLAYING)
+    assert not old.stopped
+    deadline = time.time() + 4
+    while time.time() < deadline and not old.stopped:
+        time.sleep(0.05)
+    assert old.stopped                     # committed via vout grace

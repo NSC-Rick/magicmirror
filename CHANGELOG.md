@@ -5,6 +5,53 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.4] — 2026-12-10
+
+### Fixed — Farewell clip skipped + cold-run transition flash
+
+- **Stale terminal events can no longer corrupt an arming play**
+  (the Farewell skip). Legacy single-slot `play()` queues the outgoing
+  player's `stop()` immediately before `_exec_play` on the same slot —
+  the dying player's `Stopped`/`Ended`/`Paused` arrived after `play()`
+  had already marked the tracker `starting`, and `_evt` let it write
+  `stopped` over the new clip's status. `MediaSubsystem.is_done` read
+  that as cue completion → `all_cues_done` → scene `next` → recovery's
+  `media.black` killed the launch mid-arm. `paused`/`stopped`/`ended`
+  received while the tracker is `received`/`validated`/`starting` are
+  now dropped — a clip that never reached `active` cannot itself have
+  stopped or ended (same principle as the wrong-slot drop in
+  `_evt_for`). The phantom downstream `playback_stopped` event is
+  suppressed along with the tracker write.
+- **Cold-start black flash (first execution after boot).** The
+  persistent underlay serves dormant black on its own instance, so
+  content players never decoded before the first real clip: slot 1
+  was created lazily mid-transition, and the first play paid full
+  codec/vout-init inside the handoff window. Fix: both player slots
+  are created at init, and `warm_players()` decodes+maps the black
+  frame once per slot at boot (filtered events, 8s sweep failsafe,
+  re-arm guard so a stale warm-stop can't kill a live play).
+- **Swap commit now waits for the incoming frame.** `MediaPlayerPlaying`
+  fires at media start — potentially seconds ahead of the first mapped
+  frame on a cold decode — so committing there released the outgoing
+  frame into a still-decoding gap. Commit now fires on `vout` (first
+  mapped frame); `playing` arms a bounded `MEDIA_SWAP_VOUT_GRACE_S`
+  (0.8s) fallback for platforms that never emit `vout`.
+- **Deploy-time canvas prebake.** `POST /assets/upload` now warms the
+  uploaded asset's baked canvas (no-op outside `positioning_mode:
+  bake`) so a first-play transcode can't stall `starting` past a scene
+  timeout; `prebake_canvases` merges concurrent calls into the
+  in-flight run instead of dropping them.
+- **Cold-vs-warm trace instrumentation**: `exec_play armed slot=N in
+  Mms`, `player warm-up: slot N mapped in Mms`, and swap-commit reason
+  (`vout mapped` / `vout grace expired` / `swap timeout`) — timestamped
+  in runtime.log for commissioning comparison.
+- **Tests**: stale stopped/ended/paused drop vs legit transitions;
+  warm-up decodes both slots without touching the tracker; stale
+  warm-stop can't kill a re-armed slot; commit-on-vout + grace
+  fallback; and a full-stack director regression — reveal→farewell→
+  recovery with the outgoing clip's dying `Stopped` fired mid-arm over
+  5 consecutive runs (558 tests total).
+
 ## [0.7.3] — 2026-12-09
 
 ### Fixed — Experience Package scene reference integrity

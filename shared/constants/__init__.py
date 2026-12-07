@@ -470,6 +470,11 @@ PLAYBACK_STATUSES = [
 # Seamless media transitions (v0.6.8) — dual-player handoff + frame hold.
 MEDIA_END_HOLD_EARLY_MS = 450    # pause this far before EOF to hold last frame
 MEDIA_END_HOLD_S = 1.5           # max wait for a follow-up play before black
+MEDIA_SWAP_VOUT_GRACE_S = 0.8    # wait for incoming vout after 'playing'
+                                 # before releasing the outgoing frame —
+                                 # 'playing' precedes the mapped frame by
+                                 # decode-init latency (worst cold-boot),
+                                 # committing on it exposes black mid-swap
 MEDIA_SWAP_TIMEOUT_S = 2.5       # failsafe: release outgoing player if the
                                  # incoming vout never maps
 

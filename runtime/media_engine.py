@@ -238,6 +238,9 @@ class PlayerBackend(ABC):
         that only read config at play time)."""
     def reapply_offsets(self, position_ms):
         return False
+    def warm_players(self, path):
+        """Optional boot warm-up hook — multi-player backends decode a
+        throwaway frame per slot so the first real play isn't cold."""
     # Persistent black underlay — a fullscreen black surface owned by the
     # Runtime that lives for its whole lifetime, sitting UNDER the content
     # vout. libvlc destroys the video window on every stop(), so every
@@ -408,14 +411,24 @@ class LibVlcBackend(PlayerBackend):
                                        # player call sites use it)
         self._swap_pending = None      # outgoing player awaiting handoff
         self._swap_timer = None
+        self._vout_grace = None        # 'playing'-before-'vout' commit hold
         self._holding = False          # end-of-clip frame held for next play
         self._geom_pending_timer = False  # single-flight geometry apply
         self._underlay_wanted = False
+        self._warm_src = None          # boot warm-up media (black frame)
+        self._warm_slots = set()       # slots mid warm-up; events filtered
+        self._warm_logged = set()      # slots already timing-reported
+        self._warm_t0 = None           # monotonic — cold/warm trace metric
+        self._used_slots = set()       # slots that have armed real media
         # THE executor — the only thread allowed to touch content players.
         for k, v in (config.display_env or {}).items():
             os.environ.setdefault(k, str(v))
         self._exec = _VlcExecutor(on_stall=self._on_executor_stall)
-        self._exec.submit("init_player", lambda: self._ensure_player(0))
+        # create BOTH slots up front — lazily creating the swap slot
+        # inside a transition was part of the cold-start latency behind
+        # the first-run black flash.
+        self._exec.submit("init_players", lambda: (self._ensure_player(0),
+                                                   self._ensure_player(1)))
 
     def _on_executor_stall(self, cmd):
         self._on_event("executor_stall",
@@ -469,6 +482,17 @@ class LibVlcBackend(PlayerBackend):
         """Per-player callback entry — events from the OUTGOING player of a
         swap (or any stale slot) are dropped so a dying player can't
         corrupt the incoming clip's tracker state."""
+        if idx in self._warm_slots:
+            # boot warm-up cycle — warm events never touch the tracker or
+            # the downstream event queue; the slot stops on first proof it
+            # can map a frame.
+            if name in ("playing", "vout", "error"):
+                self._exec.submit(
+                    "warm_stop", lambda _i=idx: self._warm_stop(_i),
+                    _VlcExecutor.PRIO_CONTROL)
+            if name in ("stopped", "ended", "error"):
+                self._warm_slots.discard(idx)
+            return
         if idx != self._active:
             return
         self._evt(name, value)
@@ -481,11 +505,22 @@ class LibVlcBackend(PlayerBackend):
         t = self._tracker
         if name in ("vout", "playing") and \
                 self._swap_pending is not None:
-            # Incoming player's first frame is up — the handoff is done.
-            # The commit calls old.stop() — a native call that can wedge
-            # (the v0.6.9 executor stall) — so it goes to the executor
-            # queue; nothing native runs on this callback thread.
-            self._queue_swap_commit()
+            # The handoff completes only once the incoming frame is UP —
+            # 'playing' fires at media start, potentially seconds ahead
+            # of the first mapped frame on a cold decode, so it arms a
+            # bounded grace instead of committing directly; 'vout' (or
+            # grace expiry on platforms that never emit it) does the
+            # commit. old.stop() is a native call that can wedge (the
+            # v0.6.9 executor stall) — it goes to the executor queue;
+            # nothing native runs on this callback thread.
+            if name == "vout":
+                self._cancel_vout_grace()
+                self._queue_swap_commit("vout mapped")
+            elif self._vout_grace is None:
+                self._vout_grace = threading.Timer(
+                    C.MEDIA_SWAP_VOUT_GRACE_S, self._vout_grace_expired)
+                self._vout_grace.daemon = True
+                self._vout_grace.start()
         if t.internal:
             # internal frames (black surface, test pattern): keep the
             # lifecycle clean AND reset view state so stale calibration
@@ -504,6 +539,23 @@ class LibVlcBackend(PlayerBackend):
                 self._schedule_geometry()
             elif name == "vout":
                 self._schedule_geometry()
+            elif name in ("paused", "stopped", "ended") and \
+                    t.status in (C.PB_RECEIVED, C.PB_VALIDATED,
+                                 C.PB_STARTING):
+                # a clip still being armed cannot itself have paused,
+                # stopped or ended — these belong to the OUTGOING media.
+                # legacy single-slot plays queue the old player's stop()
+                # immediately before _exec_play on the same slot, so its
+                # Stopped lands after play() has already marked the
+                # tracker STARTING; letting it through clobbers the new
+                # clip's status, which adapter-tracked cue completion
+                # reads as "done" — the scene then advances and recovery
+                # blacks the launch (the ONP farewell skip). Same-slot
+                # dying events get the wrong-slot treatment in _evt_for:
+                # no tracker write, no downstream event.
+                log.debug("dropping stale %s (tracker=%s)",
+                          name, t.status)
+                return
             elif name == "paused":
                 if not self._holding:
                     # an end-hold pause reports COMPLETED, not paused —
@@ -588,7 +640,7 @@ class LibVlcBackend(PlayerBackend):
                 pass
         self._exec.submit("hold", _do)
 
-    def _queue_swap_commit(self):
+    def _queue_swap_commit(self, reason="vout mapped"):
         """Incoming vout is up — queue the outgoing player's release on
         the executor (old.stop() is a native call, and stopping a paused
         input is exactly the wedge this executor contains)."""
@@ -601,14 +653,94 @@ class LibVlcBackend(PlayerBackend):
             self._exec.submit(
                 "swap_commit", lambda p=old: self._stop_player(p),
                 _VlcExecutor.PRIO_CONTROL)
-            log.info("seamless swap commit queued")
+            log.info("seamless swap commit queued (%s)", reason)
+
+    def _vout_grace_expired(self):
+        """'playing' arrived but no 'vout' within the grace window — this
+        platform doesn't emit vout events; commit rather than hold the
+        outgoing frame past the swap timeout."""
+        self._vout_grace = None
+        self._queue_swap_commit("vout grace expired")
+
+    def _cancel_vout_grace(self):
+        if self._vout_grace:
+            self._vout_grace.cancel()
+            self._vout_grace = None
 
     def _swap_timeout(self):
         if self._swap_pending is not None:
             log.warning("incoming vout never mapped within %.1fs — "
                         "releasing outgoing player",
                         C.MEDIA_SWAP_TIMEOUT_S)
-        self._queue_swap_commit()
+        self._queue_swap_commit("swap timeout")
+
+    # -- boot player warm-up --------------------------------------------------
+    #
+    # With the persistent underlay serving the dormant black surface, the
+    # CONTENT players never decode or map a window before the first real
+    # clip — so the first scene transition of a run pays the full cold
+    # codec/vout-init cost inside the handoff window (the cold-run black
+    # flash; runs 2+ are warm from prior plays). warm_players() decodes
+    # the black frame once per slot at boot — under the underlay, so it's
+    # invisible — moving that cost out of the first execution entirely.
+
+    def warm_players(self, path):
+        """Queue a boot warm-up decode on every content slot. Executor-
+        side only; warm cycles never touch the playback tracker."""
+        if not path:
+            return
+        self._warm_src = str(path)
+        self._exec.submit("warm_players", self._warm_players_now)
+
+    def _warm_players_now(self):
+        """EXECUTOR-SIDE warm cycle — plays the black frame on each
+        unused slot; stops on first mapped frame (or sweep failsafe)."""
+        self._warm_t0 = time.monotonic()
+        for idx in (0, 1):
+            if idx in self._used_slots or idx in self._warm_slots:
+                continue
+            p = self._ensure_player(idx)
+            try:
+                media = self._inst.media_new(self._warm_src)
+                media.add_option("image-duration=-1")
+                p.set_media(media)
+                self._warm_slots.add(idx)
+                p.play()
+            except Exception as e:
+                self._warm_slots.discard(idx)
+                log.warning("player warm-up failed on slot %d: %s",
+                            idx, e)
+        if self._warm_slots:
+            t = threading.Timer(8.0, self._warm_sweep)
+            t.daemon = True
+            t.start()
+
+    def _warm_stop(self, idx):
+        """EXECUTOR-SIDE: a warm slot proved it can map a frame — stop it.
+        First 'playing'/'vout' also reports the cold-boot warm cost, the
+        metric cold vs warm commissioning traces compare."""
+        if idx not in self._warm_slots:
+            return                    # slot re-armed with real media —
+                                      # stopping it now would kill a play
+        if self._warm_t0 is not None and idx not in self._warm_logged:
+            self._warm_logged.add(idx)
+            log.info("player warm-up: slot %d mapped in %dms", idx,
+                     int((time.monotonic() - self._warm_t0) * 1000))
+        p = self._players.get(idx)
+        if p is not None:
+            self._stop_player(p)
+
+    def _warm_sweep(self):
+        """Failsafe — a warm slot that never mapped a frame within 8s is
+        stopped anyway; membership clears as its stopped event lands."""
+        if not self._warm_slots:
+            return
+        log.info("player warm-up sweep: %d slot(s) never mapped",
+                 len(self._warm_slots))
+        for idx in list(self._warm_slots):
+            self._exec.submit("warm_stop", lambda _i=idx:
+                              self._warm_stop(_i),
+                              _VlcExecutor.PRIO_CONTROL)
 
     def _finish(self, error=None):
         h = self._handle
@@ -956,6 +1088,9 @@ class LibVlcBackend(PlayerBackend):
     def _exec_play(self, slot, spec):
         """EXECUTOR-SIDE: all native calls live here — media_new/options,
         set_media, play, fullscreen. Never call from a request thread."""
+        t0 = time.monotonic()
+        self._used_slots.add(slot)
+        self._warm_slots.discard(slot)
         p = self._ensure_player(slot)
         media = self._inst.media_new(spec["path"])
         for opt in spec["options"]:
@@ -967,6 +1102,10 @@ class LibVlcBackend(PlayerBackend):
                 p.set_fullscreen(True)
             except Exception:
                 pass
+        # timestamped arm cost — the cold-vs-warm commissioning metric:
+        # this is the span that sits inside a scene transition.
+        log.info("exec_play armed slot=%d in %dms (%s)", slot,
+                 int((time.monotonic() - t0) * 1000), spec["path"])
 
     def _kill_bake_proc(self):
         p = self._bake_proc
@@ -1010,6 +1149,8 @@ class LibVlcBackend(PlayerBackend):
             self._exec.submit("stop", self._stop_all_players,
                               _VlcExecutor.PRIO_CONTROL)
         self._active = nxt
+        self._warm_slots.discard(nxt)    # this slot's events are real now
+        self._cancel_vout_grace()
         self._player = self._players.get(nxt)
         self._holding = False
         self._last_filter = None
@@ -1060,6 +1201,7 @@ class LibVlcBackend(PlayerBackend):
     def stop(self):
         self._kill_bake_proc()
         self._cancel_swap_timer()
+        self._cancel_vout_grace()
         self._swap_pending = None
         self._holding = False
         self._exec.submit("stop", self._stop_all_players,
@@ -1073,9 +1215,11 @@ class LibVlcBackend(PlayerBackend):
         The underlay must go too or maintenance would still show black."""
         self._kill_bake_proc()
         self._cancel_swap_timer()
+        self._cancel_vout_grace()
         self._swap_pending = None
         self._holding = False
         self._underlay_wanted = False
+        self._warm_slots.clear()
 
         def _do():
             self._drop_underlay_now()
@@ -1385,10 +1529,15 @@ class MediaEngine:
         self._ensure_black_frame()
         self._prebake = {"running": False, "total": 0, "done": 0,
                          "failed": 0, "skipped": 0}
+        self._prebake_pending = []
+        self._prebake_lock = threading.Lock()
         # Persistent black underlay below every content vout — the first
         # window mapped, before any playback can expose the desktop.
         self.backend.set_underlay_source(self.black_frame)
         self.backend.ensure_underlay()
+        # Warm the content player slots behind the underlay — first
+        # execution transitions must not pay cold codec/vout init.
+        self.backend.warm_players(self.black_frame)
         log.info("media engine: backend=%s display=%s cfg=%s",
                  self.backend.name, self.display_size, self.display_cfg)
 
@@ -1607,8 +1756,6 @@ class MediaEngine:
         if self.display_cfg.get("positioning_mode", "bake") != "bake":
             return {"started": False,
                     "reason": "positioning_mode is not 'bake'"}
-        if self._prebake.get("running"):
-            return {"started": False, "reason": "prebake already running"}
         canvas_dir = Path(self.config.media_dir) / ".canvas"
         jobs, skipped = [], 0
         for a in assets or []:
@@ -1627,28 +1774,43 @@ class MediaEngine:
                 continue
             jobs.append({"asset_id": a.get("asset_id"),
                          "path": str(path), "plan": plan})
-        state = {"running": True, "total": len(jobs), "done": 0,
-                 "failed": 0, "skipped": skipped}
-        self._prebake = state
-        if not jobs:
-            state["running"] = False
-            return {"started": True, "total": 0, "skipped": skipped}
+        state = self._prebake
+        with self._prebake_lock:
+            if state.get("running"):
+                # merge into the in-flight run — deploy-time asset
+                # uploads arrive as one call per asset and must all
+                # reach the queue.
+                state["total"] += len(jobs)
+                state["skipped"] += skipped
+                self._prebake_pending.extend(jobs)
+                return {"started": True, "queued": len(jobs)}
+            state.update({"running": True, "total": len(jobs),
+                          "done": 0, "failed": 0, "skipped": skipped})
+            self._prebake_pending.extend(jobs)
+            if not jobs:
+                state["running"] = False
+                return {"started": True, "total": 0, "skipped": skipped}
 
         def work():
-            for j in jobs:
+            while True:
+                with self._prebake_lock:
+                    if not self._prebake_pending:
+                        state["running"] = False
+                        log.info("canvas prebake complete: %d baked, "
+                                 "%d skipped, %d failed", state["done"],
+                                 state["skipped"], state["failed"])
+                        return
+                    j = self._prebake_pending.pop(0)
                 ok, err = run_bake_sync(j["plan"])
                 if ok:
                     state["done"] += 1
                 else:
                     state["failed"] += 1
                     log.warning("prebake failed for %s: %s", j["path"], err)
-            state["running"] = False
-            log.info("canvas prebake complete: %d baked, %d skipped, "
-                     "%d failed", state["done"], state["skipped"],
-                     state["failed"])
         threading.Thread(target=work, daemon=True,
                          name="canvas-prebake").start()
-        return {"started": True, "total": len(jobs), "skipped": skipped}
+        return {"started": True, "total": state["total"],
+                "skipped": skipped}
 
     def prebake_status(self):
         return dict(self._prebake)

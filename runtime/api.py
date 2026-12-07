@@ -270,6 +270,10 @@ def create_api(runtime):
         runtime.events.log("checksum_verified",
                            f"asset {asset_id} stored ({size} bytes)",
                            correlation_id=_correlation())
+        # bake-mode deployments warm this asset's canvas at deploy time
+        # rather than mid-scene on first play — a no-op otherwise.
+        runtime.media.prebake_canvases(
+            [{"path": path, "meta": meta, "asset_id": asset_id}])
         return respond({"asset_id": asset_id, "checksum_sha256": digest,
                         "size": size, "checksum_verified": True}, 201)
 
