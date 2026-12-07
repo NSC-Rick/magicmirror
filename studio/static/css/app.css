@@ -202,6 +202,9 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
   z-index: 200; align-items: center; justify-content: center;
 }
 .modal-back.open { display: flex; }
+/* nested dialogs (e.g. asset picker above the cue editor) */
+.modal-back.nested { z-index: 210; }
+.modal-back.nested .modal { box-shadow: 0 8px 40px rgba(0,0,0,.5); }
 .modal {
   background: var(--bg-2); border: 1px solid var(--border);
   border-radius: var(--radius); padding: 24px; width: 480px;

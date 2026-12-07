@@ -174,7 +174,9 @@
 </div>
 
 <!-- ==================== asset picker modal ========================= -->
-<div class="modal-back" id="assetModal"><div class="modal" style="width:760px">
+<div class="modal-back nested" id="assetModal"
+     onclick="if(event.target===this)amClose()"><div class="modal"
+     style="width:760px">
   <h3 id="am_title">Choose an asset</h3>
   <div class="btn-row" style="gap:10px;align-items:end">
     <div><label>Search</label><input id="am_q" type="text" oninput="renderAssets()" style="width:150px"></div>
@@ -521,7 +523,7 @@ function ceType(){   // action-specific parameter fields
       <div><label>Character</label><select id="cp_char">${CHARACTERS.map(c=>`<option value="${c.id}" ${p.character_id===c.id||(!p.character_id&&c.id===EXP_CHAR)?'selected':''}>${esc(c.name)}</option>`).join('')}</select></div></div>
       <div class="form-row" id="cp_assetrow">
         <div style="flex:2"><label>Asset</label><div class="btn-row">
-        <button class="btn sm" onclick="openPicker('video+image','cp_asset')">Browse &amp; preview…</button>
+        <button class="btn sm" onclick="openPicker('video+image','cp_asset',event)">Browse &amp; preview…</button>
         <span id="cp_assetname" class="dim">${a?esc(a.name):'<span class="err">none selected</span>'}</span>
         </div></div></div>
       <div class="form-row" id="cp_catrow">
@@ -540,7 +542,7 @@ function ceType(){   // action-specific parameter fields
     <div class="form-row"><div><label><input type="checkbox" id="cp_loop" ${p.loop?'checked':''}> Loop</label></div>
     <div><label><input type="checkbox" id="cp_dlg" ${p.dialogue?'checked':''}> Dialogue (ducks background)</label></div>
     <div><label>Sim duration (ms)</label><input id="cp_simd" type="number" value="${p.sim_duration_ms||''}"></div></div>
-    <div class="dim">Optionally pin one asset: <button class="btn sm" onclick="openPicker('video+image','cp_asset')">Browse…</button>
+    <div class="dim">Optionally pin one asset: <button class="btn sm" onclick="openPicker('video+image','cp_asset',event)">Browse…</button>
     <span id="cp_assetname" class="dim">${(ASSETS.find(x=>x.id===p.asset_id)||{}).name||'—'}</span></div>`;
   } else if(t==='media.animation_state'){
     h=`<div class="form-row"><div><label>State</label><select id="cp_state">${['DORMANT','IDLE','AWAKE','SPEAKING','LISTENING','THINKING','REACTING'].map(x=>`<option ${p.state===x?'selected':''}>${x}</option>`).join('')}</select></div></div>`;
@@ -560,7 +562,7 @@ function ceType(){   // action-specific parameter fields
   } else if(t==='audio.play'||t==='audio.loop'||t==='audio.play_group'){
     const a=ASSETS.find(x=>x.id===p.asset_id);
     h=`<div class="form-row"><div style="flex:2"><label>Audio asset</label><div class="btn-row">
-      <button class="btn sm" onclick="openPicker('audio','cp_asset')">Browse…</button>
+      <button class="btn sm" onclick="openPicker('audio','cp_asset',event)">Browse…</button>
       <span id="cp_assetname" class="dim">${a?esc(a.name):(p.clip?'clip: '+esc(p.clip):'<span class="err">none</span>')}</span></div></div>
       <div><label>Bus</label><select id="cp_bus">${AUDIO_BUSES.map(b=>`<option value="${b}" ${p.bus===b?'selected':''}>${busLabel(b)}</option>`).join('')}</select></div></div>`;
     if(t==='audio.play_group')
@@ -672,13 +674,27 @@ function ceSave(){
   ceClose();renderCues();renderPreview();save();}
 
 // -------------------------------------------------------- asset picker
-let AM={field:null,selected:null};
-function openPicker(types,field){
-  AM={field,selected:null};
+let AM={field:null,selected:null,host:null,focus:null};
+function openPicker(types,field,ev){
+  AM={field,selected:null,
+      host:document.querySelector('.modal-back.open:not(#assetModal)'),
+      focus:(ev&&ev.target)||document.activeElement};
   am_type.value=types==='audio'?'audio':(types==='video+image'?'video+image':types);
   am_grid.innerHTML='';am_sel.textContent='';
-  renderAssets();assetModal.classList.add('open');}
-function amClose(){assetModal.classList.remove('open');}
+  renderAssets();assetModal.classList.add('open');
+  if(AM.host)AM.host.inert=true;
+  am_q.focus();}
+function amClose(){
+  assetModal.querySelectorAll('video,audio').forEach(m=>{try{m.pause();m.currentTime=0;}catch(e){}});
+  am_grid.innerHTML='';
+  assetModal.classList.remove('open');
+  if(AM.host){AM.host.inert=false;AM.host=null;}
+  const back=(AM.focus&&AM.focus.isConnected)?AM.focus:null;
+  if(back)back.focus();
+  AM.focus=null;}
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&assetModal.classList.contains('open')){
+    e.stopPropagation();amClose();}});
 function renderAssets(){
   const q=am_q.value.toLowerCase(),ch=am_char.value,cat=am_cat.value,
         ty=am_type.value,av=am_avail.value;

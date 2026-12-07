@@ -239,3 +239,55 @@ def test_rehearsal_no_hardware_touch(client):
                     json={"experience_id": _mk(client)})
     # experience has no definition -> rejected, can't accidentally run
     assert r.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# modal stacking — asset picker over cue editor (v0.7.3)
+# ---------------------------------------------------------------------------
+
+import re
+from pathlib import Path
+
+_TPL = Path(__file__).resolve().parent.parent / \
+    "studio" / "templates" / "experience_lab.html"
+_CSS = Path(__file__).resolve().parent.parent / \
+    "studio" / "static" / "css" / "app.css"
+
+
+def test_asset_modal_is_nested_layer():
+    src = _TPL.read_text(encoding="utf-8")
+    m = re.search(r'<div class="([^"]+)" id="assetModal"', src)
+    assert m and "nested" in m.group(1), \
+        "assetModal must carry the nested class to stack over cueModal"
+    css = _CSS.read_text(encoding="utf-8")
+    base = re.search(r"\.modal-back\s*{[^}]*z-index:\s*(\d+)", css)
+    nest = re.search(r"\.modal-back\.nested\s*{[^}]*z-index:\s*(\d+)",
+                     css)
+    assert base and nest
+    assert int(nest.group(1)) > int(base.group(1))
+
+
+def _fn(src, name):
+    """Extract a JS function body up to the next top-level function."""
+    body = src.split(f"function {name}", 1)[1]
+    return body.split("\nfunction ", 1)[0]
+
+
+def test_asset_modal_close_releases_media_and_focus():
+    src = _TPL.read_text(encoding="utf-8")
+    close = _fn(src, "amClose()")
+    assert "pause()" in close and "currentTime=0" in close
+    assert "innerHTML=''" in close or 'innerHTML=""' in close
+    assert "inert=false" in close
+    opener = _fn(src, "openPicker(")
+    assert "inert=true" in opener       # host dialog inert while picker up
+    assert "Escape" in src              # Esc cancels back to cue editor
+
+
+def test_asset_pick_preserves_cue_edits():
+    """amPick only touches cue.params.asset_id — the in-memory CE.cue
+    holds all unsaved cue edits across the nested dialog."""
+    src = _TPL.read_text(encoding="utf-8")
+    pick = _fn(src, "amPick()")
+    assert "CE.cue.params.asset_id" in pick
+    assert "cueModal.classList.remove" not in pick
