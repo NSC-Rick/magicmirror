@@ -327,6 +327,10 @@ def create_api(runtime):
 
     @bp.route("/playback/volume", methods=["POST"])
     def volume():
+        """Operator volume = character_media bus level. The AudioEngine
+        mixer is the single writer to the player — effective output is
+        master × bus × duck, applied identically to manual and directed
+        playback."""
         p = request.get_json(force=True, silent=True) or {}
         try:
             level = int(p.get("volume"))
@@ -334,10 +338,13 @@ def create_api(runtime):
                 raise ValueError
         except (TypeError, ValueError):
             return fail(C.ERR_VALIDATION, "volume must be an integer 0-100")
-        runtime.media.set_volume(level)
-        runtime.events.log("playback_stopped", f"volume set to {level}",
+        runtime.audio.set_volume(C.AUDIO_BUS_MEDIA, level)
+        runtime.events.log("playback_volume",
+                           f"media bus volume set to {level}",
                            correlation_id=_correlation())
-        return respond({"volume": runtime.media.volume})
+        return respond({"bus": C.AUDIO_BUS_MEDIA, "level": level,
+                        "volume": level,
+                        "effective": runtime.media.volume})
 
     # -- character -------------------------------------------------------------
 

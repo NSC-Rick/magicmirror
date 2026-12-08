@@ -18,10 +18,11 @@ __all__ = ["INTERACTION_DEFAULTS", "InteractionEngine", "make_provider",
 
 def create_interaction_engine(cfg=None, events_log=None,
                               on_director_event=None,
-                              playback_active=None):
+                              playback_active=None, persist_cb=None):
     """Runtime wiring entry point."""
     cfg = cfg or {}
     engine = InteractionEngine(cfg=cfg, events_log=events_log,
                                on_director_event=on_director_event,
-                               playback_active=playback_active)
+                               playback_active=playback_active,
+                               persist_cb=persist_cb)
     return engine

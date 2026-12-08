@@ -144,12 +144,13 @@ class InteractionEngine:
 
     def __init__(self, provider=None, events_log=None, cfg=None,
                  on_director_event=None, playback_active=None,
-                 now=None, auto_tick=True):
+                 now=None, auto_tick=True, persist_cb=None):
         self._lock = threading.RLock()
         self._events = events_log          # EventLog.log signature
         self._director_event = on_director_event
         self._playback_active = playback_active or (lambda: False)
         self._now = now or time.time
+        self._persist_cb = persist_cb      # system-level config save hook
         self._cfg, self._cfg_errors = validate_interaction_config(cfg)
         self.provider = provider or make_provider(self._cfg)
         self.provider.on_level = self.on_level
@@ -357,6 +358,11 @@ class InteractionEngine:
                     "ambient_dbfs": self.provider.ambient_dbfs,
                     "sensitivity": self.provider.sensitivity,
                     "device": self.provider.device}
+        if applied and self._persist_cb:
+            try:
+                self._persist_cb(dict(self._cfg))
+            except Exception:
+                pass
         if errors:
             return {"applied": applied, "errors": errors,
                     "readback": readback}

@@ -293,7 +293,7 @@ class AudioEngine:
     """
 
     def __init__(self, backend, on_event=None, now=None, config=None,
-                 media_volume_cb=None, auto_thread=True):
+                 media_volume_cb=None, persist_cb=None, auto_thread=True):
         self.backend = backend
         self.on_event = on_event or (lambda *_: None)
         self.now = now or time.monotonic
@@ -302,10 +302,23 @@ class AudioEngine:
         self.simulated = backend.simulated
         self.master = {"volume": int(cfg.get("master_volume",
                                             C.AUDIO_DEFAULT_MASTER)),
-                       "muted": False}
+                       "muted": bool(cfg.get("master_muted", False))}
         self.ceiling = int(cfg.get("max_output", C.AUDIO_MAX_OUTPUT))
-        self.buses = {b: {"volume": 80, "muted": False, "soloed": False}
-                      for b in C.AUDIO_BUSES if b != C.AUDIO_BUS_MASTER}
+        # Bus seed may come from config.yaml or a persisted mixer file;
+        # invalid values clamp to deterministic defaults.
+        saved_buses = cfg.get("buses") or {}
+        self.buses = {}
+        for b in C.AUDIO_BUSES:
+            if b == C.AUDIO_BUS_MASTER:
+                continue
+            sb = saved_buses.get(b) or {}
+            try:
+                vol = max(0, min(100, int(sb.get("volume", 80))))
+            except (TypeError, ValueError):
+                vol = 80
+            self.buses[b] = {"volume": vol,
+                             "muted": bool(sb.get("muted", False)),
+                             "soloed": bool(sb.get("soloed", False))}
         self.duck_policy = dict(cfg.get("ducking") or {
             "enabled": True,
             "trigger_buses": [C.AUDIO_BUS_VOICE],
@@ -317,13 +330,15 @@ class AudioEngine:
         self._rng = random.Random(cfg.get("rng_seed"))
         self._lock = threading.RLock()
         self._duck_active = set()           # inst ids currently ducking
-        self._duck_holds = set()            # manual duck sources (video
+        self._duck_holds = {}               # key -> source bus | None:
+                                            # manual duck sources (video
                                             # dialogue, operator holds)
         self._bus_duck_pct = {}             # bus -> current duck ramp pct
         self._stop = threading.Event()
         self._thread = None
         self._media_cb = media_volume_cb    # character_media -> video vol
         self._media_pushed = None           # last pct sent to the player
+        self._persist_cb = persist_cb       # mixer-state save hook
         if auto_thread:
             self._ensure_thread()
 
@@ -455,32 +470,44 @@ class AudioEngine:
             self._push_media_volume()
 
     # ------------------------------------------------------------ ducking
-    def _duck_sources(self):
-        """Instances that currently trigger ducking."""
+    def _duck_source_buses(self):
+        """Buses that currently trigger ducking. A source is listed by
+        the bus it lives on; a bus=None hold is an anonymous operator
+        source that ducks every target."""
         trig = set(self.duck_policy.get("trigger_buses") or [])
-        return ([i for i in self._instances.values()
+        return ([i.bus for i in self._instances.values()
                  if i.state == "playing" and
                  (i.bus in trig or i.dialogue)] +
-                list(self._duck_holds))
+                list(self._duck_holds.values()))
 
-    def duck_hold(self, key):
+    def duck_hold(self, key, bus=None):
         """Manual duck source — e.g. embedded dialogue in a video cue.
-        Ref-counted by key; released via duck_release."""
-        self._duck_holds.add(key)
+        Ref-counted by key; released via duck_release. `bus` marks the
+        source's own bus: a source never ducks its own bus (a dialogue
+        clip must not mute itself) while every other target ducks."""
+        self._duck_holds[key] = bus
 
     def duck_release(self, key):
-        self._duck_holds.discard(key)
+        self._duck_holds.pop(key, None)
+
+    def duck_release_all(self):
+        """Drop every manual hold — abort/e-stop/safe-state cleanup so
+        duck state can never leak into the next experience or play."""
+        self._duck_holds.clear()
 
     def _apply_ducking(self, now):
         if not self.duck_policy.get("enabled", True):
             targets = []
         else:
             targets = self.duck_policy.get("targets") or []
-        active = bool(self._duck_sources())
+        sources = self._duck_source_buses()
         amount = int(self.duck_policy.get("amount_pct", 60))
         attack = max(1, int(self.duck_policy.get("attack_ms", 150)))
         release = max(1, int(self.duck_policy.get("release_ms", 400)))
         for bus in targets:
+            # Source-aware: a source ducks every target EXCEPT its own
+            # bus (None = anonymous operator source, ducks all).
+            active = any(src != bus for src in sources)
             cur = self._bus_duck_pct.get(bus, 0.0)
             goal = amount if active else 0.0
             if goal == cur:
@@ -622,8 +649,9 @@ class AudioEngine:
             inst.effective_override = inst.ramp["from"]
         return True
 
-    def set_volume(self, bus, pct):
-        """bus='master' or a logical bus; reapplies to live instances."""
+    def set_volume(self, bus, pct, persist=True):
+        """bus='master' or a logical bus; reapplies to live instances.
+        persist=False for transient (cue/experience) changes."""
         with self._lock:
             if bus == C.AUDIO_BUS_MASTER:
                 self.master["volume"] = max(0, min(100, int(pct)))
@@ -632,8 +660,10 @@ class AudioEngine:
             else:
                 raise AudioError(f"unknown bus '{bus}'")
             self._reapply(bus)
+        if persist:
+            self._persist()
 
-    def set_mute(self, bus, muted):
+    def set_mute(self, bus, muted, persist=True):
         with self._lock:
             if bus == C.AUDIO_BUS_MASTER:
                 self.master["muted"] = bool(muted)
@@ -642,21 +672,41 @@ class AudioEngine:
             else:
                 raise AudioError(f"unknown bus '{bus}'")
             self._reapply(bus)
+        if persist:
+            self._persist()
 
-    def set_solo(self, bus, soloed):
+    def set_solo(self, bus, soloed, persist=True):
         """Solo a bus: every other non-master bus is gated silent."""
         with self._lock:
             if bus == C.AUDIO_BUS_MASTER or bus not in self.buses:
                 raise AudioError(f"cannot solo bus '{bus}'")
             self.buses[bus]["soloed"] = bool(soloed)
             self._reapply(None)   # solo gates ALL buses, not just this one
+        if persist:
+            self._persist()
 
-    def set_ducking(self, policy):
+    def set_ducking(self, policy, persist=True):
         with self._lock:
             self.duck_policy.update(policy or {})
             if not self.duck_policy.get("enabled", True):
                 self._bus_duck_pct.clear()
                 self._reapply(None)
+        if persist:
+            self._persist()
+
+    def _persist(self):
+        """Snapshot mixer state via the runtime's save hook. Fire-and-
+        forget — persistence failure must never break playback."""
+        if not self._persist_cb:
+            return
+        try:
+            self._persist_cb({
+                "master_volume": self.master["volume"],
+                "master_muted": self.master["muted"],
+                "buses": {b: dict(v) for b, v in self.buses.items()},
+                "ducking": dict(self.duck_policy)})
+        except Exception:
+            log.exception("audio mixer persist failed")
 
     def _reapply(self, bus):
         for inst in self._instances.values():
@@ -698,6 +748,8 @@ class AudioEngine:
                 "linked": bool(self._media_cb),
             },
             "duck_pct": dict(self._bus_duck_pct),
+            "duck_holds": dict(self._duck_holds),
+            "persisted": bool(self._persist_cb),
             "duck_policy": dict(self.duck_policy),
             "instances": [
                 {"id": i.id, "bus": i.bus, "asset_id": i.asset_id,
@@ -731,7 +783,7 @@ class AudioEngine:
 
 
 def create_audio_engine(config, events, now=None, auto_thread=True,
-                        media_volume_cb=None):
+                        media_volume_cb=None, persist_cb=None):
     """Factory honoring config['audio'] — backend: auto|vlc|simulated."""
     acfg = dict((config or {}).get("audio") or {})
     kind = acfg.get("backend", "auto")
@@ -750,6 +802,7 @@ def create_audio_engine(config, events, now=None, auto_thread=True,
                                   available=acfg.get("available", True))
     engine = AudioEngine(backend, now=now, config=acfg,
                          media_volume_cb=media_volume_cb,
+                         persist_cb=persist_cb,
                          auto_thread=auto_thread)
 
     def _emit(etype, message, data=None):

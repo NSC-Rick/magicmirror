@@ -5,6 +5,67 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.5] — 2026-12-10
+
+### Fixed — Sprint 7B architectural consolidation (audio + persistence)
+
+- **Dialogue video no longer ducks itself.** A `dialogue:true` media
+  cue raises `audio.duck_hold` — but the duck policy's target list
+  includes `character_media`, so the clip's own embedded audio was
+  attenuated ~60% for its entire duration (≈48% → ≈19% player volume).
+  Dashboard playback, which raises no hold, sounded ~2.5× louder on
+  the same asset — the "barely audible in experiences" commissioning
+  defect. Duck holds now carry their **source bus**
+  (`duck_hold(key, bus=...)`); a source ducks every configured target
+  *except* its own bus. Legitimate cross-bus ducking is preserved:
+  a `character_voice` instance still ducks the media bed, and a
+  `character_media`-sourced hold still ducks ambience/music/sfx.
+  Holds with no bus remain anonymous operator sources that duck all
+  targets (unchanged semantics).
+- **Duck holds can no longer leak.** A cue that failed after dispatch
+  never had `sub.cancel` invoked — its hold lived for the rest of the
+  run. `_fail_cue` now calls `sub.cancel`, and `MediaSubsystem.
+  safe_state` releases all holds (`duck_release_all`), covering
+  completion, cancellation, failure, abort and e-stop paths.
+- **Single writer to player volume.** `POST /api/v1/playback/volume`
+  previously wrote the VLC level directly, fighting the mixer's
+  `media_volume_cb` pushes (whichever ran last won). It now writes the
+  `character_media` bus level through the AudioEngine — the same
+  contract Audio Lab and directed cues use — so effective output is
+  `master × bus × duck` under every path. Response adds `level`
+  (requested) and `effective` (applied) fields. Both seamless player
+  slots continue to inherit the mixer level via the existing
+  `set_volume` fan-out. **Behavior note:** the endpoint now expresses
+  bus level — a requested value resolves through the master gain, so
+  commissioned masters below 100 yield lower effective output for the
+  same slider value.
+- **Mixer + interaction config persist across restarts.** Mixer state
+  (master, per-bus volume/mute/solo, duck policy) saves to
+  `<media_dir>/.audio.json` on every operator write and is restored at
+  boot, beating the `config.yaml` `audio:` seed. Interaction config
+  (`sensitivity`, EOS margins, timeouts, device) saves to
+  `.interaction.json` on `POST /interaction/config` and is validated
+  on load — corrupt or out-of-bounds files fall back to deterministic
+  defaults with a warning, never silently resetting commissioned
+  values. Cue/preset/experience-scoped mixer changes pass
+  `persist=False`, so transient orchestration can't overwrite saved
+  commissioning state.
+- **Studio shows device truth.** `/audio/status` gains `persisted`
+  and `duck_holds` fields; Audio Lab now badges mixer state
+  "saved on device" vs "session only", distinguishing Studio-local
+  presets from active Runtime settings.
+
+### Regression tests — +17 (575 total)
+
+Source-bus exemption + background duck/restore · cross-bus voice→media
+ducking preserved · overlapping holds resolve correctly ·
+`duck_release_all` · cue→hold bus marking + cancel/safe-state release ·
+`_fail_cue` releases resources · mixer persist callback + transient
+(non-persisted) writes · bus seed/restore incl. invalid-value defaults ·
+`/playback/volume` mixer routing + `.audio.json` write ·
+`.interaction.json` round-trip across "restart" + corrupt/invalid file
+fallback.
+
 ## [0.7.4] — 2026-12-10
 
 ### Fixed — Farewell clip skipped + cold-run transition flash

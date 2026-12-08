@@ -242,7 +242,7 @@ def test_safe_state_silences(eng):
     eng.duck_hold("h")
     eng.safe_state()
     assert eng._instances == {}
-    assert eng._duck_holds == set()
+    assert eng._duck_holds == {}
 
 
 def test_snapshot_shape(eng):
@@ -569,3 +569,127 @@ def test_runtime_audio_solo_endpoint(runtime_client):
     ml = snap["data"]["audio"]["media_link"]
     assert ml["linked"] is True and ml["effective_pct"] == 0
     assert "player_pct" in ml               # applied-level diagnostic
+
+
+# ===========================================================================
+# Sprint 7B — source-aware ducking + mixer persistence
+# ===========================================================================
+
+def test_media_dialogue_hold_does_not_duck_own_bus(eng_media):
+    """dialogue:true video cue → duck_hold(bus=character_media): the
+    clip must NOT mute itself; the other targets still duck."""
+    eng_media.duck_hold("f_clip", bus=C.AUDIO_BUS_MEDIA)
+    drive(eng_media, 0.5)
+    assert eng_media._bus_duck_pct.get(C.AUDIO_BUS_MEDIA, 0) == 0
+    assert eng_media.pushed[-1] == 48          # 60×80 — full level
+    assert eng_media._bus_duck_pct.get(C.AUDIO_BUS_AMBIENCE, 0) > 50
+    eng_media.duck_release("f_clip")
+    drive(eng_media, 1.0)
+    assert eng_media._bus_duck_pct.get(C.AUDIO_BUS_AMBIENCE, 0) < 5
+
+
+def test_voice_dialogue_ducks_media_bus(eng_media):
+    """Legitimate cross-bus ducking: a character_voice instance still
+    ducks the video bed (the scenario a global exemption would break)."""
+    eng_media.play(source="sim://voice", bus=C.AUDIO_BUS_VOICE,
+                   duration_s=5, dialogue=True)
+    drive(eng_media, 0.5)
+    assert eng_media._bus_duck_pct.get(C.AUDIO_BUS_MEDIA, 0) > 50
+    assert eng_media.pushed[-1] < 30           # ≈48×0.4
+
+
+def test_overlapping_holds_source_aware(eng_media):
+    """Two holds: media hold exempts media, voice hold still ducks it.
+    Releasing the voice hold restores media while the media hold
+    continues ducking background buses."""
+    eng_media.duck_hold("vid", bus=C.AUDIO_BUS_MEDIA)
+    eng_media.duck_hold("op", bus=C.AUDIO_BUS_VOICE)
+    drive(eng_media, 0.5)
+    assert eng_media._bus_duck_pct.get(C.AUDIO_BUS_MEDIA, 0) > 50
+    eng_media.duck_release("op")
+    drive(eng_media, 1.0)
+    assert eng_media._bus_duck_pct.get(C.AUDIO_BUS_MEDIA, 0) < 5
+    assert eng_media.pushed[-1] > 44         # converging back to 48
+    assert eng_media._bus_duck_pct.get(C.AUDIO_BUS_AMBIENCE, 0) > 50
+    eng_media.duck_release_all()
+    drive(eng_media, 1.0)
+    assert eng_media._bus_duck_pct.get(C.AUDIO_BUS_AMBIENCE, 0) < 5
+
+
+def test_duck_release_all(eng):
+    eng.duck_hold("a", bus=C.AUDIO_BUS_MEDIA)
+    eng.duck_hold("b")                        # anonymous operator hold
+    eng.duck_release_all()
+    assert eng._duck_holds == {}
+
+
+def test_media_cue_hold_marks_source_bus(runtime_ctx):
+    """MediaSubsystem.execute marks the hold's source bus so the
+    engine can exempt it — the actual defect path from commissioning."""
+    from runtime.subsystems import MediaSubsystem
+    sub = MediaSubsystem(runtime_ctx)
+    cue = {"id": "f_clip", "type": "media.play",
+           "params": {"path": "farewell.mp4", "dialogue": True}}
+    ok_, _ = sub.execute(cue, {})
+    assert ok_
+    assert runtime_ctx.audio._duck_holds == {"f_clip": C.AUDIO_BUS_MEDIA}
+    sub.cancel(cue)
+    assert runtime_ctx.audio._duck_holds == {}
+
+
+def test_media_safe_state_releases_all_holds(runtime_ctx):
+    """Abort/e-stop cleanup — no duck state leaks into the next play."""
+    from runtime.subsystems import MediaSubsystem
+    runtime_ctx.audio.duck_hold("a", bus=C.AUDIO_BUS_MEDIA)
+    runtime_ctx.audio.duck_hold("b")
+    MediaSubsystem(runtime_ctx).safe_state()
+    assert runtime_ctx.audio._duck_holds == {}
+
+
+# ------------------------------------------------------------- persistence
+
+def test_persist_cb_fires_on_mixer_writes():
+    saved = []
+    e = AudioEngine(SimAudioBackend(), auto_thread=False,
+                    persist_cb=saved.append)
+    e.set_volume("master", 70)
+    e.set_volume(C.AUDIO_BUS_AMBIENCE, 33)
+    e.set_mute(C.AUDIO_BUS_SFX, True)
+    e.set_ducking({"amount_pct": 40})
+    payload = saved[-1]
+    assert payload["master_volume"] == 70
+    assert payload["buses"][C.AUDIO_BUS_AMBIENCE]["volume"] == 33
+    assert payload["buses"][C.AUDIO_BUS_SFX]["muted"] is True
+    assert payload["ducking"]["amount_pct"] == 40
+
+
+def test_transient_writes_do_not_persist():
+    """Cue/experience-scoped mixer writes (persist=False) never reach
+    the persisted commissioned state."""
+    saved = []
+    e = AudioEngine(SimAudioBackend(), auto_thread=False,
+                    persist_cb=saved.append)
+    e.set_volume(C.AUDIO_BUS_SFX, 10, persist=False)
+    e.set_ducking({"amount_pct": 10}, persist=False)
+    e.set_mute(C.AUDIO_BUS_SFX, True, persist=False)
+    assert saved == []
+
+
+def test_engine_restores_persisted_buses():
+    cfg = {"master_volume": 70, "master_muted": True,
+           "buses": {"ambience": {"volume": 33, "muted": True},
+                     "sound_effects": {"volume": "bogus"}},
+           "ducking": {"amount_pct": 40}}
+    e = AudioEngine(SimAudioBackend(), auto_thread=False, config=cfg)
+    assert e.master == {"volume": 70, "muted": True}
+    assert e.buses[C.AUDIO_BUS_AMBIENCE]["volume"] == 33
+    assert e.buses[C.AUDIO_BUS_AMBIENCE]["muted"] is True
+    assert e.buses[C.AUDIO_BUS_SFX]["volume"] == 80   # invalid → default
+    assert e.duck_policy["amount_pct"] == 40
+
+
+def test_snapshot_reports_persistence_and_holds(eng):
+    snap = eng.snapshot()
+    assert snap["persisted"] is False          # no cb wired in fixture
+    eng.duck_hold("x", bus=C.AUDIO_BUS_MEDIA)
+    assert eng.snapshot()["duck_holds"] == {"x": C.AUDIO_BUS_MEDIA}

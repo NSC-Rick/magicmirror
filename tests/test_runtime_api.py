@@ -116,3 +116,97 @@ def test_no_shell_endpoint(runtime_client):
     r = runtime_client.post("/api/v1/system/exec",
                             json={"cmd": "id"}, headers=AUTH)
     assert r.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Sprint 7B — single volume writer + runtime state persistence
+# ---------------------------------------------------------------------------
+
+def _mk_rt(tmp_path, subdir="rt", **over):
+    from runtime.main import create_app as create_runtime_app
+    from runtime.config import Config as RuntimeConfig
+    cfg = RuntimeConfig(dict({
+        "device_id": "t7b", "api_token": "test-token",
+        "media_dir": str(tmp_path / subdir),
+        "log_file": str(tmp_path / "logs" / f"{subdir}.log"),
+        "player": "null", "state_timeouts": {}}, **over))
+    return create_runtime_app(cfg)
+
+
+def test_volume_routes_through_mixer(tmp_path):
+    """/playback/volume writes the character_media BUS; the mixer is
+    the only writer to the player (master×bus×duck)."""
+    import json as _json
+    app = _mk_rt(tmp_path)
+    c = app.test_client()
+    r = c.post("/api/v1/playback/volume", json={"volume": 50},
+               headers=AUTH)
+    assert r.status_code == 200
+    ctx = app.ctx
+    assert ctx.audio.buses["character_media"]["volume"] == 50
+    ml = ctx.audio.snapshot()["media_link"]
+    assert ml["effective_pct"] == 30         # master 60 × bus 50
+    assert ml["pushed_pct"] == 30            # reached the player
+    saved = _json.loads((tmp_path / "rt" / ".audio.json").read_text())
+    assert saved["buses"]["character_media"]["volume"] == 50
+
+
+def test_mixer_state_restored_on_restart(tmp_path):
+    import json as _json
+    md = tmp_path / "rt"
+    md.mkdir(parents=True)
+    (md / ".audio.json").write_text(_json.dumps({
+        "master_volume": 42, "master_muted": False,
+        "buses": {"ambience": {"volume": 25, "muted": True}},
+        "ducking": {"amount_pct": 33}}))
+    app = _mk_rt(tmp_path)
+    ctx = app.ctx
+    assert ctx.audio.master["volume"] == 42
+    assert ctx.audio.buses["ambience"]["volume"] == 25
+    assert ctx.audio.buses["ambience"]["muted"] is True
+    assert ctx.audio.buses["sound_effects"]["volume"] == 80  # → default
+    assert ctx.audio.duck_policy["amount_pct"] == 33
+
+
+def test_corrupt_audio_state_ignored(tmp_path):
+    md = tmp_path / "rt"
+    md.mkdir(parents=True)
+    (md / ".audio.json").write_text("{not valid json")
+    app = _mk_rt(tmp_path)
+    assert app.ctx.audio.master["volume"] == 60
+    assert app.ctx.audio.buses["ambience"]["volume"] == 80
+
+
+def test_interaction_config_persists_across_restart(tmp_path):
+    import json as _json
+    app = _mk_rt(tmp_path)
+    c = app.test_client()
+    r = c.post("/api/v1/interaction/config",
+               json={"sensitivity": 80, "end_silence_ms": 900},
+               headers=AUTH)
+    assert r.status_code == 200
+    saved = _json.loads(
+        (tmp_path / "rt" / ".interaction.json").read_text())
+    assert saved["sensitivity"] == 80
+    assert saved["end_silence_ms"] == 900
+    app2 = _mk_rt(tmp_path, subdir="rt")     # same media_dir = "restart"
+    assert app2.ctx.interaction._cfg["sensitivity"] == 80
+    assert app2.ctx.interaction._cfg["end_silence_ms"] == 900
+
+
+def test_corrupt_interaction_state_ignored(tmp_path):
+    md = tmp_path / "rt"
+    md.mkdir(parents=True)
+    (md / ".interaction.json").write_text('["not", "a", "dict"]')
+    app = _mk_rt(tmp_path)
+    assert app.ctx.interaction._cfg["sensitivity"]  # defaults load fine
+
+
+def test_invalid_persisted_interaction_values_rejected(tmp_path):
+    import json as _json
+    md = tmp_path / "rt"
+    md.mkdir(parents=True)
+    (md / ".interaction.json").write_text(_json.dumps({
+        "min_speech_ms": 5}))                # below bound → all dropped
+    app = _mk_rt(tmp_path)
+    assert app.ctx.interaction._cfg["min_speech_ms"] == 300

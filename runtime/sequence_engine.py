@@ -16,6 +16,8 @@ class SequenceEngine:
         self.media = media_engine
         self.log = event_log
         self.assets = asset_manager
+        self.audio = None                  # late-bound — mixer is the
+                                           # volume writer when present
         self._thread = None
         self._cancel = threading.Event()
         self._running_id = None
@@ -79,7 +81,12 @@ class SequenceEngine:
         elif action == C.ACTION_WAIT:
             self._sleep(float(p.get("seconds", 0)))
         elif action == C.ACTION_SET_VOLUME:
-            self.media.set_volume(int(p.get("volume", 60)))
+            level = int(p.get("volume", 60))
+            if self.audio:                 # mixer-owned single writer
+                self.audio.set_volume(C.AUDIO_BUS_MEDIA, level,
+                                      persist=False)
+            else:
+                self.media.set_volume(level)
         elif action == C.ACTION_SET_STATE:
             target = p.get("state")
             if self.sm.can(target):

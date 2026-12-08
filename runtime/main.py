@@ -51,20 +51,42 @@ class RuntimeContext:
         # video. character_media bus level drives the libVLC video
         # player's audio so embedded dialogue ducks with the mix.
         from .audio_engine import create_audio_engine
+        self._audio_file = Path(config.media_dir) / ".audio.json"
+        acfg = dict(getattr(config, "audio", {}) or {})
+        saved_audio = self._load_json(self._audio_file)
+        if saved_audio:                     # persisted mixer wins over
+            acfg.update(saved_audio)        # the config.yaml seed
         self.audio = create_audio_engine(
-            {"audio": dict(getattr(config, "audio", {}) or {})},
+            {"audio": acfg},
             self.events,
-            media_volume_cb=lambda pct: self.media.set_volume(pct))
+            media_volume_cb=lambda pct: self.media.set_volume(pct),
+            persist_cb=lambda s: self._save_json(self._audio_file, s))
         self.audio.on_event = self._on_audio_event
+        self.sequences.audio = self.audio
         self.audio_presets = {}
         # Guest Interaction Engine — detection sessions + interaction.*
         # events; capture runs on provider threads, never the director.
         from .interaction import create_interaction_engine
+        self._interaction_file = (Path(config.media_dir)
+                                / ".interaction.json")
+        icfg = dict(getattr(config, "interaction", {}) or {})
+        saved_ie = self._load_json(self._interaction_file)
+        if saved_ie:
+            from .interaction.engine import validate_interaction_config
+            clean, errs = validate_interaction_config({**icfg,
+                                                       **saved_ie})
+            if errs:
+                log.warning("persisted interaction config invalid "
+                            "(%s) — using config.yaml defaults", errs)
+            else:
+                icfg = clean
         self.interaction = create_interaction_engine(
-            getattr(config, "interaction", {}),
+            icfg,
             events_log=self.events,
             on_director_event=self._on_interaction_event,
-            playback_active=self._audio_surface_active)
+            playback_active=self._audio_surface_active,
+            persist_cb=lambda s: self._save_json(
+                self._interaction_file, s))
         # Experience Director — orchestration on top of existing engines.
         from .experience_director import ExperienceDirector
         from .subsystems import build_subsystems
@@ -366,6 +388,23 @@ class RuntimeContext:
     def save_experiences(self):
         try:
             self._exp_file.write_text(json.dumps(self.experiences, indent=2))
+        except OSError:
+            pass
+
+    # -- small persisted-state helpers (.audio.json / .interaction.json) --------
+
+    def _load_json(self, path):
+        """Return dict from a persisted-state file, or None. Missing and
+        corrupt files fall back to code defaults — never fatal."""
+        try:
+            data = json.loads(path.read_text())
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def _save_json(self, path, payload):
+        try:
+            path.write_text(json.dumps(payload, indent=2))
         except OSError:
             pass
 

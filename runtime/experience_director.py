@@ -163,7 +163,7 @@ class ExperienceDirector:
         if groups and hasattr(audio, "register_groups"):
             audio.register_groups(groups)
         if exp.get("audio_ducking") and getattr(audio, "engine", None):
-            audio.engine.set_ducking(exp["audio_ducking"])
+            audio.engine.set_ducking(exp["audio_ducking"], persist=False)
         cfg = exp.get("activation") or {}
         self._sensor_cfg.update({k: v for k, v in cfg.items()
                                  if k in self._sensor_cfg})
@@ -782,6 +782,12 @@ class ExperienceDirector:
 
     def _fail_cue(self, cs, why):
         cs["status"] = CUE_FAILED
+        sub = self._sub_for(cs["def"])
+        if sub:                          # release cue-held resources
+            try:                         # (duck holds etc.) — a failed
+                sub.cancel(cs["def"])    # cue must not leak mixer state
+            except Exception:
+                pass
         res = cs["resource"]
         if res and self._exec["resources"].get(res) == cs["def"]["id"]:
             del self._exec["resources"][res]

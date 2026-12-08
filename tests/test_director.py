@@ -716,3 +716,37 @@ def test_stale_stop_skip_reproduces_defect_semantics(monkeypatch, tmp_path):
             if ctx.director.snapshot()["state"] == "idle":
                 break
             time.sleep(0.05)
+
+
+# ---------------------------------------------------------------------------
+# Sprint 7B — failed cues must release cue-held resources (duck holds)
+# ---------------------------------------------------------------------------
+
+class _CancelRec(SimulatedSubsystem):
+    def __init__(self, name):
+        super().__init__(name)
+        self.cancelled = []
+
+    def cancel(self, cue):
+        self.cancelled.append(cue["id"])
+
+
+def test_failed_cue_releases_held_resources():
+    """_fail_cue previously never called sub.cancel — a dialogue media
+    cue failing mid-run leaked its duck hold into the rest of the run."""
+    clk = Clock()
+    sub = _CancelRec("media")
+    evts = EventManager(capacity=100)
+    d = ExperienceDirector({"media": sub}, evts, now=clk, device_id="t",
+                           auto_thread=False)
+    d.deploy({"experience": {"id": "e1", "entry_scene": "s",
+                             "activation": {"auto": False}},
+              "scenes": [{"id": "s", "completion": "manual",
+                          "cues": [{"id": "c1", "type": "media.play",
+                                    "params": {}, "timeout_ms": 100,
+                                    "completion": {"type": "adapter"}}],
+                          "transitions": []}]})
+    d.start("e1")
+    assert sub.dispatched
+    d._fail_cue(d._exec["cues"]["c1"], "test-failure")
+    assert sub.cancelled == ["c1"]

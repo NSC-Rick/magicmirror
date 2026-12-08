@@ -44,7 +44,8 @@ class MediaSubsystem(SubsystemAdapter):
                                 label=p.get("label"), corr=corr,
                                 internal=True)
             if p.get("dialogue"):
-                self.ctx.audio.duck_hold(cue["id"])
+                self.ctx.audio.duck_hold(cue["id"],
+                                         bus=C.AUDIO_BUS_MEDIA)
             return True, f"playing {aid or path}"
         if t == "media.play_category":
             res = self.ctx.play_category(
@@ -52,7 +53,8 @@ class MediaSubsystem(SubsystemAdapter):
                 asset_id=p.get("asset_id"), loop=bool(p.get("loop")),
                 selection=p.get("selection"), corr=corr, internal=True)
             if res.get("triggered") and p.get("dialogue"):
-                self.ctx.audio.duck_hold(cue["id"])
+                self.ctx.audio.duck_hold(cue["id"],
+                                         bus=C.AUDIO_BUS_MEDIA)
             return bool(res.get("triggered")), res.get("error") or \
                 f"category {p.get('category')}"
         return False, f"unknown media cue {t}"
@@ -74,6 +76,10 @@ class MediaSubsystem(SubsystemAdapter):
     def safe_state(self):
         try:
             self.ctx.go_dormant()
+        except Exception:
+            pass
+        try:
+            self.ctx.audio.duck_release_all()
         except Exception:
             pass
 
@@ -259,11 +265,13 @@ class AudioSubsystem(SubsystemAdapter):
                 return True, "fading"
             if t in ("audio.volume", "audio.set_volume"):
                 eng.set_volume(p.get("bus", C.AUDIO_BUS_MASTER),
-                               p.get("level", p.get("volume", 60)))
+                               p.get("level", p.get("volume", 60)),
+                               persist=False)
                 return True, "volume set"
             if t == "audio.set_mute":
                 eng.set_mute(p.get("bus", C.AUDIO_BUS_MASTER),
-                             bool(p.get("muted", True)))
+                             bool(p.get("muted", True)),
+                             persist=False)
                 return True, "mute set"
             if t == "audio.apply_preset":
                 return self._apply_preset(p)
@@ -285,9 +293,9 @@ class AudioSubsystem(SubsystemAdapter):
             preset = profile
         if preset.get("buses"):
             for bus, vol in preset["buses"].items():
-                self.engine.set_volume(bus, vol)
+                self.engine.set_volume(bus, vol, persist=False)
         if preset.get("ducking"):
-            self.engine.set_ducking(preset["ducking"])
+            self.engine.set_ducking(preset["ducking"], persist=False)
         return True, "preset applied"
 
     def cancel(self, cue):

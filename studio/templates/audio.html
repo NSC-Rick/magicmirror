@@ -234,6 +234,8 @@ async function refresh() {
     `backend <b>${a.backend || '?'}</b>${a.simulated ? ' (simulated)' : ''} · ` +
     `outputs: ${(a.output_devices || []).join(', ') || 'default'} · ` +
     `ceiling ${a.ceiling}%${a.available === false ? ' · <span class="err">backend unavailable</span>' : ''}` +
+    (a.persisted ? ' · <span class="ok">saved on device</span>'
+                 : ' · <span class="warn">session only</span>') +
     (ml.linked === false ? '' :
      ` · media link eff <b>${ml.effective_pct ?? '—'}%</b> → player ` +
      `<b>${ml.player_pct ?? ml.pushed_pct ?? '—'}%</b>`);
