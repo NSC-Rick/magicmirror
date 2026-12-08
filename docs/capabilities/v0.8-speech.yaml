@@ -1,0 +1,123 @@
+# Speech Recognition Engine — shared contract, v0.8.0
+# SPEECH_MIN_RUNTIME_VERSION = "0.8.0" (shared/constants/__init__.py)
+contract: speech
+version: "1.0.0"
+runtime_min: "0.8.0"
+
+subsystem: speech_recognition
+audio_source: interaction           # PCM tapped from the GIE capture
+                                    # provider — one mic, no second
+                                    # capture process
+
+modes:
+  - disabled                        # recognition inactive, frames dropped
+  - monitor                         # transcribe only — diagnostics, never activates
+  - armed                           # activation rules evaluated on final transcripts
+  - interaction                     # reserved: experience-scoped response recognition
+  - suspended                       # operator-inhibited (mode-level suppression)
+
+recognizing_modes: [monitor, armed, interaction]   # frames reach the recognizer
+
+providers:
+  - simulated                       # scripted transcripts (tests, Studio lab)
+  - vosk                            # offline Kaldi ASR — optional dep, ARM64 Pi wheels
+  # provider "auto": vosk when the mic is physical, simulated when it isn't
+
+events:
+  - speech.started                  # first non-empty partial of an utterance
+  - speech.ended                    # utterance closed by a final result
+  - speech.recognition.partial      # data: {text, confidence?, words?}
+  - speech.recognition.final        # data: {text, confidence?, words?, latency_ms?}
+  - speech.activation.matched       # data: {rule_id, phrase, score, normalized}
+  - speech.activation.rejected      # data: {rule_id, reason, normalized}
+  - speech.recognition.error        # data: {error, ...}
+  - speech.mode_changed             # data: {from, to}
+  - speech.inhibited                # data: {reason}
+  - speech.resumed
+
+inhibition_reasons:
+  - disabled                        # mode is disabled
+  - operator_suspended              # mode is suspended
+  - maintenance                     # runtime state MAINTENANCE
+  - experience_active               # a Director experience is running
+  - playback_active                 # mirror audio/video is playing
+  - settling                        # post-playback settle_ms window
+  # recognizer buffer is RESET on every inhibition edge (both directions)
+
+rejection_reasons:
+  - partial                         # partial transcript (allow_partial false)
+  - inhibited:<reason>              # recognition currently inhibited
+  - mode:<mode>                     # engine not armed
+  - state:<runtime_state>           # required_state not satisfied
+  - confidence                      # confidence_min not met
+  - cooldown                        # global or per-rule cooldown active
+  - <director code>                 # e.g. busy | not_found — Director's own verdict
+
+rule_schema:
+  id: string                        # required, unique
+  name: string                      # display name
+  enabled: bool                     # default true
+  phrase: string                    # primary activation phrase (required)
+  phrases: [string]                 # alternative phrases
+  match: [exact, contains, fuzzy]   # exact: normalized equality;
+                                    # contains: word-boundary substring;
+                                    # fuzzy: difflib ratio >= fuzzy_threshold
+  fuzzy_threshold: 0.8              # 0.3..1.0 (fuzzy only)
+  confidence_min: null              # 0.0..1.0 recognizer confidence gate
+  cooldown_s: 0                     # per-rule post-activation cooldown
+  required_state: null              # null | "any" | state name | [state names]
+                                    # (lowercased runtime states, e.g. dormant)
+  scene_id: null                    # optional Director start scene
+  allow_partial: false              # partials never activate by default
+  priority: 0                       # higher wins on competing matches
+  experience_id: string             # required — Director target
+
+config:
+  enabled: true
+  provider: [auto, simulated, vosk]
+  mode: armed
+  model_path: null                  # explicit Vosk model dir
+  models_dir: null                  # scan dir (default <repo>/models)
+  grammar_activation: true          # constrain recognizer to rule phrases while armed
+  inhibit_during_playback: true
+  inhibit_during_experience: true
+  settle_ms: 800                    # post-playback settling window
+  activation_cooldown_s: 10         # global post-activation hold
+  journal_limit: 200
+  transcript_history: 50
+  queue_frames: 60                  # ~3s of 50ms audio; overflow drops oldest
+  sample_rate: 16000
+  channels: 1
+  # persisted to <media_dir>/.speech.json on every operator write;
+  # validated on load, corrupt file falls back to config.yaml seed
+
+api:                                # all under /api/v1 + bearer auth
+  - GET  /speech/status
+  - GET|POST /speech/config
+  - GET  /speech/models
+  - POST /speech/mode               # {mode} — mode_changed event
+  - GET|PUT|POST /speech/rules      # GET list; PUT replace set; POST upsert
+  - DELETE /speech/rules/{id}
+  - POST /speech/test               # {text} dry-run verdicts — never activates
+  - POST /speech/control            # {action: clear_transcript|clear_journal|reset}
+  - POST /speech/simulate           # simulated provider only: partial|final|text|failure
+  - GET  /speech/journal?limit=
+
+health:
+  subsystem_id: speech
+  type: speech_recognition
+  health_classes: [HEALTHY, DEGRADED, FAULTED, OFFLINE, UNKNOWN]
+  integration: [commissioned, uncommissioned, pending, not_configured]
+  metrics: [recognitions_total, activations_total,
+            last_recognition_age_s, latency_ms, queue_depth, dropped_frames]
+  # simulated provider → HEALTHY + pending + data_source=simulated;
+  # missing vosk/model → OFFLINE + not_configured — never fails startup
+
+privacy: raw guest audio is never persisted — the journal stores
+         normalized transcripts, scores and outcomes only
+provisioning: deployment/raspberry-pi/install-vosk.sh installs the vosk
+              package + downloads a small English model to
+              $MM_HOME/models (the ONLY step needing internet)
+diagnostic: scripts/speech_diag.py — standalone check of arecord devices,
+            vosk install, model validity, live capture + transcripts
+physical_commissioning: pending — requires USB mic + Vosk model on Pi 5

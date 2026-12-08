@@ -91,6 +91,43 @@ aplay -l                                  # list outputs (HDMI vs jack)
 - The runtime holds a **persistent black fullscreen surface** when dormant
   — the desktop should never be visible. If it is, see Troubleshooting.
 
+## 5a. Voice recognition (Vosk, v0.8+)
+
+Offline speech recognition + voice activation is **optional**: without it
+the runtime boots fine and reports the speech provider as
+simulated/unavailable. Provisioning it is the ONLY step that needs
+internet (the model download):
+
+```bash
+bash deployment/raspberry-pi/install-vosk.sh
+# installs `vosk` into runtime/venv and downloads
+# vosk-model-small-en-us-0.15 into $MM_HOME/models
+# (MM_VOSK_MODEL=<name> picks a different model; --no-model skips it)
+
+sudo systemctl restart magicmirror-runtime
+```
+
+`install.sh` offers this step and writes a `speech:` block into the
+generated `config.yaml` (`provider: auto`, `mode: armed`,
+`models_dir: $MM_HOME/models`). Point `speech.model_path` at a single
+model dir to force a specific model; `models_dir` scans for valid Vosk
+model folders (small English models preferred).
+
+Verify the chain without starting Studio:
+
+```bash
+runtime/venv/bin/python -m scripts.speech_diag --devices   # ALSA mics
+runtime/venv/bin/python -m scripts.speech_diag --seconds 15
+# PASS lines for arecord, vosk package, model, mic frames, transcripts
+```
+
+Then Studio → **Interaction Lab** → Voice Recognition: mode chips,
+live transcript, Test match (dry-run — never activates), rules editor
+and the activation journal. See `docs/commissioning.md` §v0.8 for the
+full live checklist. Speech takes no second mic — it taps the same
+`arecord` stream the interaction engine uses, so mic selection is the
+interaction `device` config.
+
 ## 6. Service management
 
 The unit is a **system service running as the desktop user**, ordered

@@ -317,6 +317,53 @@ class RuntimeClient:
     def interaction_simulate(self, **kw):
         return self._request("POST", "/interaction/simulate", json=kw)
 
+    # -- speech (Speech Recognition Engine / voice activation) ---------------
+
+    def speech_status(self):
+        return self._request("GET", "/speech/status")
+
+    def speech_config(self, cfg=None):
+        if cfg is None:
+            return self._request("GET", "/speech/config")
+        return self._request("POST", "/speech/config", json=cfg)
+
+    def speech_models(self):
+        return self._request("GET", "/speech/models")
+
+    def speech_mode(self, mode):
+        return self._request("POST", "/speech/mode",
+                             json={"mode": mode})
+
+    def speech_rules(self):
+        return self._request("GET", "/speech/rules")
+
+    def speech_set_rules(self, rules):
+        return self._request("PUT", "/speech/rules",
+                             json={"rules": rules})
+
+    def speech_upsert_rule(self, rule):
+        return self._request("POST", "/speech/rules",
+                             json={"rule": rule})
+
+    def speech_delete_rule(self, rule_id):
+        from urllib.parse import quote
+        return self._request(
+            "DELETE", f"/speech/rules/{quote(rule_id)}")
+
+    def speech_test(self, text):
+        return self._request("POST", "/speech/test",
+                             json={"text": text})
+
+    def speech_control(self, action):
+        return self._request("POST", "/speech/control",
+                             json={"action": action})
+
+    def speech_simulate(self, **kw):
+        return self._request("POST", "/speech/simulate", json=kw)
+
+    def speech_journal(self, limit=100):
+        return self._request("GET", f"/speech/journal?limit={limit}")
+
     # -- System Health & Diagnostics (SHDE) ---------------------------------
 
     def health_system(self):

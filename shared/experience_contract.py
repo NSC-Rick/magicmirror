@@ -179,6 +179,12 @@ EVENT_TYPES = [
     "interaction.speech_started", "interaction.speech_ended",
     "interaction.response_complete", "interaction.timeout",
     "interaction.cancelled", "interaction.error",
+    # speech recognition (v0.8 — Voice Activation)
+    "speech.started", "speech.ended",
+    "speech.recognition.partial", "speech.recognition.final",
+    "speech.activation.matched", "speech.activation.rejected",
+    "speech.recognition.error", "speech.mode_changed",
+    "speech.inhibited", "speech.resumed",
     # experience (emitted by the Director)
     "experience_requested", "experience_started", "scene_entered",
     "scene_completed", "cue_started", "cue_completed", "cue_failed",

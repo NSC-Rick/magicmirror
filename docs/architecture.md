@@ -223,6 +223,84 @@ target. Per-state timeouts (config) drive auto-departure from IDLE, etc.
   engine with sim providers so Studio exercises identical code paths
   — data is labeled `simulated` end to end.
 
+## Speech Recognition & Voice Activation (v0.8)
+
+- **Ownership**: all recognition, phrase matching and activation is
+  Runtime-owned (`runtime/speech/`); Studio is configuration,
+  commissioning and diagnostics only. Voice activation works with
+  Studio closed and offline.
+- **One microphone**: the engine never opens its own capture process.
+  `AudioInputProvider.on_pcm` is a raw-PCM tap on the GIE's single
+  `arecord` subprocess — the same 16 kHz/1ch/S16_LE frames that feed
+  VAD are handed to the recognizer (`engine.feed_pcm` enqueues and
+  returns; bounded ~50 ms frames, queue capped at `queue_frames`
+  ≈ 3 s, oldest dropped first). A simulated mic feeds a simulated
+  recognizer end to end.
+- **Providers** (`runtime/speech/providers.py`):
+  `SpeechRecognitionProvider` interface (`open/close/feed_pcm/reset/
+  set_grammar` + `on_result`/`on_error` callbacks) accommodates
+  Whisper later; `VoskProvider` (optional `vosk` dep, ARM64 wheels on
+  Pi 5) runs Kaldi recognition on a `speech-vosk` worker thread so
+  capture is never blocked, with constrained-grammar support while
+  armed; `SimulatedSpeechProvider` takes scripted transcripts for
+  tests and the Studio lab. `provider: auto` picks Vosk for physical
+  mics, simulated for simulated ones; a missing vosk package or model
+  reports unavailable — it never fails Runtime startup.
+- **Modes** (`SPEECH_MODES`): disabled / monitor (transcribe-only
+  diagnostics) / armed (activation rules live) / interaction
+  (reserved for experience-scoped replies) / suspended. Transitions
+  emit `speech.mode_changed` and reset the recognizer buffer.
+- **Rules** (`runtime/speech/rules.py`): declarative JSON — id, name,
+  primary + alternative phrases, match strategy (exact | contains |
+  fuzzy difflib ≥ threshold), `confidence_min`, `cooldown_s`,
+  `required_state` (runtime-state gate, e.g. dormant),
+  `allow_partial` (default off — partials never fire),
+  `scene_id`, `priority`, `experience_id`. Validation mirrors the
+  interaction config contract — invalid rules never arm. The bundled
+  "Santa Summoning" rule targets `onp-001` as data, not code.
+- **Activation path**: a final transcript is normalized (NFKD fold,
+  lowercase, punctuation/whitespace collapse), matched, then gated by
+  eligibility — not inhibited, mode armed, required_state, confidence
+  floor, cooldowns — before `speech.activation.matched` publishes and
+  `director.start(experience_id, scene_id)` runs through the normal
+  orchestration path. The Director's verdict lands in the activation
+  journal (`activated` or `rejected: <director code>`); a global
+  `activation_cooldown_s` plus per-rule `cooldown_s` prevent
+  overlapping runs. No media is touched directly.
+- **Self-trigger prevention**: recognition is inhibited while the
+  mirror is talking — playback active, experience running, the
+  `settle_ms` post-playback window (started by terminal media events
+  or detected playback edges), maintenance state, or operator
+  suspend — and `provider.reset()` discards buffered audio on every
+  inhibition edge in both directions, so the character's own dialogue
+  tail can't produce a delayed match. The active reason is reported
+  in status/health (`inhibited`, `inhibition_reason`). No echo
+  cancellation or full-duplex conversation — deferred.
+- **Persistence**: config + rules persist to `<media_dir>/
+  .speech.json` on every write, validated on load with fallback to
+  the `config.yaml` `speech:` seed — the `.audio.json`/
+  `.interaction.json` pattern.
+- **Events**: `speech.started/ended`, `speech.recognition.partial/
+  final/error`, `speech.activation.matched/rejected`,
+  `speech.mode_changed`, `speech.inhibited/resumed` — published to
+  the EventManager (`source: speech`) and relayed to the Director.
+- **Health**: `SpeechHealthProvider` (subsystem `speech`) reports
+  provider/model state, mic feed, queue depth, latency, counters and
+  the inhibition reason; simulated is labeled simulated end to end
+  (HEALTHY + pending), missing vosk/model reports OFFLINE +
+  not_configured — never compromises playback or other services.
+- **Studio**: the Interaction Lab gains a Voice Recognition section —
+  mode chips, live transcript (partial/final/confidence/latency),
+  activation rules editor, Test match dry-run (verdicts with
+  per-rule scores and eligibility reasons), and the activation
+  journal. `SimulatedRuntime` embeds the real engine with simulated
+  providers.
+- **Deployment**: `deployment/raspberry-pi/install-vosk.sh` installs
+  the vosk wheel and provisions a small English model under
+  `$MM_HOME/models` — the only networked step; recognition is fully
+  offline afterward. `scripts/speech_diag.py` is a standalone
+  arecord→vosk chain check used for commissioning.
+
 ## Provider architecture (future)
 
 `shared/protocols` defines abstract providers: speech recognition,

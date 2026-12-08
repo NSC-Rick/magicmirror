@@ -9,7 +9,7 @@ always labelled simulated.
 from flask import Blueprint, jsonify, render_template, request
 
 from ..extensions import db
-from ..models import Device
+from ..models import Device, Experience
 from ..services.adapter import default_device, get_adapter
 from ..services.device_client import DeviceError
 from shared import constants as C
@@ -55,12 +55,19 @@ def lab_page():
     default = next((i for i in capable
                     if i["device"].mode == "live"), None) or \
         (capable[0] if capable else None)
+    exps = [{"id": e.id, "name": e.name}
+            for e in Experience.query.order_by(Experience.name).all()]
     return render_template(
         "interaction.html",
         device_infos=infos,
         default_device_id=default["device"].id if default else "",
         states=C.INTERACTION_STATES,
-        events=C.INTERACTION_EVENTS)
+        events=C.INTERACTION_EVENTS,
+        speech_modes=C.SPEECH_MODES,
+        speech_events=C.SPEECH_EVENTS,
+        match_strategies=C.SPEECH_MATCH_STRATEGIES,
+        experiences=exps,
+        runtime_states=[s.lower() for s in C.RUNTIME_STATES])
 
 
 def _ad(p=None):
@@ -153,3 +160,133 @@ def api_events():
     evts = [ev for ev in (dd.get("events") or [])
             if (ev.get("event_type") or "").startswith("interaction.")]
     return jsonify(ok({"events": evts}))
+
+
+# ---------------------------------------------------------------------------
+# Voice Recognition — Speech Recognition Engine (v0.8). Same device picker;
+# Studio configures/commissions — recognition and activation stay
+# Runtime-owned.
+# ---------------------------------------------------------------------------
+
+def _speech_call(p, fn):
+    ad, e = _ad(p)
+    if e:
+        return None, e
+    try:
+        return fn(ad), None
+    except (DeviceError, AttributeError) as ex:
+        return None, (jsonify(err("device_error", str(ex))), 502)
+
+
+@bp.route("/api/speech/status", methods=["GET"])
+def api_speech_status():
+    r, e = _speech_call(request.args, lambda ad: ad.speech_status())
+    if e:
+        return e
+    return jsonify(r)
+
+
+@bp.route("/api/speech/config", methods=["GET", "POST"])
+def api_speech_config():
+    p = request.get_json(force=True, silent=True) or {}
+    src = p if request.method == "POST" else request.args
+    r, e = _speech_call(src, lambda ad: ad.speech_config(
+        p if request.method == "POST" else None))
+    if e:
+        return e
+    return jsonify(r)
+
+
+@bp.route("/api/speech/models", methods=["GET"])
+def api_speech_models():
+    r, e = _speech_call(request.args, lambda ad: ad.speech_models())
+    if e:
+        return e
+    return jsonify(r)
+
+
+@bp.route("/api/speech/mode", methods=["POST"])
+def api_speech_mode():
+    p = request.get_json(force=True, silent=True) or {}
+    mode = p.get("mode")
+    if mode not in C.SPEECH_MODES:
+        return jsonify(err(C.ERR_VALIDATION,
+                           f"mode must be one of {C.SPEECH_MODES}")), 400
+    r, e = _speech_call(p, lambda ad: ad.speech_mode(mode))
+    if e:
+        return e
+    return jsonify(r)
+
+
+@bp.route("/api/speech/rules", methods=["GET", "PUT", "POST"])
+def api_speech_rules():
+    if request.method == "GET":
+        r, e = _speech_call(request.args, lambda ad: ad.speech_rules())
+        if e:
+            return e
+        return jsonify(r)
+    p = request.get_json(force=True, silent=True) or {}
+    if request.method == "PUT":
+        r, e = _speech_call(
+            p, lambda ad: ad.speech_set_rules(p.get("rules") or []))
+    else:
+        r, e = _speech_call(
+            p, lambda ad: ad.speech_upsert_rule(p.get("rule") or p))
+    if e:
+        return e
+    return jsonify(r)
+
+
+@bp.route("/api/speech/rules/<rule_id>", methods=["DELETE"])
+def api_speech_rule_delete(rule_id):
+    p = request.get_json(force=True, silent=True) or request.args
+    r, e = _speech_call(p, lambda ad: ad.speech_delete_rule(rule_id))
+    if e:
+        return e
+    return jsonify(r)
+
+
+@bp.route("/api/speech/test", methods=["POST"])
+def api_speech_test():
+    """Phrase-match diagnostics — never launches an experience."""
+    p = request.get_json(force=True, silent=True) or {}
+    if not p.get("text"):
+        return jsonify(err(C.ERR_VALIDATION, "text required")), 400
+    r, e = _speech_call(p, lambda ad: ad.speech_test(p["text"]))
+    if e:
+        return e
+    return jsonify(r)
+
+
+@bp.route("/api/speech/control", methods=["POST"])
+def api_speech_control():
+    """clear_transcript | clear_journal | reset recognizer."""
+    p = request.get_json(force=True, silent=True) or {}
+    r, e = _speech_call(
+        p, lambda ad: ad.speech_control(p.get("action")))
+    if e:
+        return e
+    return jsonify(r)
+
+
+@bp.route("/api/speech/simulate", methods=["POST"])
+def api_speech_simulate():
+    """Scripted transcript injection — simulated provider only."""
+    p = request.get_json(force=True, silent=True) or {}
+    kw = dict(p.get("sim") or p)
+    kw.pop("device_id", None)
+    r, e = _speech_call(p, lambda ad: ad.speech_simulate(**kw))
+    if e:
+        return e
+    return jsonify(r)
+
+
+@bp.route("/api/speech/journal", methods=["GET"])
+def api_speech_journal():
+    r, e = _speech_call(
+        request.args,
+        lambda ad: ad.speech_journal(
+            limit=int(request.args.get("limit", 100))))
+    if e:
+        return e
+    return jsonify(r)

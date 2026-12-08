@@ -46,6 +46,9 @@ characters/*/media/
 runtime/media/
 runtime/assets/
 
+# Downloaded speech models (provisioned via install-vosk.sh) stay local
+models/
+
 # Caches / tooling
 .pytest_cache/
 .mypy_cache/

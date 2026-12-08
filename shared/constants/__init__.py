@@ -567,6 +567,45 @@ AUDIO_CATEGORIES = [
     "horror_effect", "music", "system_tone",
 ]
 
+# ---------------------------------------------------------------------------
+# Speech Recognition Engine (Sprint 8 / v0.8) — offline ASR + voice activation
+# ---------------------------------------------------------------------------
+
+# Versioned shared speech contract — bump on mode/event/rule changes.
+SPEECH_CONTRACT_VERSION = "1.0.0"
+
+# First runtime release exposing the /speech/* surface.
+SPEECH_MIN_RUNTIME_VERSION = "0.8.0"
+
+# Recognition operating modes — Runtime-owned transitions only.
+SPEECH_MODE_DISABLED = "disabled"        # recognition off
+SPEECH_MODE_MONITOR = "monitor"          # transcribe, never activate
+SPEECH_MODE_ARMED = "armed"              # evaluate activation rules
+SPEECH_MODE_INTERACTION = "interaction"  # reserved: per-experience ASR
+SPEECH_MODE_SUSPENDED = "suspended"      # operator-inhibited
+
+SPEECH_MODES = [
+    SPEECH_MODE_DISABLED,
+    SPEECH_MODE_MONITOR,
+    SPEECH_MODE_ARMED,
+    SPEECH_MODE_INTERACTION,
+    SPEECH_MODE_SUSPENDED,
+]
+
+# Modes in which frames flow to the recognizer.
+SPEECH_RECOGNIZING_MODES = (
+    SPEECH_MODE_MONITOR, SPEECH_MODE_ARMED, SPEECH_MODE_INTERACTION)
+
+SPEECH_MATCH_STRATEGIES = ["exact", "contains", "fuzzy"]
+
+SPEECH_EVENTS = [
+    "speech.started", "speech.ended",
+    "speech.recognition.partial", "speech.recognition.final",
+    "speech.activation.matched", "speech.activation.rejected",
+    "speech.recognition.error",
+    "speech.mode_changed", "speech.inhibited", "speech.resumed",
+]
+
 # Conservative startup ceilings (percent).
 AUDIO_DEFAULT_MASTER = 60
 AUDIO_MAX_OUTPUT = 90
@@ -609,7 +648,7 @@ RENDERING_MODES = [
 APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
-VERSION = "0.7.5"
+VERSION = "0.8.0"
 
 
 # ---------------------------------------------------------------------------

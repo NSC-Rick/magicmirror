@@ -684,3 +684,74 @@ Raw audio is never stored.
 `interaction` card shows provider/device/capture state and reports
 UNCOMMISSIONED until the first real capture; `interaction.device`
 events log disconnect/reconnect.
+
+## v0.8.0 — Voice Activation (Pi speech recognition commissioning)
+
+**Status: physical commissioning PENDING — requires a USB microphone
+and a provisioned Vosk model on the Pi 5.** Provision with
+`deployment/raspberry-pi/install-vosk.sh` (installs the `vosk` wheel +
+downloads `vosk-model-small-en-us-0.15` into `$MM_HOME/models` — the
+only networked step; recognition is fully offline afterwards).
+
+**Preflight**:
+
+1. `runtime/venv/bin/python -m scripts.speech_diag --devices` — confirm
+   the USB mic enumerates; set `interaction.device` to the stable
+   `plughw:CARD=<name>,DEV=<n>` id if more than one device exists.
+2. `runtime/venv/bin/python -m scripts.speech_diag --seconds 15` — all
+   checks PASS: arecord, vosk package, model load, mic frames, at least
+   one final transcript. Speak the configured incantation.
+3. Studio → **Interaction Lab** → Voice Recognition section:
+   provider `vosk`, model_state `ready`, mic feed `yes`.
+4. Start monitoring (mode → `monitor`), speak — partials/finals stream
+   into Live transcript. Test match dry-runs rules without launching.
+
+**Controlled activation protocol — 20 attempts minimum.** Record
+success, false activations and latency (speech→playback start) for
+each attempt; establish a baseline BEFORE tuning thresholds.
+
+| # | Attempt | Expected | Result |
+|---|---------|----------|--------|
+| 1–6 | Spoken incantation, primary phrase | activation | |
+| 7–9 | Alternative phrase | activation | |
+| 10–12 | Reasonable pronunciation variation | activation | |
+| 13–15 | Second/third speaker voices | activation | |
+| 16–17 | Unrelated conversation near the mic | no activation | |
+| 18 | Background TV/dialogue playing | no activation | |
+| 19 | Incantation while Santa is speaking | rejected (`inhibited`) | |
+| 20 | Incantation during running experience | rejected (`inhibited`/busy) | |
+
+**Acceptance checks** (all must pass):
+
+- [ ] Mic audio reaches Vosk (`frames_in` growing in status)
+- [ ] Spoken phrases appear in Studio (Live transcript + journal)
+- [ ] Normal conversation does NOT activate
+- [ ] Configured incantation activates Operation North Pole
+- [ ] Pronunciation variants recognized (fuzzy threshold 0.8)
+- [ ] Multiple speakers succeed
+- [ ] Background TV does not trigger false activation
+- [ ] Santa's own dialogue never reactivates (playback + settle_ms
+      inhibition; check `inhibition_reason` in status while he speaks)
+- [ ] Repeated incantations cannot overlap runs (cooldown →
+      `rejected: cooldown`/`busy` in the journal)
+- [ ] Recognition re-arms after Santa returns dormant
+- [ ] Works with Studio disconnected (Runtime-owned activation)
+- [ ] Works with internet disabled (offline ASR + Director)
+- [ ] Video playback quality and seamless transitions unaffected
+      (watch for dropped frames during recognition)
+- [ ] Recognition recovers after `sudo systemctl restart
+      magicmirror-runtime` (`.speech.json` restores config/rules/mode)
+
+**Tuning**: raise `fuzzy_threshold` (per rule, up to 0.9) if the TV or
+conversation falsely matches; lower toward 0.7 if legitimate
+incantations miss. `confidence_min` adds a recognizer-confidence gate
+where the model reports it. `settle_ms` lengthens the echo window if
+Santa's tail audio is still matching. The journal
+(`/api/v1/speech/journal`) captures every attempt with its rejection
+reason — use it to classify failures before changing thresholds.
+
+**Diagnostics**: System Health → `speech` card — provider/model state,
+mic feed, queue depth, latency, counters, active inhibition reason;
+UNCOMMISSIONED until the first real recognition. Without vosk or a
+model the card reports OFFLINE/not_configured and every other
+subsystem is unaffected.

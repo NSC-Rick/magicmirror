@@ -1,0 +1,595 @@
+"""Speech Recognition Engine — runtime-owned ASR + voice activation.
+
+Responsibilities:
+- Own the recognition operating mode: disabled | monitor | armed |
+  interaction | suspended (transitions via set_mode — Runtime only).
+- Gate tapped PCM frames from the GIE capture provider into the
+  recognition provider. One arecord subprocess feeds VAD and ASR —
+  no second microphone capture exists.
+- Evaluate final transcripts against voice activation rules and
+  request experiences through the Experience Director's normal
+  interface — never bypassing orchestration or touching media.
+- Self-trigger prevention: recognition is inhibited while the mirror
+  is talking (playback active, experience running, settling window,
+  maintenance, operator suspend); the recognizer buffer is reset on
+  every inhibition edge in both directions so stale sound can't leak.
+
+Threading (mirrors the interaction engine contract):
+- Provider worker/capture threads call feed_pcm/_on_result only —
+  bounded, lock-held for microseconds.
+- A `speech-engine` ticker recomputes inhibition; API threads call
+  set_mode/update_config/rules — all bounded.
+- Completion/activation events publish once via the EventManager.
+"""
+
+import logging
+import threading
+import time
+import uuid
+from collections import deque
+
+from shared import constants as C
+from .providers import make_speech_provider
+from .rules import (default_rules, grammar_phrases, match_transcript,
+                    normalize_text, validate_rule, validate_rules)
+
+log = logging.getLogger("runtime.speech")
+
+SPEECH_DEFAULTS = {
+    "enabled": True,
+    "provider": "auto",          # auto | simulated | vosk
+    "mode": "armed",             # disabled|monitor|armed|interaction|suspended
+    "model_path": None,          # explicit Vosk model dir
+    "models_dir": None,          # scan dir (default <repo>/models)
+    "grammar_activation": True,  # constrain recognizer to rule phrases
+                                 # while armed (unrestricted in monitor)
+    "inhibit_during_playback": True,
+    "inhibit_during_experience": True,
+    "settle_ms": 800,            # post-playback settling before re-arm
+    "activation_cooldown_s": 10, # global post-activation cooldown
+    "journal_limit": 200,
+    "transcript_history": 50,
+    "queue_frames": 60,
+    "sample_rate": 16000,
+    "channels": 1,
+}
+
+_BOUNDS = {
+    "settle_ms": (0, 10000, int),
+    "activation_cooldown_s": (0, 3600, int),
+    "journal_limit": (10, 2000, int),
+    "transcript_history": (5, 500, int),
+    "queue_frames": (10, 400, int),
+    "sample_rate": (8000, 48000, int),
+    "channels": (1, 2, int),
+}
+
+
+def validate_speech_config(cfg):
+    """Validate + normalize a speech config dict.
+    Returns (clean_cfg, [errors]) — mirrors validate_interaction_config."""
+    clean = dict(SPEECH_DEFAULTS)
+    errors = []
+    cfg = cfg or {}
+    clean.update({k: v for k, v in cfg.items() if k in SPEECH_DEFAULTS})
+    if clean.get("provider") not in ("auto", "simulated", "vosk"):
+        errors.append(f"provider must be auto|simulated|vosk, got "
+                      f"{clean.get('provider')!r}")
+        clean["provider"] = SPEECH_DEFAULTS["provider"]
+    if clean.get("mode") not in C.SPEECH_MODES:
+        errors.append(f"mode must be one of {C.SPEECH_MODES}, got "
+                      f"{clean.get('mode')!r}")
+        clean["mode"] = SPEECH_DEFAULTS["mode"]
+    for k, (lo, hi, cast) in _BOUNDS.items():
+        v = clean.get(k)
+        try:
+            v = cast(v)
+        except (TypeError, ValueError):
+            errors.append(f"{k} must be numeric, got {v!r}")
+            v = SPEECH_DEFAULTS[k]
+        if not (lo <= v <= hi):
+            errors.append(f"{k} out of range {lo}..{hi}, got {v}")
+            v = SPEECH_DEFAULTS[k]
+        clean[k] = v
+    for b in ("enabled", "grammar_activation", "inhibit_during_playback",
+              "inhibit_during_experience"):
+        clean[b] = bool(clean.get(b))
+    return clean, errors
+
+
+class SpeechEngine:
+    """Owns recognition mode, activation rules and the event journal."""
+
+    def __init__(self, provider=None, events_log=None, cfg=None,
+                 rules=None, pcm_source=None, playback_active=None,
+                 experience_active=None, runtime_state=None,
+                 request_activation=None, on_director_event=None,
+                 now=None, auto_tick=True, persist_cb=None):
+        self._lock = threading.RLock()
+        self._events = events_log
+        self._director_event = on_director_event
+        self._playback_active = playback_active or (lambda: False)
+        self._experience_active = experience_active or (lambda: False)
+        self._runtime_state = runtime_state or (lambda: None)
+        self._request_activation = request_activation or (
+            lambda exp_id, ctx=None: {"outcome": "rejected",
+                                      "reason": "no_director"})
+        self._now = now or time.time
+        self._persist_cb = persist_cb
+        self._cfg, self._cfg_errors = validate_speech_config(cfg)
+        if not self._cfg["enabled"]:
+            self._cfg["mode"] = "disabled"
+        self.mode = self._cfg["mode"]
+
+        # activation rules — validated; invalid entries never arm
+        self._rules, self._rule_errors = validate_rules(
+            rules if rules is not None else default_rules())
+
+        self.provider = provider or make_speech_provider(
+            self._cfg, pcm_source=pcm_source)
+        self.provider.on_result = self._on_result
+        self.provider.on_error = self._on_error
+        if self._cfg["enabled"]:
+            self.provider.open()
+            self._push_grammar()
+        self._pcm_source = pcm_source      # the GIE capture provider
+        if pcm_source is not None:
+            pcm_source.on_pcm = self.feed_pcm
+
+        self._inhibited = False
+        self._inhibition_reason = None
+        self._last_playback_at = 0.0
+        self._was_playing = False
+        self._utterance_open = False
+        self._cooldown_until = 0.0         # global post-activation hold
+        self._rule_cooldowns = {}          # rule_id -> until
+        self._active_activation = None
+        self._last_partial = None
+        self._last_final = None
+        self._last_match = None            # last match/reject outcome
+        self._transcripts = deque(
+            maxlen=self._cfg["transcript_history"])
+        self._journal = deque(maxlen=self._cfg["journal_limit"])
+        self._counters = {"frames": 0, "dropped_frames": 0,
+                          "partials": 0, "finals": 0,
+                          "activations": 0, "rejections": 0}
+        self._last_event = None
+        self._stop = threading.Event()
+        self._ticker = None
+        if auto_tick:
+            self._ticker = threading.Thread(
+                target=self._tick_loop, daemon=True,
+                name="speech-engine")
+            self._ticker.start()
+
+    # -- event publication -----------------------------------------------------
+    def _emit(self, etype, data=None):
+        data = dict(data or {})
+        self._last_event = {"type": etype, "ts": self._now(),
+                            "data": data}
+        if self._events:
+            try:
+                self._events.log(etype, f"speech: {etype}",
+                                 source="speech", data=data)
+            except Exception:
+                pass
+        if self._director_event:
+            try:
+                self._director_event({"type": etype, "data": data,
+                                      "ts": self._now()})
+            except Exception:
+                pass
+
+    def _record_journal(self, outcome, entry):
+        entry = {"id": uuid.uuid4().hex[:10], "ts": self._now(),
+                 "outcome": outcome, "mode": self.mode, **entry}
+        self._journal.append(entry)
+        return entry
+
+    # -- inhibition --------------------------------------------------------------
+    def _check_inhibition(self):
+        """Why recognition is currently inhibited, or None. Ordered by
+        operator-intent first, then hardware reality."""
+        if self.mode == C.SPEECH_MODE_DISABLED:
+            return "disabled"
+        if self.mode == C.SPEECH_MODE_SUSPENDED:
+            return "operator_suspended"
+        st = self._runtime_state()
+        if st == C.STATE_MAINTENANCE:
+            return "maintenance"
+        if self._cfg["inhibit_during_experience"] and \
+                self._experience_active():
+            return "experience_active"
+        if self._cfg["inhibit_during_playback"]:
+            playing = self._playback_active()
+            if playing:
+                return "playback_active"
+            settle_s = self._cfg["settle_ms"] / 1000.0
+            if (self._now() - self._last_playback_at) < settle_s:
+                return "settling"
+        return None
+
+    def _tick(self):
+        with self._lock:
+            # playback edge → settling clock (covers backends that never
+            # emit a terminal event the Runtime can relay)
+            playing = bool(self._playback_active())
+            if self._was_playing and not playing:
+                self._last_playback_at = self._now()
+            self._was_playing = playing
+            reason = self._check_inhibition()
+            was, prev_reason = self._inhibited, self._inhibition_reason
+            self._inhibited = reason is not None
+            self._inhibition_reason = reason
+            if self._inhibited != was or reason != prev_reason:
+                self.provider.reset()      # no stale audio across edges
+                if self._inhibited:
+                    self._emit("speech.inhibited", {"reason": reason})
+                else:
+                    self._emit("speech.resumed", {})
+
+    def _tick_loop(self):
+        while not self._stop.wait(0.05):
+            try:
+                self._tick()
+            except Exception:
+                pass
+
+    def tick(self):
+        self._tick()
+
+    def notify_playback_event(self, kind=""):
+        """Runtime relays terminal media/audio playback events — marks
+        the start of the post-playback settling window."""
+        self._last_playback_at = self._now()
+
+    def recognizing(self):
+        return self.mode in C.SPEECH_RECOGNIZING_MODES and \
+            not self._inhibited
+
+    # -- PCM intake (capture thread — bounded work only) ---------------------------
+    def feed_pcm(self, chunk):
+        with self._lock:
+            self._counters["frames"] += 1
+            if not self.recognizing():
+                self._counters["dropped_frames"] += 1
+                return
+        self.provider.feed_pcm(chunk)
+
+    # -- provider callbacks (worker thread — bounded work only) ---------------------
+    def _on_result(self, kind, res):
+        with self._lock:
+            res = dict(res or {})
+            res["ts"] = self._now()
+            if kind == "partial":
+                self._counters["partials"] += 1
+                if not self._utterance_open and res.get("text"):
+                    self._utterance_open = True
+                    self._emit("speech.started", {})
+                self._last_partial = res
+                self._emit("speech.recognition.partial", res)
+                if res.get("text"):
+                    self._evaluate(res["text"], res.get("confidence"),
+                                   partial=True)
+                return
+            self._counters["finals"] += 1
+            if self._utterance_open:
+                self._emit("speech.ended", {"text": res.get("text")})
+            self._utterance_open = False
+            self._last_final = res
+            if res.get("text"):
+                self._transcripts.append(res)
+            self._emit("speech.recognition.final", res)
+            if res.get("text"):
+                self._evaluate(res["text"], res.get("confidence"),
+                               partial=False)
+
+    def _on_error(self, info):
+        with self._lock:
+            self._emit("speech.recognition.error", dict(info or {}))
+
+    # -- activation evaluation ------------------------------------------------------
+    def _evaluate(self, text, confidence=None, partial=False,
+                  dry_run=False):
+        normalized = normalize_text(text)
+        if not normalized:
+            return {"matched": False, "normalized": ""}
+        best = None
+        for rule in sorted(self._rules,
+                           key=lambda r: -r.get("priority", 0)):
+            if not rule.get("enabled"):
+                continue
+            m = match_transcript(rule, normalized)
+            if m["matched"]:
+                best = (rule, m)
+                break
+        if not best:
+            return {"matched": False, "normalized": normalized}
+        rule, m = best
+        base = {"rule_id": rule["id"], "rule_name": rule["name"],
+                "experience_id": rule["experience_id"],
+                "text": text, "normalized": normalized,
+                "score": m["score"], "phrase": m["phrase"],
+                "confidence": confidence, "partial": partial}
+        if partial and not rule.get("allow_partial"):
+            return {"matched": True, "activated": False,
+                    "reason": "partial", **base}
+        reason = self._eligibility(rule, confidence)
+        if reason:
+            self._last_match = {"matched": True, "reason": reason,
+                                **base}
+            if not dry_run:
+                self._counters["rejections"] += 1
+                self._emit("speech.activation.rejected",
+                           {**base, "reason": reason})
+                self._record_journal(
+                    "rejected", {**base, "reason": reason})
+            return {"matched": True, "activated": False,
+                    "reason": reason, **base}
+        if dry_run:
+            return {"matched": True, "activated": False,
+                    "would_activate": True, **base}
+        self._last_match = {"matched": True, **base}
+        self._emit("speech.activation.matched", base)
+        result = self._request_activation(
+            rule["experience_id"],
+            {"rule_id": rule["id"], "scene_id": rule["scene_id"],
+             "normalized": normalized, "confidence": confidence,
+             "score": m["score"]})
+        result = result or {}
+        if result.get("outcome") == "activated":
+            now = self._now()
+            self._cooldown_until = now + \
+                self._cfg["activation_cooldown_s"]
+            self._rule_cooldowns[rule["id"]] = now + rule["cooldown_s"]
+            self._active_activation = {
+                "rule_id": rule["id"],
+                "experience_id": rule["experience_id"],
+                "exec_id": result.get("exec_id"), "at": now}
+            self._counters["activations"] += 1
+            self._record_journal(
+                "activated", {**base,
+                              "exec_id": result.get("exec_id")})
+            return {"matched": True, "activated": True,
+                    "exec_id": result.get("exec_id"), **base}
+        reason = result.get("reason") or "director_rejected"
+        self._counters["rejections"] += 1
+        self._emit("speech.activation.rejected",
+                   {**base, "reason": reason,
+                    "detail": result.get("message")})
+        self._record_journal("rejected", {**base, "reason": reason})
+        return {"matched": True, "activated": False, "reason": reason,
+                **base}
+
+    def _eligibility(self, rule, confidence):
+        """Everything between 'phrase matched' and 'director.start' —
+        returns a rejection reason or None."""
+        if self._inhibited:
+            return f"inhibited:{self._inhibition_reason}"
+        if self.mode != C.SPEECH_MODE_ARMED:
+            return f"mode:{self.mode}"
+        req = rule.get("required_state")
+        if req:
+            cur = (self._runtime_state() or "unknown").lower()
+            allowed = [s.lower() for s in req]
+            if "any" not in allowed and cur not in allowed:
+                return f"state:{cur}"
+        cmin = rule.get("confidence_min")
+        if cmin is not None and confidence is not None and \
+                confidence < cmin:
+            return "confidence"
+        now = self._now()
+        if now < self._cooldown_until or \
+                now < self._rule_cooldowns.get(rule["id"], 0.0):
+            return "cooldown"
+        return None
+
+    # -- diagnostics surface ---------------------------------------------------------
+    def test_match(self, text):
+        """Dry-run the rule set against text — never launches an
+        experience. Returns per-rule verdicts so commissioning shows
+        both 'matched' and 'why it would/wouldn't activate'."""
+        with self._lock:
+            normalized = normalize_text(text)
+            verdicts = []
+            for rule in self._rules:
+                m = match_transcript(rule, normalized) \
+                    if rule.get("enabled") else \
+                    {"matched": False, "score": 0.0, "phrase": None}
+                reason = None
+                if m["matched"]:
+                    reason = self._eligibility(
+                        rule, self._last_final
+                        and self._last_final.get("confidence"))
+                verdicts.append({
+                    "rule_id": rule["id"], "name": rule["name"],
+                    "enabled": rule["enabled"], "matched": m["matched"],
+                    "score": m["score"], "phrase": m["phrase"],
+                    "eligible": reason is None and m["matched"],
+                    "reason": reason})
+            winner = next((v for v in verdicts
+                           if v["matched"]), None)
+            return {"text": text, "normalized": normalized,
+                    "mode": self.mode, "inhibited": self._inhibited,
+                    "inhibition_reason": self._inhibition_reason,
+                    "matched": bool(winner),
+                    "would_activate": bool(winner and winner["eligible"]),
+                    "verdicts": verdicts}
+
+    # -- control surface -------------------------------------------------------------
+    def set_mode(self, mode):
+        with self._lock:
+            if mode not in C.SPEECH_MODES:
+                return {"error": f"unknown mode '{mode}'",
+                        "modes": C.SPEECH_MODES}
+            prev = self.mode
+            if mode == prev:
+                return {"mode": self.mode, "changed": False}
+            self.mode = mode
+            if self.mode == C.SPEECH_MODE_DISABLED:
+                self._utterance_open = False
+            self.provider.reset()          # no stale audio across modes
+            self._push_grammar()
+            self._emit("speech.mode_changed",
+                       {"from": prev, "to": mode})
+            self._persist()
+            return {"mode": self.mode, "changed": True, "previous": prev,
+                    "inhibited": self._inhibited,
+                    "inhibition_reason": self._inhibition_reason}
+
+    def update_config(self, cfg):
+        clean, errors = validate_speech_config({**self._cfg, **(cfg or {})})
+        applied = {}
+        for k in SPEECH_DEFAULTS:
+            if k in (cfg or {}) and clean[k] != self._cfg.get(k):
+                self._cfg[k] = clean[k]
+                applied[k] = clean[k]
+        if "mode" in applied:
+            prev, self.mode = self.mode, self._cfg["mode"]
+            self.provider.reset()
+            self._push_grammar()
+            self._emit("speech.mode_changed",
+                       {"from": prev, "to": self.mode})
+        elif "grammar_activation" in applied:
+            self._push_grammar()
+        if applied:
+            self._persist()
+        out = {"applied": applied}
+        if errors:
+            out["errors"] = errors
+        return out
+
+    def _persist(self):
+        if self._persist_cb:
+            try:
+                self._persist_cb({"config": dict(self._cfg),
+                                  "mode": self.mode,
+                                  "rules": list(self._rules)})
+            except Exception:
+                pass
+
+    # -- rules -------------------------------------------------------------------------
+    def rules(self):
+        return [dict(r) for r in self._rules]
+
+    def set_rules(self, rules):
+        clean, errors = validate_rules(rules)
+        if errors:
+            return {"errors": errors}
+        with self._lock:
+            self._rules = clean
+            self._rule_cooldowns = {
+                k: v for k, v in self._rule_cooldowns.items()
+                if k in {r["id"] for r in clean}}
+            self._push_grammar()
+            self._persist()
+        return {"rules": self.rules(), "count": len(clean)}
+
+    def upsert_rule(self, rule):
+        c, errs = validate_rule(rule)
+        if errs:
+            return {"errors": errs}
+        rules = [r for r in self._rules if r["id"] != c["id"]] + [c]
+        return self.set_rules(rules)
+
+    def delete_rule(self, rule_id):
+        rules = [r for r in self._rules if r["id"] != rule_id]
+        if len(rules) == len(self._rules):
+            return {"deleted": False}
+        self.set_rules(rules)
+        return {"deleted": True, "id": rule_id}
+
+    def _push_grammar(self):
+        if not self._cfg["enabled"]:
+            return
+        if self._cfg["grammar_activation"] and \
+                self.mode == C.SPEECH_MODE_ARMED:
+            self.provider.set_grammar(grammar_phrases(self._rules))
+        else:
+            self.provider.set_grammar(None)
+
+    # -- transcript/journal maintenance --------------------------------------------------
+    def clear_transcripts(self):
+        with self._lock:
+            self._last_partial = None
+            self._last_final = None
+            self._transcripts.clear()
+            return {"cleared": True}
+
+    def clear_journal(self):
+        with self._lock:
+            self._journal.clear()
+            return {"cleared": True}
+
+    def journal(self, limit=100):
+        with self._lock:
+            return list(self._journal)[-limit:]
+
+    # -- status / health / shutdown -------------------------------------------------------
+    def status(self):
+        with self._lock:
+            return {
+                "enabled": self._cfg["enabled"],
+                "mode": self.mode,
+                "modes": C.SPEECH_MODES,
+                "listening": self.recognizing(),
+                "inhibited": self._inhibited,
+                "inhibition_reason": self._inhibition_reason,
+                "suppressed": self._inhibited,
+                "provider": self.provider.status(),
+                "rules": self.rules(),
+                "utterance_open": self._utterance_open,
+                "last_partial": self._last_partial,
+                "last_final": self._last_final,
+                "last_match": self._last_match,
+                "last_activation": self._active_activation,
+                "transcripts": list(self._transcripts),
+                "journal_size": len(self._journal),
+                "counters": dict(self._counters),
+                "cooldown_until": self._cooldown_until,
+                "config_errors": self._cfg_errors,
+                "rule_errors": self._rule_errors,
+                "config": dict(self._cfg),
+                "last_event": self._last_event}
+
+    def health(self):
+        p = self.provider.status()
+        return {"enabled": self._cfg["enabled"], "mode": self.mode,
+                "inhibited": self._inhibited,
+                "inhibition_reason": self._inhibition_reason,
+                "provider": p.get("provider"),
+                "simulated": p.get("simulated"),
+                "provider_available": p.get("vosk_installed",
+                                            p.get("simulated")),
+                "model_state": p.get("model_state"),
+                "model_path": p.get("model_path"),
+                "capturing": self._frames_flowing(),
+                "queue_depth": p.get("queue_depth"),
+                "dropped_frames": p.get("dropped_frames"),
+                "finals": self._counters["finals"],
+                "activations": self._counters["activations"],
+                "last_result_at": p.get("last_result_at"),
+                "last_latency_ms": p.get("last_latency_ms"),
+                "config_errors": self._cfg_errors,
+                "last_error": p.get("last_error"),
+                "last_event": self._last_event}
+
+    def _frames_flowing(self):
+        """Is tapped audio actually arriving from the capture provider?"""
+        src = self._pcm_source
+        if src is None:
+            return None                     # scripted-only feed
+        try:
+            return bool(src.capturing())
+        except Exception:
+            return None
+
+    def shutdown(self):
+        self._stop.set()
+        try:
+            self.provider.close()
+        except Exception:
+            pass
+        if self._pcm_source is not None and \
+                getattr(self._pcm_source, "on_pcm", None) is self.feed_pcm:
+            self._pcm_source.on_pcm = None

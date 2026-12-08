@@ -418,6 +418,7 @@ def create_health_engine(runtime, auto_thread=True, now=None):
     from .providers.esp32 import build_esp32_providers
     from .providers.interaction import InteractionHealthProvider
     from .providers.runtime_host import RuntimeHostProvider
+    from .providers.speech import SpeechHealthProvider
 
     cfg = getattr(runtime.config, "health", {}) or {}
     db_path = cfg.get("db_path")
@@ -433,6 +434,7 @@ def create_health_engine(runtime, auto_thread=True, now=None):
                           auto_thread=False)
     engine.register(RuntimeHostProvider(runtime))
     engine.register(InteractionHealthProvider(runtime))
+    engine.register(SpeechHealthProvider(runtime))
     for p in build_esp32_providers(runtime):
         engine.register(p)
     try:

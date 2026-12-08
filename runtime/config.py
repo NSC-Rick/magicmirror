@@ -81,6 +81,22 @@ DEFAULTS = {
         "max_duration_s": 30,
         "suppress_ms": 500,
     },
+    # Sprint 8 — Speech Recognition Engine (offline ASR + voice
+    # activation). provider: auto|simulated|vosk; the recognizer taps
+    # the GIE's single arecord stream — no second capture process.
+    # mode: disabled|monitor|armed|interaction|suspended.
+    "speech": {
+        "enabled": True,
+        "provider": "auto",
+        "mode": "armed",
+        "model_path": None,      # explicit Vosk model dir
+        "models_dir": None,      # scan dir (default <repo>/models)
+        "grammar_activation": True,
+        "inhibit_during_playback": True,
+        "inhibit_during_experience": True,
+        "settle_ms": 800,
+        "activation_cooldown_s": 10,
+    },
 }
 
 ENV_MAP = {
@@ -141,6 +157,7 @@ class Config:
                       for k, v in (self.esp32 or {}).items()},
             "audio": dict(self.audio or {}),
             "interaction": dict(self.interaction or {}),
+            "speech": dict(self.speech or {}),
             "health": {k: v for k, v in (self.health or {}).items()
                        if "path" not in k or k == "db_path"},
         }

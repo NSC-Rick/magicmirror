@@ -37,6 +37,9 @@ class AudioInputProvider:
         cfg = cfg or {}
         self.on_level = None         # (level_dbfs, speaking) ->
         self.on_device_event = None  # (kind, info) ->
+        self.on_pcm = None           # (chunk) -> raw PCM tap for ASR —
+                                     # the Speech Recognition Engine
+                                     # shares this one capture process
         self.ambient_dbfs = cfg.get("ambient_dbfs")
         self.sensitivity = float(cfg.get("sensitivity", 60))
         # explicit detection margin in dB above ambient — overrides the
@@ -88,6 +91,16 @@ class AudioInputProvider:
         if self.on_level:
             try:
                 self.on_level(level_dbfs, speaking)
+            except Exception:
+                pass
+
+    def _emit_pcm(self, chunk):
+        """Raw-frame tap — bounded work only; the consumer is expected
+        to enqueue and return (recognition runs on its own thread)."""
+        cb = self.on_pcm
+        if cb:
+            try:
+                cb(chunk)
             except Exception:
                 pass
 
@@ -217,6 +230,11 @@ class SimulatedMicProvider(AudioInputProvider):
             self._emit_level(self._seg_dbfs)
 
     # -- deterministic injection (tests) -------------------------------------
+    def feed_pcm(self, chunk=b"\x00" * 1600):
+        """Inject a raw PCM frame into the tap — exercises the ASR
+        plumbing without real audio (levels stay driven by feed())."""
+        self._emit_pcm(chunk)
+
     def feed(self, level_dbfs, speaking=None):
         """One frame, no thread involved — unit-test primitive.
         `speaking` accepted but ignored: the engine-facing VAD decision
@@ -421,6 +439,7 @@ class ArecordMicProvider(AudioInputProvider):
                 break
             if not chunk:
                 break                       # arecord exited
+            self._emit_pcm(chunk)
             self._emit_level(rms_dbfs(chunk))
         # reader exit means the stream died — the supervisor reopens.
         self._connected = False

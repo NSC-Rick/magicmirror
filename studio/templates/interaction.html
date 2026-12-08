@@ -108,6 +108,122 @@
   </div>
 </div>
 
+<h3 style="margin-top:22px">Voice Recognition
+  <span id="speechBadge"></span></h3>
+<div class="desc">Speech Recognition Engine — offline transcription +
+  voice activation rules. Armed mode can launch experiences; Monitor is
+  transcription-only diagnostics.</div>
+
+<div class="grid cols-2" style="margin-top:10px">
+  <div class="card">
+    <h3>Recognition status</h3>
+    <div id="modeChips" class="btn-row" style="flex-wrap:wrap;gap:4px"></div>
+    <div id="speechInfo" class="dim" style="margin-top:8px"></div>
+    <div id="speechCounters" class="dim" style="margin-top:6px"></div>
+  </div>
+
+  <div class="card">
+    <h3>Live transcript</h3>
+    <div class="dim" style="font-size:11px">PARTIAL</div>
+    <div id="tPartial" class="mono" style="min-height:20px;color:#a5b4fc">—</div>
+    <div class="dim" style="font-size:11px;margin-top:4px">FINAL</div>
+    <div id="tFinal" class="mono" style="min-height:20px">—</div>
+    <div id="tMeta" class="dim"></div>
+    <div id="matchInfo" style="margin-top:6px"></div>
+    <div class="btn-row" style="margin-top:8px">
+      <button class="btn" onclick="speechCtl('clear_transcript')">Clear transcript</button>
+    </div>
+  </div>
+</div>
+
+<div class="grid cols-2" style="margin-top:14px">
+  <div class="card">
+    <h3>Voice activation rules</h3>
+    <div id="ruleList"></div>
+    <h4 class="mt">Add / update rule</h4>
+    <div class="form-row">
+      <div><label>Name</label>
+        <input id="rule_name" placeholder="Santa Summoning"></div>
+      <div><label>Rule ID</label>
+        <input id="rule_id" placeholder="auto from name"></div>
+    </div>
+    <div class="form-row">
+      <div style="flex:1"><label>Primary phrase</label>
+        <input id="rule_phrase" style="width:100%"
+               placeholder="mirror mirror shining bright …"></div>
+    </div>
+    <div class="form-row">
+      <div style="flex:1"><label>Alternative phrases (comma separated)</label>
+        <input id="rule_phrases" style="width:100%"
+               placeholder="magic mirror bring us santa claus"></div>
+    </div>
+    <div class="form-row">
+      <div><label>Matching</label>
+        <select id="rule_match">
+          {% for m in match_strategies %}<option>{{ m }}</option>{% endfor %}
+        </select></div>
+      <div><label>Fuzzy threshold</label>
+        <input id="rule_fuzzy" type="number" min="0.3" max="1" step="0.01"
+               value="0.8"></div>
+      <div><label>Min confidence</label>
+        <input id="rule_conf" type="number" min="0" max="1" step="0.05"
+               placeholder="—"></div>
+    </div>
+    <div class="form-row">
+      <div><label>Cooldown (s)</label>
+        <input id="rule_cooldown" type="number" min="0" value="20"></div>
+      <div><label>Required state</label>
+        <select id="rule_state">
+          <option value="">any</option>
+          {% for s in runtime_states %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
+        </select></div>
+      <div><label>Target experience</label>
+        <select id="rule_exp">
+          <option value="">— choose —</option>
+          {% for e in experiences %}<option value="{{ e.id }}">{{ e.name }}</option>{% endfor %}
+        </select>
+        <input id="rule_exp_free" placeholder="or experience id"
+               style="margin-top:4px"></div>
+      <div><label><input type="checkbox" id="rule_enabled" checked>
+        Enabled</label></div>
+    </div>
+    <button class="btn ok" onclick="saveRule()">Save rule</button>
+    <div id="ruleErr" class="err"></div>
+  </div>
+
+  <div class="card">
+    <h3>Test controls</h3>
+    <div class="btn-row" style="flex-wrap:wrap">
+      <button class="btn" onclick="speechMode('monitor')">Start monitoring</button>
+      <button class="btn" onclick="speechMode('disabled')">Stop monitoring</button>
+      <button class="btn ok" onclick="speechMode('armed')">Arm activation</button>
+      <button class="btn warn" onclick="speechMode('suspended')">Suspend</button>
+    </div>
+    <div class="dim" style="margin:6px 0">Armed = live activation —
+      matched phrases launch experiences. Monitor is diagnostics only.</div>
+    <div class="form-row">
+      <input id="testText" style="flex:1"
+             placeholder="type a phrase to test matching…">
+      <button class="btn" onclick="speechTest()">Test match</button>
+    </div>
+    <div id="testResult" class="mono" style="font-size:12px"></div>
+    <div class="btn-row" style="margin-top:8px" id="simSpeechRow">
+      <button class="btn" onclick="speechSim('text')">Feed as speech (sim)</button>
+      <button class="btn danger" onclick="speechSim('failure')">Inject failure (sim)</button>
+    </div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3>Activation journal</h3>
+  <div class="btn-row" style="margin-bottom:6px">
+    <button class="btn" onclick="speechJournal()">Refresh</button>
+    <button class="btn danger" onclick="speechCtl('clear_journal')">Clear journal</button>
+  </div>
+  <div id="speechJournal" class="mono dim"
+       style="max-height:240px;overflow:auto;font-size:12px"></div>
+</div>
+
 <script>
 const $ = id => document.getElementById(id);
 const devSel = $('devSel'), devState = $('devState');
@@ -322,9 +438,216 @@ function esc(s) {
   return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
 }
 
-devSel.addEventListener('change', refresh);
-refresh(); journal();
+// -- Voice Recognition ----------------------------------------------------
+const SPEECH_MODES = {{ speech_modes | tojson }};
+let SP = null;   // speech status snapshot
+
+async function refreshSpeech() {
+  try {
+    const r = await api('/interaction/api/speech/status?device_id=' +
+      devSel.value);
+    SP = (r.speech || r.data && r.data.speech || null);
+  } catch (e) { SP = null; }
+  renderSpeech();
+}
+
+function renderSpeech() {
+  const b = $('speechBadge');
+  if (!SP) {
+    b.innerHTML = '<span class="badge warn">unavailable</span>';
+    $('modeChips').innerHTML = '';
+    $('speechInfo').textContent = 'speech engine not responding on this device';
+    $('speechCounters').textContent = '';
+    return;
+  }
+  const p = SP.provider || {};
+  b.innerHTML = `<span class="badge ${p.simulated ? 'warn' : 'ok'}">` +
+    `${p.provider || '?'}${p.simulated ? ' · simulated' : ''}</span>` +
+    (SP.inhibited ? ` <span class="badge warn">inhibited: ` +
+     `${SP.inhibition_reason}</span>` : '') +
+    (SP.listening ? ' <span class="badge ok">listening</span>' : '');
+  $('modeChips').innerHTML = SPEECH_MODES.map(m =>
+    `<button class="btn" style="opacity:${m === SP.mode ? 1 : .4};` +
+    `padding:2px 10px" onclick="speechMode('${m}')">${m}</button>`
+  ).join('');
+  $('speechInfo').innerHTML =
+    `provider <b>${p.provider || '?'}</b>` +
+    ` · model <b>${p.model_state || '—'}</b>` +
+    (p.model_path ? ` <span class="dim">${esc(p.model_path)}</span>` : '') +
+    ` · mic feed <b>${SP.config ? (SP.provider.frames_in ? 'yes' : 'no') : '?'}</b>` +
+    (p.vosk_installed === false ? ' · <span class="err">vosk not installed</span>' : '') +
+    (p.last_error ? ` · <span class="err">${esc(p.last_error)}</span>` : '');
+  const c = SP.counters || {};
+  $('speechCounters').innerHTML =
+    `frames <b>${c.frames ?? 0}</b> · dropped <b>${c.dropped_frames ?? 0}</b>` +
+    ` · partials <b>${c.partials ?? 0}</b> · finals <b>${c.finals ?? 0}</b>` +
+    ` · activated <b>${c.activations ?? 0}</b> · rejected <b>${c.rejections ?? 0}</b>` +
+    (p.last_latency_ms != null ? ` · latency <b>${p.last_latency_ms} ms</b>` : '') +
+    (p.queue_depth != null ? ` · queue <b>${p.queue_depth}</b>` : '');
+  // transcript panel
+  $('tPartial').textContent =
+    (SP.last_partial && SP.last_partial.text) || '—';
+  const lf = SP.last_final || {};
+  $('tFinal').textContent = lf.text || '—';
+  $('tMeta').innerHTML =
+    (lf.confidence != null ? `confidence <b>${lf.confidence}</b> · ` : '') +
+    (lf.latency_ms != null ? `latency <b>${lf.latency_ms} ms</b> · ` : '') +
+    (lf.ts ? `at ${new Date(lf.ts * 1000).toLocaleTimeString()}` : '');
+  const lm = SP.last_match;
+  $('matchInfo').innerHTML = lm ?
+    `last match <b>${lm.rule_name || lm.rule_id}</b> → ` +
+    `<span class="badge ${lm.reason ? 'warn' : 'ok'}">` +
+    `${lm.reason ? 'rejected: ' + lm.reason : 'activated'}</span> ` +
+    `<span class="dim">${esc(lm.normalized || '')}</span>` : '';
+  $('simSpeechRow').style.display = p.simulated ? '' : 'none';
+  renderRules();
+}
+
+function renderRules() {
+  const rules = (SP && SP.rules) || [];
+  $('ruleList').innerHTML = rules.length ? rules.map(r => `
+    <div style="border:1px solid #2a3350;border-radius:6px;padding:6px 8px;margin:5px 0">
+      <div class="flex-between">
+        <b>${esc(r.name)}</b>
+        <span>
+          <span class="badge ${r.enabled ? 'ok' : ''}">${r.enabled ? 'on' : 'off'}</span>
+          <button class="btn" style="padding:1px 8px"
+            onclick="toggleRule('${r.id}', ${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
+          <button class="btn danger" style="padding:1px 8px"
+            onclick="delRule('${r.id}')">✕</button>
+        </span>
+      </div>
+      <div class="dim" style="font-size:12px">"${esc(r.phrase)}"` +
+      (r.phrases && r.phrases.length ? ` +${r.phrases.length} alt` : '') +
+      ` · ${r.match}${r.match === 'fuzzy' ? ' ≥' + r.fuzzy_threshold : ''}` +
+      (r.confidence_min != null ? ` · conf ≥${r.confidence_min}` : '') +
+      ` · cd ${r.cooldown_s}s` +
+      (r.required_state ? ` · needs ${r.required_state.join('|')}` : '') +
+      ` → <b>${esc(r.experience_id)}</b></div>
+    </div>`).join('')
+    : '<div class="dim">no activation rules configured</div>';
+}
+
+async function speechMode(mode) {
+  try {
+    await post('/interaction/api/speech/mode',
+      {device_id: devSel.value, mode});
+    toast('mode → ' + mode); refreshSpeech();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function speechCtl(action) {
+  try {
+    await post('/interaction/api/speech/control',
+      {device_id: devSel.value, action});
+    toast(action + ' ok'); refreshSpeech(); speechJournal();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function speechTest() {
+  const t = $('testText').value.trim();
+  if (!t) return;
+  try {
+    const r = await post('/interaction/api/speech/test',
+      {device_id: devSel.value, text: t});
+    const d = r.data || r;
+    $('testResult').innerHTML =
+      `normalized: "${esc(d.normalized)}"\n` +
+      `matched: <b>${d.matched}</b> · would activate: ` +
+      `<b class="${d.would_activate ? '' : 'err'}">${d.would_activate}</b>\n` +
+      (d.verdicts || []).map(v =>
+        `  ${v.matched ? '✓' : '·'} ${v.rule_id} score ${v.score}` +
+        (v.reason ? ` — ${v.reason}` : '')).join('\n');
+  } catch (e) {
+    $('testResult').textContent = e.message;
+    toast(e.message, 'err');
+  }
+}
+
+async function speechSim(action) {
+  try {
+    await post('/interaction/api/speech/simulate',
+      {device_id: devSel.value, action,
+       text: $('testText').value || 'mirror mirror'});
+    toast('sim ' + action + ' fed'); refreshSpeech();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+function slug(s) {
+  return (s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'rule';
+}
+
+async function saveRule() {
+  $('ruleErr').textContent = '';
+  const name = $('rule_name').value.trim();
+  const rule = {
+    id: $('rule_id').value.trim() || slug(name),
+    name: name || 'Voice rule',
+    enabled: $('rule_enabled').checked,
+    phrase: $('rule_phrase').value.trim(),
+    phrases: $('rule_phrases').value.split(',')
+      .map(s => s.trim()).filter(Boolean),
+    match: $('rule_match').value,
+    fuzzy_threshold: +$('rule_fuzzy').value,
+    confidence_min: $('rule_conf').value === '' ? null
+                  : +$('rule_conf').value,
+    cooldown_s: +$('rule_cooldown').value || 0,
+    required_state: $('rule_state').value || null,
+    experience_id: $('rule_exp_free').value.trim() || $('rule_exp').value,
+  };
+  try {
+    await post('/interaction/api/speech/rules',
+      {device_id: devSel.value, rule});
+    toast('rule saved'); refreshSpeech();
+  } catch (e) {
+    $('ruleErr').textContent = e.message;
+    toast(e.message, 'err');
+  }
+}
+
+async function toggleRule(id, enabled) {
+  const r = ((SP && SP.rules) || []).find(x => x.id === id);
+  if (!r) return;
+  r.enabled = enabled;
+  try {
+    await post('/interaction/api/speech/rules',
+      {device_id: devSel.value, rule: r});
+    refreshSpeech();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function delRule(id) {
+  try {
+    await api('/interaction/api/speech/rules/' + id +
+      '?device_id=' + devSel.value, {method: 'DELETE'});
+    toast('rule deleted'); refreshSpeech();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function speechJournal() {
+  try {
+    const r = await api('/interaction/api/speech/journal?device_id=' +
+      devSel.value + '&limit=60');
+    const evs = r.events || (r.data || {}).events || [];
+    $('speechJournal').innerHTML = evs.slice().reverse().map(e =>
+      `<div>${new Date(e.ts * 1000).toLocaleTimeString()} ` +
+      `<span class="badge ${e.outcome === 'activated' ? 'ok' : 'warn'}">` +
+      `${e.outcome}</span> <b>${e.rule_id || '—'}</b> ` +
+      `"${esc(e.normalized || '')}"` +
+      (e.reason ? ` <span class="err">${e.reason}</span>` : '') +
+      (e.confidence != null ? ` <span class="dim">conf ${e.confidence}</span>` : '') +
+      `</div>`).join('') ||
+      '<div class="dim">no activation events yet</div>';
+  } catch (e) { /* journal stays */ }
+}
+
+devSel.addEventListener('change', () => { refresh(); refreshSpeech();
+  speechJournal(); });
+refresh(); journal(); refreshSpeech(); speechJournal();
 setInterval(refresh, 2000);
 setInterval(journal, 3000);
+setInterval(refreshSpeech, 2000);
+setInterval(speechJournal, 4000);
 </script>
 {% endblock %}

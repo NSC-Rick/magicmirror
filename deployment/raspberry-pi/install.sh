@@ -65,6 +65,11 @@ display:
   transition: direct_cut
 esp32:
   transport: simulated    # simulated | none  (mqtt when firmware lands)
+speech:
+  enabled: true
+  provider: auto          # auto | vosk | simulated
+  mode: armed             # disabled | monitor | armed | interaction | suspended
+  models_dir: $MM_HOME/models
 screenshot_enabled: true
 log_file: $MM_HOME/logs/runtime.log
 max_upload_mb: 512
@@ -78,6 +83,16 @@ EOF
   echo ">>> Enter this token in Studio > Device Manager for this device."
 else
   echo "config.yaml already exists — not overwriting."
+fi
+
+# -- Speech recognition (optional, v0.8) ------------------------------------------
+read -r -p "Provision Vosk offline speech recognition now? [y/N] " yn
+if [ "$yn" = "y" ] || [ "$yn" = "Y" ]; then
+  bash "$REPO_DIR/deployment/raspberry-pi/install-vosk.sh" || \
+    echo "Vosk provisioning failed — speech will report simulated/unavailable."
+else
+  echo "Skipping Vosk — run deployment/raspberry-pi/install-vosk.sh later to"
+  echo "enable offline voice activation (simulated provider in the meantime)."
 fi
 
 # -- systemd autostart -----------------------------------------------------------

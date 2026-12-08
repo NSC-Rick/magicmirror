@@ -4,3 +4,6 @@ psutil==6.1.0
 requests==2.32.3
 # Optional media backend (recommended on the Pi):
 # python-vlc==3.0.20123  (requires VLC/libVLC installed via apt)
+# Optional offline speech recognition (v0.8+, ARM64 wheels on the Pi):
+# vosk>=0.3.45,<1.0    — install via deployment/raspberry-pi/install-vosk.sh
+#                      (also downloads the language model to models/)

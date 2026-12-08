@@ -167,10 +167,10 @@ def test_third_party_imports_declared():
 
     This is the clean-environment guard: a fresh venv installing only
     requirements.txt must satisfy every import the runtime performs."""
-    declared = _declared() | {"python-vlc"}   # optional backend
+    declared = _declared() | {"python-vlc", "vosk"}  # optional backends
     import_to_dist = {"flask": "flask", "yaml": "pyyaml",
                       "psutil": "psutil", "requests": "requests",
-                      "vlc": "python-vlc"}
+                      "vlc": "python-vlc", "vosk": "vosk"}
     stdlib = set(getattr(sys, "stdlib_module_names", set()))
     missing = set()
     for py in (ROOT / "runtime").rglob("*.py"):

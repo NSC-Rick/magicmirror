@@ -5,6 +5,81 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-08
+
+### Added — Speech Recognition & Voice Activation (Vosk, offline)
+
+- **Speech Recognition Engine** (`runtime/speech/`): pluggable offline
+  ASR — `VoskProvider` (optional `vosk` dep, ARM64 Pi wheels, worker-
+  thread processing with constrained-grammar support while armed),
+  `SimulatedSpeechProvider` (scripted transcripts for tests + the
+  Studio lab) and `provider: auto` (Vosk for physical mics, simulated
+  for simulated ones). A missing package or model reports unavailable
+  — it never fails Runtime startup.
+- **One microphone, no second capture process**: the engine taps raw
+  16 kHz PCM off the GIE's existing `arecord` stream via a new
+  `AudioInputProvider.on_pcm` tap — VAD and ASR share one capture.
+- **Operating modes**: disabled | monitor (transcribe-only
+  diagnostics) | armed (activation rules) | interaction (reserved) |
+  suspended — all Runtime-controlled and Studio-observable.
+- **Voice activation rules** (`runtime/speech/rules.py`): declarative
+  JSON — primary + alternative phrases, exact | contains | fuzzy
+  matching on normalized text, `confidence_min`, `cooldown_s`,
+  `required_state`, `allow_partial` (default off), `scene_id`,
+  `priority`, `experience_id`. Bundled "Santa Summoning" rule targets
+  Operation North Pole (`onp-001`) from DORMANT.
+- **Experience Director integration**: a matched, eligible phrase
+  publishes `speech.activation.matched` then runs the normal
+  `director.start(experience_id, scene_id)` path — never bypassing
+  orchestration. Global + per-rule cooldowns and state gating prevent
+  duplicate/overlapping activations; every attempt lands in the
+  activation journal (outcome + rejection reason).
+- **Self-trigger prevention**: recognition inhibits while the mirror
+  speaks — playback active, experience running, the `settle_ms`
+  post-playback window, maintenance, operator suspend — and the
+  recognizer buffer resets on every inhibition edge so the
+  character's own dialogue can't produce a delayed match.
+- **Health + diagnostics**: `SpeechHealthProvider` (subsystem
+  `speech`) reports provider/model state, mic feed, queue depth,
+  latency, counters and inhibition reason; simulated is labeled end
+  to end. `scripts/speech_diag.py` is a standalone arecord→vosk chain
+  check for commissioning.
+- **Runtime API**: `/api/v1/speech/{status,config,models,mode,rules,
+  rules/{id},test,control,simulate,journal}` under bearer auth;
+  config + rules persist to `<media_dir>/.speech.json` and are
+  validated on load.
+- **Studio — Voice Recognition lab**: Interaction Lab gains mode
+  chips, live transcript (partial/final/confidence/latency), rules
+  editor, Test match dry-run (per-rule verdicts + eligibility
+  reasons), simulated feed controls and the activation journal.
+- **Deployment**: `deployment/raspberry-pi/install-vosk.sh`
+  provisions the vosk wheel + small English model into
+  `$MM_HOME/models` (the only networked step); `install.sh` offers it
+  and writes the `speech:` config block. See `docs/commissioning.md`
+  §v0.8 for the 20-attempt controlled activation checklist.
+
+### Events
+
+`speech.started` · `speech.ended` · `speech.recognition.partial` ·
+`speech.recognition.final` · `speech.activation.matched` ·
+`speech.activation.rejected` · `speech.recognition.error` ·
+`speech.mode_changed` · `speech.inhibited` · `speech.resumed`
+
+### Regression tests — +66 (641 total)
+
+Normalization · exact/contains/fuzzy matching · rule validation +
+dedup · provider lifecycle + simulated callbacks · auto provider
+selection · missing-vosk/model handling · model discovery · PCM tap
+wiring · disabled frame drops · monitor/armed mode semantics ·
+mode-change validation + events + buffer reset · partial-vs-final
+activation · duplicate prevention via cooldowns · re-arm after
+cooldown · required_state gating · confidence gate · Director
+rejection journaling · playback/experience/maintenance/suspend
+inhibition + settling window · grammar push on arm/disarm · test-match
+dry-run · journal shape/limits/clear · persistence round-trip ·
+`/speech/*` API contracts (auth, validation, CRUD, simulate, journal) ·
+health provider record.
+
 ## [0.7.5] — 2026-12-10
 
 ### Fixed — Sprint 7B architectural consolidation (audio + persistence)

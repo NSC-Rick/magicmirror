@@ -269,6 +269,23 @@ class SimulatedRuntime:
             events_log=_SimEventSink(self),
             on_director_event=lambda e: self.director.handle_event(e),
             playback_active=lambda: self._sim_playback_active())
+        # Speech Recognition Engine — real engine + rules on the
+        # SimulatedSpeechProvider: the lab's phrase-test and scripted
+        # transcripts execute shipped matching/activation logic.
+        from runtime.speech import (SimulatedSpeechProvider,
+                                    SpeechEngine)
+        self.speech = SpeechEngine(
+            cfg={"provider": "simulated", "mode": "monitor"},
+            provider=SimulatedSpeechProvider(
+                {"provider": "simulated"}),
+            events_log=_SimEventSink(self),
+            on_director_event=lambda e: self.director.handle_event(e),
+            playback_active=lambda: self._sim_playback_active(),
+            experience_active=lambda: bool(
+                getattr(self, "director", None)
+                and self.director._exec is not None),
+            runtime_state=lambda: self.state,
+            request_activation=self._sim_speech_activation)
         from runtime.subsystems import InteractionSubsystem
         self._sim_subs = {
             "media": _SimMedia(self),
@@ -303,6 +320,11 @@ class SimulatedRuntime:
             SimpleNamespace(
                 config=SimpleNamespace(device_id="sim-device"),
                 interaction=self.interaction)))
+        from runtime.health.providers.speech import SpeechHealthProvider
+        self.health_engine.register(SpeechHealthProvider(
+            SimpleNamespace(
+                config=SimpleNamespace(device_id="sim-device"),
+                speech=self.speech)))
         self._last_health_collect = 0.0
         self.health_engine.collect_now()
 
@@ -362,6 +384,103 @@ class SimulatedRuntime:
             return err("validation_error",
                        f"action must be one of {sorted(fns)}")
         return ok({"simulated": True, **fn()})
+
+    # -- speech (real engine, simulated provider) ------------------------------
+
+    def _sim_speech_activation(self, experience_id, context=None):
+        try:
+            res = self.director.start(
+                experience_id,
+                scene_id=(context or {}).get("scene_id"))
+            return {"outcome": "activated", **(res or {})}
+        except DirectorError as e:
+            return {"outcome": "rejected", "reason": e.code,
+                    "message": str(e)}
+
+    def speech_status(self):
+        return ok({"speech": self.speech.status(), "simulated": True})
+
+    def speech_config(self, cfg=None):
+        if cfg is None:
+            return ok({"config": dict(self.speech._cfg),
+                       "simulated": True})
+        res = self.speech.update_config(cfg)
+        if res.get("errors"):
+            return err("validation_error", "; ".join(res["errors"]))
+        return ok({**res, "simulated": True})
+
+    def speech_models(self):
+        return ok({"models": [], "active_model": None,
+                   "provider": self.speech.provider.name,
+                   "simulated": True})
+
+    def speech_mode(self, mode):
+        res = self.speech.set_mode(mode)
+        if res.get("error"):
+            return err("validation_error", res["error"])
+        return ok({**res, "simulated": True})
+
+    def speech_rules(self):
+        return ok({"rules": self.speech.rules(), "simulated": True})
+
+    def speech_set_rules(self, rules):
+        res = self.speech.set_rules(rules)
+        if res.get("errors"):
+            return err("validation_error", "; ".join(res["errors"]))
+        return ok({**res, "simulated": True})
+
+    def speech_upsert_rule(self, rule):
+        res = self.speech.upsert_rule(rule)
+        if res.get("errors"):
+            return err("validation_error", "; ".join(res["errors"]))
+        return ok({**res, "simulated": True})
+
+    def speech_delete_rule(self, rule_id):
+        res = self.speech.delete_rule(rule_id)
+        if not res.get("deleted"):
+            return err("not_found", f"rule '{rule_id}' not found")
+        return ok({**res, "simulated": True})
+
+    def speech_test(self, text):
+        return ok({**self.speech.test_match(text), "simulated": True})
+
+    def speech_control(self, action):
+        if action == "clear_transcript":
+            return ok({**self.speech.clear_transcripts(),
+                       "simulated": True})
+        if action == "clear_journal":
+            return ok({**self.speech.clear_journal(),
+                       "simulated": True})
+        if action == "reset":
+            self.speech.provider.reset()
+            return ok({"reset": True, "simulated": True})
+        return err("validation_error",
+                   "action must be clear_transcript|clear_journal|reset")
+
+    def speech_simulate(self, action=None, **kw):
+        prov = self.speech.provider
+        if action == "partial":
+            prov.feed_partial(kw.get("text", ""))
+            return ok({"simulated": True, "fed": "partial"})
+        if action == "final":
+            prov.feed_final(kw.get("text", ""),
+                            confidence=kw.get("confidence"))
+            return ok({"simulated": True, "fed": "final"})
+        if action == "text":
+            prov.feed_text(kw.get("text", ""),
+                           confidence=kw.get("confidence", 0.9))
+            return ok({"simulated": True, "fed": "text"})
+        if action == "failure":
+            return ok({"simulated": True,
+                       **prov.inject_failure(
+                           kw.get("error",
+                                  "simulated recognition failure"))})
+        return err("validation_error",
+                   "action must be partial|final|text|failure")
+
+    def speech_journal(self, limit=100):
+        return ok({"events": self.speech.journal(limit),
+                   "simulated": True})
 
     def _health_refresh(self):
         """Collect at most every 2s — sim cadence, deterministic."""

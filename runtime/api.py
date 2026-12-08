@@ -85,6 +85,7 @@ def create_api(runtime):
                                   "simulated": runtime.audio.simulated,
                                   "instances": len(runtime.audio._instances)},
                         "interaction": runtime.interaction.health(),
+                        "speech": runtime.speech.health(),
                         "simulated": False})
 
     @bp.route("/diagnostics")
@@ -139,6 +140,15 @@ def create_api(runtime):
                 "devices": runtime.interaction.provider.devices(),
                 "states": C.INTERACTION_STATES,
                 "events": C.INTERACTION_EVENTS,
+            },
+            "speech": {
+                "version": C.SPEECH_CONTRACT_VERSION,
+                "enabled": runtime.speech.health()["enabled"],
+                "provider": runtime.speech.provider.name,
+                "simulated": runtime.speech.provider.simulated,
+                "modes": C.SPEECH_MODES,
+                "match_strategies": C.SPEECH_MATCH_STRATEGIES,
+                "events": C.SPEECH_EVENTS,
             },
         })
 
@@ -654,6 +664,132 @@ def create_api(runtime):
             return fail(C.ERR_VALIDATION,
                         f"action must be one of {sorted(fns)}")
         return respond({"simulated": True, **fn()})
+
+    # -- Speech Recognition Engine (v0.8) ------------------------------------
+
+    @bp.route("/speech/status", methods=["GET"])
+    def speech_status():
+        return respond({"speech": runtime.speech.status()})
+
+    @bp.route("/speech/config", methods=["GET", "POST"])
+    def speech_config():
+        if request.method == "GET":
+            return respond({"config": dict(runtime.speech._cfg)})
+        p = request.get_json(force=True, silent=True) or {}
+        res = runtime.speech.update_config(p)
+        if res.get("errors"):
+            return fail(C.ERR_VALIDATION, "; ".join(res["errors"]))
+        runtime.events.log("speech_config", "speech config updated",
+                           correlation_id=_correlation(),
+                           data=res.get("applied"))
+        return respond(res)
+
+    @bp.route("/speech/models", methods=["GET"])
+    def speech_models():
+        from .speech import discover_models
+        cfg = runtime.speech._cfg
+        from .speech.providers import default_models_dir
+        return respond({
+            "models": discover_models(cfg.get("models_dir")
+                                      or default_models_dir()),
+            "active_model": runtime.speech.provider.status()
+                            .get("model_path"),
+            "provider": runtime.speech.provider.name,
+            "vosk_installed": runtime.speech.provider.status()
+                              .get("vosk_installed")})
+
+    @bp.route("/speech/mode", methods=["POST"])
+    def speech_mode():
+        p = request.get_json(force=True, silent=True) or {}
+        res = runtime.speech.set_mode(p.get("mode"))
+        if res.get("error"):
+            return fail(C.ERR_VALIDATION, res["error"])
+        runtime.events.log("speech_mode", f"speech mode -> {res['mode']}",
+                           correlation_id=_correlation(),
+                           data={"mode": res["mode"]})
+        return respond(res)
+
+    @bp.route("/speech/rules", methods=["GET", "PUT", "POST"])
+    def speech_rules():
+        if request.method == "GET":
+            return respond({"rules": runtime.speech.rules()})
+        p = request.get_json(force=True, silent=True) or {}
+        if request.method == "PUT":
+            res = runtime.speech.set_rules(p.get("rules") or [])
+        else:
+            res = runtime.speech.upsert_rule(p.get("rule") or p)
+        if res.get("errors"):
+            return fail(C.ERR_VALIDATION, "; ".join(res["errors"]))
+        runtime.events.log("speech_rules", "voice activation rules "
+                           "updated", correlation_id=_correlation())
+        return respond(res)
+
+    @bp.route("/speech/rules/<rule_id>", methods=["DELETE"])
+    def speech_rule_delete(rule_id):
+        res = runtime.speech.delete_rule(rule_id)
+        if not res.get("deleted"):
+            return fail(C.ERR_NOT_FOUND, f"rule '{rule_id}' not found",
+                        404)
+        return respond(res)
+
+    @bp.route("/speech/test", methods=["POST"])
+    def speech_test():
+        """Dry-run activation rules against supplied text — diagnostics
+        only, never launches an experience."""
+        p = request.get_json(force=True, silent=True) or {}
+        text = p.get("text")
+        if not text:
+            return fail(C.ERR_VALIDATION, "text required")
+        return respond(runtime.speech.test_match(text))
+
+    @bp.route("/speech/control", methods=["POST"])
+    def speech_control():
+        """clear_transcript | clear_journal | reset (recognizer buffer)."""
+        p = request.get_json(force=True, silent=True) or {}
+        action = p.get("action")
+        if action == "clear_transcript":
+            return respond(runtime.speech.clear_transcripts())
+        if action == "clear_journal":
+            return respond(runtime.speech.clear_journal())
+        if action == "reset":
+            runtime.speech.provider.reset()
+            return respond({"reset": True})
+        return fail(C.ERR_VALIDATION,
+                    "action must be clear_transcript|clear_journal|reset")
+
+    @bp.route("/speech/simulate", methods=["POST"])
+    def speech_simulate():
+        """Scripted transcript injection — simulated provider only."""
+        p = request.get_json(force=True, silent=True) or {}
+        prov = runtime.speech.provider
+        if not getattr(prov, "simulated", False):
+            return fail("not_simulated",
+                        "simulation controls need the simulated speech "
+                        "provider", 422)
+        action = p.get("action")
+        if action == "partial":
+            prov.feed_partial(p.get("text", ""))
+            return respond({"simulated": True, "fed": "partial"})
+        if action == "final":
+            prov.feed_final(p.get("text", ""),
+                            confidence=p.get("confidence"))
+            return respond({"simulated": True, "fed": "final"})
+        if action == "text":
+            prov.feed_text(p.get("text", ""),
+                           confidence=p.get("confidence", 0.9))
+            return respond({"simulated": True, "fed": "text"})
+        if action == "failure":
+            return respond({"simulated": True,
+                            **prov.inject_failure(
+                                p.get("error",
+                                      "simulated recognition failure"))})
+        return fail(C.ERR_VALIDATION,
+                    "action must be partial|final|text|failure")
+
+    @bp.route("/speech/journal", methods=["GET"])
+    def speech_journal():
+        limit = min(int(request.args.get("limit", 100)), 500)
+        return respond({"events": runtime.speech.journal(limit)})
 
     @bp.route("/experiences/log", methods=["GET"])
     def exp_director_log():

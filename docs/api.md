@@ -82,6 +82,18 @@ Authorization: Bearer <device-api-token>
 | GET | `/health/faults?lifecycle=` | Faults, default open lifecycles (detected/confirmed/active); pass `all` for history |
 | GET | `/health/metrics/{sub_id}/{metric}?since=&limit=` | Bounded metric history points `{ts, metric, value, unit}` |
 | GET | `/health/snapshot` | Full diagnostic snapshot — contract v1.0, redacted (no tokens/secrets); suitable for support + future MERLIN ingestion |
+| GET | `/speech/status` | Speech engine snapshot: mode/modes, listening flag, `inhibited` + `inhibition_reason`, provider block (name, simulated, model_state, vosk_installed, queue, latency, counters), rules, last partial/final/match, transcript history, journal size |
+| GET/POST | `/speech/config` | Read/update engine config (mode, provider, models_dir, grammar_activation, inhibit_* , settle_ms, cooldowns); POST validates via `validate_speech_config`, persists to `.speech.json`, returns `applied` (+ `errors`) |
+| GET | `/speech/models` | `models` discovered under models_dir, `active_model`, provider name, `vosk_installed` |
+| POST | `/speech/mode` | `{mode}` — one of disabled/monitor/armed/interaction/suspended; resets recognizer buffer, emits `speech.mode_changed`; `400` on unknown mode |
+| GET | `/speech/rules` | Voice activation rules (validated dicts) |
+| PUT | `/speech/rules` | `{rules: [...]}` — replace the whole rule set; `400` with `errors` on validation failure |
+| POST | `/speech/rules` | `{rule: {...}}` — upsert one rule by id; `400` on validation failure |
+| DELETE | `/speech/rules/{id}` | Remove a rule; `404` unknown |
+| POST | `/speech/test` | `{text}` — dry-run every rule: `normalized`, `matched`, `would_activate`, per-rule `verdicts` (score, eligible, reason). Never launches an experience |
+| POST | `/speech/control` | `{action: clear_transcript|clear_journal|reset}` — clear displays/journal or reset the recognizer buffer; `400` on unknown action |
+| POST | `/speech/simulate` | Simulated provider only (`422 not_simulated` on real hardware): `{action: partial|final|text|failure, text?, confidence?, error?}` — scripted transcript/fault injection |
+| GET | `/speech/journal?limit=` | Activation journal (max 500): `{id, ts, outcome, mode, rule_id, experience_id, normalized, score, confidence, reason?}` |
 | POST | `/system/restart` | Soft restart: stop playback → INITIALIZING → DORMANT |
 
 ## Experience step vocabulary

@@ -93,6 +93,41 @@ class RuntimeContext:
         self.director = ExperienceDirector(
             build_subsystems(self), self.events,
             device_id=config.device_id)
+        # Speech Recognition Engine — offline ASR tapped off the GIE's
+        # single capture stream (no second mic process). Publishes
+        # speech.* events; armed mode requests activations through the
+        # Director's normal start path.
+        from .speech import create_speech_engine
+        self._speech_file = Path(config.media_dir) / ".speech.json"
+        scfg = dict(getattr(config, "speech", {}) or {})
+        saved_speech = self._load_json(self._speech_file)
+        saved_rules = None
+        if saved_speech:
+            from .speech.engine import validate_speech_config
+            clean, errs = validate_speech_config(
+                {**scfg, **(saved_speech.get("config") or {})})
+            if errs:
+                log.warning("persisted speech config invalid (%s) — "
+                            "using config.yaml defaults", errs)
+            else:
+                scfg = clean
+                if saved_speech.get("mode") and "mode" not in \
+                        (saved_speech.get("config") or {}):
+                    scfg["mode"] = saved_speech["mode"]
+            saved_rules = saved_speech.get("rules")
+        self.speech = create_speech_engine(
+            scfg, rules=saved_rules,
+            pcm_source=self.interaction.provider,
+            events_log=self.events,
+            on_director_event=self._on_speech_event,
+            playback_active=self._audio_surface_active,
+            experience_active=lambda: bool(
+                getattr(self, "director", None)
+                and self.director._exec is not None),
+            runtime_state=lambda: self.sm.state,
+            request_activation=self._speech_activation,
+            persist_cb=lambda s: self._save_json(
+                self._speech_file, s))
         # System Health & Diagnostics Engine — runtime-owned collection;
         # persists fault journal + metrics to SQLite under media_dir and
         # keeps monitoring with Studio closed.
@@ -157,6 +192,8 @@ class RuntimeContext:
             # terminal playback events start the echo-suppression window
             if name in ("ended", "stopped", "error"):
                 self.interaction.notify_playback_event(name)
+                if getattr(self, "speech", None):
+                    self.speech.notify_playback_event(name)
 
     def _on_audio_event(self, etype, message, data=None):
         """AudioEngine events → log + Director (cue completions etc.)."""
@@ -166,6 +203,8 @@ class RuntimeContext:
             self.director.handle_event(
                 {"type": etype, "source": "audio", "data": data or {}})
             self.interaction.notify_playback_event(etype)
+            if getattr(self, "speech", None):
+                self.speech.notify_playback_event(etype)
 
     def _on_interaction_event(self, evt):
         """GIE event → Director (armed on the capture/ticker thread —
@@ -174,6 +213,28 @@ class RuntimeContext:
             self.director.handle_event(evt)
         except Exception:
             pass
+
+    def _on_speech_event(self, evt):
+        """Speech engine event → Director — same bounded contract as
+        the GIE feed (recognition worker thread)."""
+        self._on_interaction_event(evt)
+
+    def _speech_activation(self, experience_id, context=None):
+        """Voice-activation path into the Director — the same start()
+        the /experiences/start endpoint uses; the outcome is returned
+        for the activation journal."""
+        from .experience_director import DirectorError
+        ctx = context or {}
+        try:
+            res = self.director.start(experience_id,
+                                      scene_id=ctx.get("scene_id"))
+            return {"outcome": "activated", **(res or {})}
+        except DirectorError as e:
+            return {"outcome": "rejected", "reason": e.code,
+                    "message": str(e)}
+        except Exception as e:
+            return {"outcome": "rejected", "reason": "error",
+                    "message": str(e)}
 
     def _audio_surface_active(self):
         """Character media or generated audio is sounding — guest
