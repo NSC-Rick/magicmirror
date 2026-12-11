@@ -114,7 +114,8 @@ def run_bake_sync(plan, timeout=300):
     args = dmod.bake_ffmpeg_args(plan["src"], dst, plan["spec"],
                                  is_image=plan["is_image"])
     try:
-        r = subprocess.run(args, capture_output=True, text=True,
+        r = subprocess.run(args, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True,
                            timeout=timeout)
     except subprocess.TimeoutExpired:
         return False, "ffmpeg bake timed out"
@@ -1307,7 +1308,8 @@ class LibVlcBackend(PlayerBackend):
             log.info("canvas bake start: %s", " ".join(args))
             try:
                 self._bake_proc = subprocess.Popen(
-                    args, stdout=subprocess.DEVNULL,
+                    args, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE, text=True)
                 _, serr = self._bake_proc.communicate(timeout=300)
                 ok = self._bake_proc.returncode == 0

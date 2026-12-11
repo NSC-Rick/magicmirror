@@ -57,20 +57,22 @@ out ""
 out "--- building test assets ---"
 if [ ! -f "$CLIP" ]; then
   out "generating 720x1280 test clip -> $CLIP"
-  ffmpeg -y -loglevel error -f lavfi -i "testsrc2=size=720x1280:rate=30" \
+  ffmpeg -nostdin -y -loglevel error -f lavfi \
+         -i "testsrc2=size=720x1280:rate=30" \
          -f lavfi -i "sine=frequency=440:duration=$DUR" -t "$DUR" \
-         -c:v libx264 -pix_fmt yuv420p -c:a aac "$CLIP" || {
+         -c:v libx264 -pix_fmt yuv420p -c:a aac "$CLIP" </dev/null || {
     out "FATAL: ffmpeg cannot build test clip"; exit 1; }
 fi
 out "clip: $CLIP ($(ffprobe -v quiet -print_format json -show_streams -select_streams v:0 "$CLIP" | python3 -c 'import sys,json;s=json.load(sys.stdin)["streams"][0];print(s["width"],"x",s["height"])' 2>/dev/null || echo '?'))"
 
 # D asset baked NOW: 1080x1920 canvas, content shifted down 200px.
 out "baking positioned canvas -> $BAKED"
-ffmpeg -y -loglevel error -f lavfi -i "color=c=black:s=1080x1920:r=30" \
+ffmpeg -nostdin -y -loglevel error -f lavfi \
+       -i "color=c=black:s=1080x1920:r=30" \
        -i "$CLIP" \
        -filter_complex "[1:v]scale=1080:1700[fg];[0:v][fg]overlay=0:200:shortest=1[out]" \
        -map "[out]" -map "1:a?" -c:v libx264 -preset ultrafast -crf 20 \
-       -pix_fmt yuv420p -c:a aac "$BAKED" || {
+       -pix_fmt yuv420p -c:a aac "$BAKED" </dev/null || {
   out "FATAL: ffmpeg bake failed"; exit 1; }
 out ""
 
@@ -80,7 +82,7 @@ run_test() {
   out "    cmd: $4"
   read -r -p "    press ENTER to run (${DUR}s)..."
   # shellcheck disable=SC2086
-  timeout "$DUR" $4 >/dev/null 2>&1
+  timeout "$DUR" $4 >/dev/null 2>&1 </dev/null
   read -r -p "    did content appear where expected? [y/n] " ans
   out "    RESULT: ${ans:-?}"
   out ""
@@ -109,7 +111,7 @@ run_test D "ffmpeg baked canvas" \
 out ">>> TEST E — verbose filter-chain verdict"
 read -r -p "    press ENTER to run (6s capture)..."
 timeout 6 cvlc -vv --fullscreen --video-filter="$FILTER" "$CLIP" \
-  >/tmp/mm_vv.log 2>&1
+  >/tmp/mm_vv.log 2>&1 </dev/null
 grep -iE "filter|crop|padd|vout|decoder" /tmp/mm_vv.log | tail -30 | tee -a "$LOG"
 out "    (full verbose log: /tmp/mm_vv.log)"
 out ""

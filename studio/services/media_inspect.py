@@ -73,6 +73,7 @@ def inspect(path):
                 "ffprobe", "-v", "quiet", "-print_format", "json",
                 "-show_format", "-show_streams", str(path),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=20,
         )
         data = json.loads(out.stdout or "{}")

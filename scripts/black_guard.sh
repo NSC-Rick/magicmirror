@@ -131,7 +131,8 @@ create_black_png() {
     convert -size 1920x1080 xc:black "$out" 2>/dev/null && return 0
   fi
   if command -v ffmpeg >/dev/null 2>&1; then
-    ffmpeg -y -loglevel error -f lavfi -i color=c=black:s=1920x1080 \
+    ffmpeg -nostdin -y -loglevel error -f lavfi -i \
+      color=c=black:s=1920x1080 \
       -frames:v 1 "$out" 2>/dev/null && return 0
   fi
   # last resort: 1×1 black PNG, no tools needed

@@ -35,6 +35,7 @@ def pulse_streams():
             ["pactl", "list", "short", "sink-inputs"],
             env={**os.environ, "XDG_RUNTIME_DIR": rt,
                  "PULSE_RUNTIME_PATH": rt + "/pulse"},
+            stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=3)
         return [l.split()[-1] for l in r.stdout.splitlines() if l.strip()]
     except Exception:

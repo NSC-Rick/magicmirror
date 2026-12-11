@@ -5,6 +5,37 @@ Runtime, on the real Pi 5 + USB speaker (CARD=Device_1), before any
 rc.11. Each script is standalone, bounded, low-volume, finite-duration,
 and prints a `RESULT:` line for the evidence matrix below.
 
+## Wrapper environment hardening (post-acceptance repair)
+
+The wrappers source `poc_env.sh`, which provides two fixes for the
+commissioning failures seen in the field:
+
+- `detect_session_env` — the same Wayland/X11 discovery as
+  `display_commission.sh`/`audio_isolation_test.sh`. Under
+  `sudo -u rick`, `XDG_RUNTIME_DIR` was stripped → libVLC reported
+  "Invalid XDG_RUNTIME_DIR" or silently failed to map a vout → wrapper
+  timeouts. All four runners now self-repair the session env.
+- `tty_guard` — snapshots `stty -g` at entry, restores on EVERY exit
+  path, and verifies no child corrupted terminal settings. Combined
+  with `stdin=DEVNULL`/`-nostdin` on every ffmpeg/ffprobe/cvlc spawn
+  and `</dev/null` on the harness invocations, this eliminates the
+  post-test "dead echo / mangled paste" state that previously needed
+  `stty sane`.
+
+## Persistent fixtures (reboot-safe)
+
+Media fixtures now resolve in order: explicit `MM_*` env →
+`$MM_HOME/commissioning/<name>` (persistent) → legacy `/tmp/<name>` →
+media-dir defaults. Generate the synthesized set once:
+
+```bash
+bash scripts/poc/gen_fixtures.sh        # writes $MM_HOME/commissioning/
+```
+
+`mm-santa-a/b.mp4` carry embedded audio tracks — required by B2/C's
+predecode path. `/tmp` defaults are gone: tmpfs does not survive
+reboots.
+
 ## The regression under evaluation
 
 | Era | Path | Mixing |

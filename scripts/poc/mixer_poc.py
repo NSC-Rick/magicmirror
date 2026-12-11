@@ -178,10 +178,16 @@ class Source:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise RuntimeError("no ffmpeg and not a 48k s16 wav")
+        # -nostdin + stdin=DEVNULL: ffmpeg's interactive command reader
+        # puts an inherited tty into raw mode; a killed child never
+        # restores it (the post-test "dead echo" corruption — `stty
+        # sane` was the manual repair). Decoder children never read
+        # terminal input, period.
         self.proc = subprocess.Popen(
-            [ffmpeg, "-v", "error", "-i", path,
+            [ffmpeg, "-nostdin", "-v", "error", "-i", path,
              "-f", "s16le", "-acodec", "pcm_s16le",
              "-ar", str(RATE), "-ac", str(CH), "-"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p = self.proc
         # stderr MUST be drained continuously — an undrained pipe

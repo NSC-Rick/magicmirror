@@ -435,7 +435,8 @@ class ArecordMicProvider(AudioInputProvider):
                 "-t", "raw"]
         try:
             self._proc = subprocess.Popen(
-                args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                args, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError as e:
             self._last_error = str(e)
             self._proc = None

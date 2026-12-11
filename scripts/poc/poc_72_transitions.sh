@@ -9,11 +9,27 @@
 #      MM_VA_VOL MM_VB_VOL MM_AMB_VOL MM_SFX_VOL MM_POC_PY
 set -uo pipefail
 cd "$(dirname "$0")/../.." && REPO="$PWD"
+# shellcheck source=../mm_paths.sh
+. "$REPO/scripts/mm_paths.sh"
+# shellcheck source=poc_env.sh
+. "$REPO/scripts/poc/poc_env.sh"
+tty_guard_start
+tty_guard_install
+detect_session_env || \
+  echo "WARN: no display session env found — vout may fail"
 
-VIDEO_A="${MM_VIDEO_A:-/tmp/mm-santa-a.mp4}"
-VIDEO_B="${MM_VIDEO_B:-/tmp/mm-santa-b.mp4}"
-AMBIENCE="${MM_AMBIENCE:-${MM_SFX:-/tmp/mm-bells-test.wav}}"
-SFX="${MM_SFX:-/tmp/mm-bells-test.wav}"
+FIX="${MM_FIXTURE_DIR:-$(mm_home)/commissioning}"
+pick() {  # $1=explicit env override  $2=fixture name  $3=fallback
+  [ -n "$1" ] && { printf '%s' "$1"; return; }
+  [ -f "$FIX/$2" ] && { printf '%s' "$FIX/$2"; return; }
+  [ -f "/tmp/$2" ] && { printf '%s' "/tmp/$2"; return; }
+  printf '%s' "$3"
+}
+VIDEO_A="$(pick "${MM_VIDEO_A:-}" mm-santa-a.mp4 /tmp/mm-santa-a.mp4)"
+VIDEO_B="$(pick "${MM_VIDEO_B:-}" mm-santa-b.mp4 /tmp/mm-santa-b.mp4)"
+AMBIENCE="$(pick "${MM_AMBIENCE:-${MM_SFX:-}}" mm-ambience-test.wav \
+             /tmp/mm-ambience-test.wav)"
+SFX="$(pick "${MM_SFX:-}" mm-bells-test.wav /tmp/mm-bells-test.wav)"
 DEV="${MM_AUDIO_DEVICE:-plughw:CARD=Device_1,DEV=0}"
 CYCLES="${MM_CYCLES:-1}"
 MASTER="${MM_MASTER:-0.4}"
@@ -71,10 +87,10 @@ EOF
 
 echo; echo "----- mixer selftest -----"
 "$PY" -X faulthandler "$REPO/scripts/poc/mixer_poc.py" \
-  --selftest || { echo "mixer selftest FAILED"; exit 1; }
+  --selftest </dev/null || { echo "mixer selftest FAILED"; exit 1; }
 echo; echo "----- transition sequencer selftest -----"
 "$PY" -X faulthandler "$REPO/scripts/poc/av_trans_poc.py" \
-  --transselftest || { echo "transselftest FAILED"; exit 1; }
+  --transselftest </dev/null || { echo "transselftest FAILED"; exit 1; }
 
 echo; echo "----- transition run -----"
 _t0=$SECONDS
@@ -85,7 +101,7 @@ timeout -s TERM -k 10 "$MAX_S" \
   --cycles "$CYCLES" --master "$MASTER" --max-s "$MAX_S" \
   --va-vol "$VA_VOL" --vb-vol "$VB_VOL" \
   --amb-vol "$AMB_VOL" --sfx-vol "$SFX_VOL" \
-  --av-sync-ms "$COMP" --lead-ms "$LEAD"
+  --av-sync-ms "$COMP" --lead-ms "$LEAD" </dev/null
 rc=$?
 echo "   trans run rc=$rc elapsed=$((SECONDS - _t0))s"
 [ "$rc" -eq 124 ] && echo "hit external timeout ($MAX_S s)"

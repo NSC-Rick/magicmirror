@@ -879,6 +879,7 @@ def _probe_endpoint(spec, timeout_s=6.0):
         r = subprocess.run(
             ["aplay", "-D", spec, "-t", "raw", "-f", "S16_LE",
              "-r", rate, "-c", "2", "-d", "1", "/dev/zero"],
+            stdin=subprocess.DEVNULL,
             capture_output=True, timeout=timeout_s)
         if r.returncode == 0:
             return True, "opened"

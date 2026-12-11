@@ -34,6 +34,7 @@ def audio_start_offset(path):
             ["ffprobe", "-v", "error", "-select_streams", "a:0",
              "-show_entries", "stream=start_time",
              "-of", "csv=p=0", path],
+            stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=5)
         v = r.stdout.strip().split("\n")[0]
         return max(0.0, float(v)) if v and v != "N/A" else 0.0
@@ -48,6 +49,7 @@ def audio_duration_frames(path):
             ["ffprobe", "-v", "error", "-select_streams", "a:0",
              "-show_entries", "stream=duration",
              "-of", "csv=p=0", path],
+            stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=5)
         v = r.stdout.strip().split("\n")[0]
         dur = float(v) if v and v != "N/A" else 0.0

@@ -311,7 +311,8 @@ def bake_canvas(src, dst, spec, is_image=False, timeout=300):
         return False, "ffmpeg not installed"
     args = bake_ffmpeg_args(src, dst, spec, is_image=is_image)
     try:
-        r = subprocess.run(args, capture_output=True, text=True,
+        r = subprocess.run(args, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True,
                            timeout=timeout)
     except subprocess.TimeoutExpired:
         return False, "ffmpeg bake timed out"
@@ -332,6 +333,7 @@ def ffprobe_dims(path):
         r = subprocess.run(
             ["ffprobe", "-v", "quiet", "-print_format", "json",
              "-show_streams", "-select_streams", "v:0", str(path)],
+            stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=15)
         streams = json.loads(r.stdout or "{}").get("streams") or []
         st = streams[0] if streams else {}
