@@ -182,6 +182,11 @@ class AVPreHarness:
             if s is None:
                 break
             mt = self.player.get_time()
+            if mt < 0:
+                # Ended state reports -1 — NOT a valid sync sample
+                print("  sync t=ended (media position -1 ignored)",
+                      flush=True)
+                break
             delivered = s.frames * 20
             print(f"  sync t={mt}ms audio_delivered={delivered}ms "
                   f"Δ={mt - delivered}ms q={len(s.buf)} "
@@ -405,7 +410,11 @@ def main():
     scn.join(timeout=5)
     h.teardown()
 
-    s_all = h.mx.history + list(h.mx.sources.values())
+    seen, s_all = set(), []
+    for s in h.mx.history + list(h.mx.sources.values()):
+        if s.id not in seen:            # finished sources live in both
+            seen.add(s.id)
+            s_all.append(s)
     pre = [s for s in s_all if isinstance(s, PredecodedSource)]
     und = (M.stats["aplay_underruns"] + M.stats["src_underruns"])
     holders = pcm_holders()
@@ -420,14 +429,13 @@ def main():
     print(f"arm offset   : {h.arm_offset_ms:.0f}ms")
     print(f"limiter      : {M.stats['limiter_events']} frames")
     print(f"errors       : {M.stats['errors'] or 'none'}")
-    for s in pre:
+    for s in pre:                       # single table — no dup rows
         exp = getattr(s, "expected", None)
         pct = (100.0 * s.frames / exp) if exp else 0.0
-        print(f"  pre src#{s.id}: state={s.state} "
-              f"frames={s.frames}/{exp or '?'} ({pct:.0f}%) "
-              f"nz={s.nz} fills={s.fills} "
-              f"undr={s.underruns} peak_out={s.peak_out} "
-              f"offset={s.start_offset_s:.3f}s")
+        print(f"  src#{s.id} {s.bus} {s.state} "
+              f"{s.frames}/{exp or '?'}f ({pct:.0f}%) "
+              f"nz={s.nz} fills={s.fills} undr={s.underruns} "
+              f"pk_out={s.peak_out} off={s.start_offset_s:.3f}s")
     print(f"output level : peak={M.stats['out_peak']} "
           f"({20 * math.log10(max(1, M.stats['out_peak']) / 32767.0):+.1f} dBFS)")
     print(f"pcm_holders at exit: {sorted(holders)}")

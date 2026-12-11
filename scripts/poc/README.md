@@ -184,6 +184,69 @@ callback adapter is retired.
 - Bells audibility: sfx vol 0.65→0.90, DUCK_PCT 70%→55%, plus a
   per-source contribution table (frames/nz/underruns/peak_in/
   peak_out/RMS) proving each cue's presence in the mix.
+- **ffmpeg stderr-pipe deadlock**: `stderr=PIPE` undrained → ~64 KB
+  pipe buffer fills → ffmpeg blocks on write → decoder stalls forever
+  (source stuck `playing`, underruns accumulating). stderr is now
+  drained on a daemon thread keeping an 8 KB tail for errors.
+- **AV compensation**: `MM_AV_SYNC_MS` (25 ms calibration steps) —
+  positive pauses video after `Playing` so already-flowing audio
+  catches up; negative arms audio early. Physically calibrated to
+  **250 ms** on the Pi (natural lip sync).
+- **Independent gains**: `MM_VIDEO_VOL` / `MM_SFX_VOL`.
+- Stats dedupe: finished sources live in BOTH `mx.sources` and
+  `mx.history` — contribution tables now dedupe by source id, and
+  `expected`/`offset` are annotated on the row.
+- VLC ended-state `get_time()==-1` is no longer reported as a sync
+  measurement.
+
+**B2 physically accepted** — tag `poc-b2-accepted` (commit af17ac9):
+11 clean cycles, 100% dialogue PCM delivery, 0 underruns, single
+persistent ALSA output, 250 ms compensation natural on the test asset.
 
 Prefers `/tmp/mm-audio-test.wav` + `/tmp/mm-bells-test.wav` (reduced
 amplitude) when present; override with `MM_VIDEO`/`MM_SFX`.
+
+## PoC C — seamless AV transitions (`poc_72_transitions.sh`)
+
+Two character clips back-to-back through ONE libVLC
+`MediaListPlayer` — the list player advances items inside the same
+vout, so the decoder/window chain survives the seam (no black flash,
+no desktop exposure). `--no-audio` persists; both clips' audio are
+`PredecodedSource`s on the `character_media` bus.
+
+**Transition sequencing** — the core problem: B's dialogue must be
+in-flight before B's video appears or the ~250 ms pipeline latency
+puts video ahead. Pausing B's first frame (the B2 clip-start trick)
+would freeze at the seam. `TransSeq` instead **early-arms** B:
+
+    arm B at  max( A_dialogue_finished,  T_A_end − lead_ms )
+
+- A's `finished` state guarantees zero dialogue overlap.
+- `T_A_end − lead_ms` (lead = `MM_LEAD_MS`, default `MM_AV_SYNC_MS`)
+  pre-positions B's PCM one pipeline-latency ahead of the cut.
+- Fallback: if B's video appears while A's audio still trails, B's
+  first frame is held (`pause`) until A finishes — bounded, logged.
+- Clip A keeps the standard B2 co-start (arm at `Playing` + hold).
+
+Ambience runs on the `ambience` bus as a looped source across the
+entire sequence (auto-ducked under dialogue); continuity is measured
+as frames delivered across the seam. SFX cue fires mid-A.
+
+Diagnostics per cycle: `armA_off`, `seam` (item-change → first valid
+B position), `B_arm_vs_video` (arm vs first B frame), early/hold
+path taken, per-source `frames/expected`, ambience seam-frame count.
+
+```bash
+sudo -u rick bash scripts/poc/poc_72_transitions.sh   # 1 A->B cycle
+sudo -u rick env MM_CYCLES=5 MM_MASTER=0.6 \
+  bash scripts/poc/poc_72_transitions.sh              # acceptance
+```
+
+Env: `MM_VIDEO_A` `MM_VIDEO_B` `MM_AMBIENCE` `MM_SFX` `MM_AV_SYNC_MS`
+`MM_LEAD_MS` `MM_VA_VOL` `MM_VB_VOL` `MM_AMB_VOL` `MM_SFX_VOL`
+`MM_CYCLES` `MM_MASTER` `MM_MAX_S` `MM_POC_PY`.
+
+Known limits: `seam_ms` measures libVLC's item-change→first-position
+latency (vout reuse assumed; if a vout rebuild flashes black on this
+backend the number will show it as a spike); the video-hold fallback
+freezes B's first frame — its duration is logged, not hidden.

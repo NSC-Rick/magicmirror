@@ -719,12 +719,21 @@ def main():
     print(f"{'id':>3} {'bus':<16} {'state':<9} {'frames':>6} "
           f"{'nz':>6} {'undr':>4} {'pk_in':>6} {'pk_out':>6} "
           f"{'dBFS':>7} {'rms':>7}")
+    seen = set()    # finished sources stay in mx.sources AND history
     for s in mx.history + list(mx.sources.values()):
+        if s.id in seen:
+            continue                    # dedupe (B2 reported doubles)
+        seen.add(s.id)
         rms = int((s.rss / max(1, s.frames * SAMPLES)) ** 0.5)
         db = 20 * math.log10(max(1, s.peak_out) / 32767.0)
+        extra = ""
+        if getattr(s, "expected", None):
+            extra += f" exp={s.expected}"
+        if getattr(s, "start_offset_s", None):
+            extra += f" off={s.start_offset_s:.3f}s"
         print(f"{s.id:>3} {s.bus:<16} {s.state:<9} {s.frames:>6} "
               f"{s.nz:>6} {s.underruns:>4} {s.peak_in:>6} "
-              f"{s.peak_out:>6} {db:>6.1f} {rms:>7}")
+              f"{s.peak_out:>6} {db:>6.1f} {rms:>7}{extra}")
     print(f"RESULT mixer[{a.backend}]: "
           f"{'PASS' if ok else 'FAIL'}")
     sys.exit(0 if ok else 1)
