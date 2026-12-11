@@ -1,26 +1,54 @@
 [Unit]
 Description=Magic Mirror Runtime
-# Start after the display manager + network. Requires desktop autologin so a
-# graphical session (X11 or Wayland) actually exists at boot.
-After=network-online.target display-manager.service graphical.target
-Wants=network-online.target
+# Start after the display manager + graphical session exist (desktop
+# autologin required). Ordering against network-online only — the mirror
+# operates fully offline; connectivity must never gate startup.
+After=graphical.target display-manager.service network-online.target
+Wants=display-manager.service
+
+# Crash-loop protection: after 5 failed starts in 300 s the unit stops
+# retrying. The black-display guard keeps the mirror dark while down.
+# Reset manually:   sudo systemctl reset-failed magicmirror-runtime
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=__USER__
 WorkingDirectory=__REPO__
 Environment=MM_CONFIG=__REPO__/runtime/config.yaml
+Environment=MM_HOME=__MM_HOME__
+
+# Restore the commissioned compositor transform BEFORE the Runtime
+# probes geometry — '-' prefix tolerates failure (uncommissioned or no
+# display tool is fine; Runtime verifies again in-process).
+ExecStartPre=-__REPO__/scripts/display_commission.sh apply
 ExecStart=__REPO__/runtime/venv/bin/python -m runtime.main
+
+# --- supervision ---------------------------------------------------------
+# Runtime death must never leave the mirror down. Restart delay is fixed
+# here; tune via a drop-in:  sudo systemctl edit magicmirror-runtime
+#   [Service]
+#   RestartSec=10
 Restart=always
 RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+SuccessExitStatus=0 143
 
-# --- Graphical session environment ---------------------------------------
+# --- journald (persistent, survives restarts) ------------------------------
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=magicmirror-runtime
+
+# --- graphical session environment ---------------------------------------
 # X11 desktops: DISPLAY is enough.
 # Wayland (Pi OS default on Trixie): WAYLAND_DISPLAY + XDG_RUNTIME_DIR.
 # XWayland DISPLAY=:0 also lets cvlc fall back to the X11 path.
 Environment=DISPLAY=:0
 Environment=WAYLAND_DISPLAY=wayland-0
 Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PULSE_RUNTIME_PATH=/run/user/1000/pulse
 
 # If your session differs, inspect it on the Pi:
 #   loginctl list-sessions && echo $XDG_RUNTIME_DIR

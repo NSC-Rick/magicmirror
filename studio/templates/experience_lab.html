@@ -67,6 +67,12 @@
     <button class="btn ok" onclick="launch()">Launch</button>
     <button class="btn" onclick="rollback()">Rollback</button>
     <a class="btn" href="/experiences/monitor">Monitor</a>
+    <select class="btn" title="Production Reports" onchange="if(this.value)window.open(this.value,'_blank');this.value=''">
+      <option value="">Reports…</option>
+      <option value="/experiences/{{ experience.id }}/report?type=storyboard">Storyboard</option>
+      <option value="/experiences/{{ experience.id }}/report?type=script">Script &amp; Dialogue</option>
+      <option value="/experiences/{{ experience.id }}/report?type=cuesheet">Cue Sheet</option>
+    </select>
   </div>
 </div>
 
@@ -122,6 +128,27 @@
       <div><label>Description</label>
         <input id="s_desc" type="text" onchange="saveScene()"
           placeholder="What happens in this scene…"></div>
+      <details class="mt"><summary class="dim" style="cursor:pointer">
+        Creative metadata (production reports)</summary>
+        <div class="form-row mt">
+          <div><label>Character</label>
+            <input id="s_char" type="text" onchange="saveScene()"></div>
+          <div><label>Location</label>
+            <input id="s_loc" type="text" onchange="saveScene()"></div>
+          <div><label>Thumb at (s)</label>
+            <input id="s_thumbts" type="number" step="0.1" min="0"
+              onchange="saveScene()" title="Storyboard thumbnail timestamp"></div>
+        </div>
+        <div><label>Synopsis</label>
+          <input id="s_synopsis" type="text" onchange="saveScene()"></div>
+        <div><label>Creative intent</label>
+          <input id="s_intent" type="text" onchange="saveScene()"></div>
+        <div><label>Dialogue / transcript</label>
+          <textarea id="s_dialogue" rows="3" style="width:100%"
+            onchange="saveScene()"></textarea></div>
+        <div><label>Production notes</label>
+          <input id="s_notes" type="text" onchange="saveScene()"></div>
+      </details>
       <h4 class="mt">Cues</h4>
       <div id="cues"></div>
       <button class="btn sm primary" onclick="newCue()">+ Add Cue</button>
@@ -297,6 +324,10 @@ function pick(i){ sel=i; const s=getScenes()[i];
   s_next.value=s.next||''; s_timeout.value=s.timeout_s||'';
   s_tbehavior.value=s.timeout_behavior||'abort';
   s_desc.value=s.description||'';
+  s_char.value=s.character||''; s_loc.value=s.location||'';
+  s_synopsis.value=s.synopsis||''; s_intent.value=s.intent||'';
+  s_dialogue.value=s.dialogue||''; s_notes.value=s.production_notes||'';
+  s_thumbts.value=s.thumb_ts!=null?s.thumb_ts:'';
   renderCues(); renderTransitions(); renderPreview(); }
 function addScene(){
   const id='scene_'+(Date.now().toString(36));
@@ -322,7 +353,13 @@ function saveScene(){ if(sel===null)return; const s=getScenes()[sel];
   s.name=s_name.value; s.stage=s_stage.value; s.completion=s_completion.value;
   s.next=s_next.value||undefined; s.description=s_desc.value||undefined;
   s.timeout_s=s_timeout.value?parseInt(s_timeout.value):undefined;
-  s.timeout_behavior=s_tbehavior.value; renderScenes(); }
+  s.timeout_behavior=s_tbehavior.value;
+  s.character=s_char.value||undefined; s.location=s_loc.value||undefined;
+  s.synopsis=s_synopsis.value||undefined; s.intent=s_intent.value||undefined;
+  s.dialogue=s_dialogue.value||undefined;
+  s.production_notes=s_notes.value||undefined;
+  s.thumb_ts=s_thumbts.value!==''?parseFloat(s_thumbts.value):undefined;
+  renderScenes(); }
 
 // ---------------------------------------------------------- cue cards
 function cueTypeLabel(t){return (ACTION_META[t]||{}).label||t;}

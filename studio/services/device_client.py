@@ -364,6 +364,17 @@ class RuntimeClient:
     def speech_journal(self, limit=100):
         return self._request("GET", f"/speech/journal?limit={limit}")
 
+    # -- Operational resilience (v0.9) ---------------------------------------
+
+    def system_readiness(self):
+        return self._request("GET", "/system/readiness")
+
+    def system_lifecycle(self):
+        return self._request("GET", "/system/lifecycle")
+
+    def network_status(self):
+        return self._request("GET", "/network/status")
+
     # -- System Health & Diagnostics (SHDE) ---------------------------------
 
     def health_system(self):

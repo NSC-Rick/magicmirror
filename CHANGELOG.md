@@ -5,6 +5,132 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-15
+
+### Added — Operational Resilience & Appliance Mode
+
+- **Runtime lifecycle journal** (`runtime/lifecycle.py`): boot records
+  in `.lifecycle.json` (boot id, pid, version, cumulative `boot_count`,
+  previous-run exit classification — clean vs unsupervised
+  termination), a `.runtime-heartbeat` mtime refreshed every ~15s for
+  hung-process detection, and a `.runtime.pid` single-instance lock.
+- **Component readiness** (`runtime/readiness.py`): ordered init
+  record per component (`ok|degraded|failed|skipped`); `ready` gates
+  on *critical* components only — a missing ESP32, sensor or speech
+  model degrades instead of blocking the mirror.
+- **Network monitor** (`runtime/network.py`): NetworkManager (`nmcli`)
+  polling — state, IP, SSID, signal, outage/restoration timestamps,
+  offline duration, bounded transition history. Observational only
+  (NM owns reconnection); an absent nmcli reports `connected=null` —
+  never a false offline.
+- **systemd supervision**: hardened `magicmirror-runtime.service`
+  (graphical-session ordering, Wayland env, explicit venv interpreter,
+  `Restart=on-failure`, crash-loop limits, graceful stop, privilege
+  hardening) + new `magicmirror-black.service` — an independent black
+  guard that keeps the screen black across Runtime crashes without
+  touching the media surface.
+- **Appliance mode** (`runtime/appliance.py`,
+  `deployment/raspberry-pi/appliance.sh`): persisted development ↔
+  appliance switching (`enable|disable|dev|status|logs`); appliance
+  needs no keyboard, mouse or SSH during normal operation.
+- **API**: `/api/v1/system/readiness`, `/api/v1/system/lifecycle`,
+  `/api/v1/network/status`.
+- **SHDE**: `runtime_lifecycle`, `network` and `display` (geometry
+  drift → re-probe recovery) health providers; resilience events
+  (`runtime_boot`, `network_offline`, `display_geometry_changed`, …)
+  flow through the diag journal. Studio device client + simulator
+  expose the new endpoints.
+
+### Added — Appliance Readiness & Autonomous Recovery
+
+- **Stable hardware ids** (`runtime/hw_ids.py`): commissioned ALSA
+  devices persist as card-NAME specs (`plughw:CARD=<name>,DEV=<d>`),
+  immune to USB enumeration order — card numbers reorder, names don't.
+  Transient `hw:N` specs resolve through the card name at open;
+  `wait_for_device` provides bounded USB-enumeration grace at boot.
+- **Compositor display commissioning** (`runtime/display_commission.py`
+  + `scripts/display_commission.sh`): `.display-os.json` is the single
+  authoritative record for rotation/mode — verified against the probed
+  compositor at every boot (before MediaEngine measures geometry),
+  restored by a bounded `wlr-randr`/`xrandr` apply when it drifts, and
+  persisted into `~/.config/labwc/autostart` (`# magicmirror-display`)
+  so OS reboots restore it. Compositor `scale` is captured in the same
+  record. `.display.json` media transforms (scale %, crop, offsets)
+  stay a separate layer — no double rotation/scaling, and
+  commissioned settings are never overwritten with defaults.
+- **Audio commissioning**: `create_audio_engine` resolves
+  `audio.output_device` to the stable `plughw:CARD=` id with a
+  `device_wait_s` USB-enumeration grace; a concrete ALSA spec forces
+  the libvlc `--aout=alsa` backend so device pinning actually binds
+  under PipeWire/PulseAudio sessions (default routing unchanged when
+  uncommissioned); an absent device falls back to `default` and emits
+  `audio_output_missing` — silence degrades, never crashes.
+  Single-volume-writer architecture unchanged.
+- **Microphone hardening**: the arecord supervisor resolves the
+  commissioned spec each (re)open — unplug/replug rediscovers the same
+  hardware by card name; `resolved_device` surfaces in provider status.
+- **OS-level network watchdog** (`scripts/net_watchdog.sh` +
+  `magicmirror-netwatch.service`): recovery independent of Runtime —
+  NM-autoconnect grace (60s) → `connection/device up` (×3, 90s
+  cooldown) → radio power-cycle (×2, 300s) → wifi-device reset
+  (disconnect + unmanage/manage, ≥30 min gap). Every action is scoped
+  to the Wi-Fi device or radio — a healthy Ethernet link and local
+  experiences are never interrupted. Never reboots, never loops
+  aggressively, never touches credentials; discovers the first
+  autoconnect Wi-Fi profile for portability. Persistent diagnostics
+  in `netwatch.json` feed the Runtime network health card.
+- **SHDE additions**: `audio` health provider (commissioned output
+  resolution, mixer persistence, active players); display provider now
+  reports intended-vs-actual commissioning with a
+  `display_commission_mismatch` event; network provider surfaces
+  watchdog state.
+- **Experience readiness**: boot readiness records an `experiences`
+  component — armed count + missing-asset detection; armed
+  definitions restore from `.experiences.json` into dormant black —
+  never auto-played.
+- **Consolidated diagnostics** (`scripts/appliance_diag.sh`):
+  one-command export — units, lifecycle, heartbeat, readiness/
+  lifecycle/network API, display commissioning + transforms,
+  aplay/arecord/pactl, nmcli, netwatch, experiences, health.db
+  faults, bounded journals — to `$MM_HOME/diag-<ts>.txt`, with a
+  redaction pass over the whole bundle (tokens, PSKs, passwords can
+  never leak into a support file).
+- **Installer hardening** (`install.sh`): snapshots config.yaml +
+  all commissioned state files to `$MM_HOME/backups/install-<ts>/`
+  before any change (idempotent, non-destructive); installs the
+  netwatch unit; prints commissioning pointers.
+
+### Added — Production Reports (Experience Designer)
+
+- **Printable reports** from any draft or published definition —
+  Creative Storyboard (per-scene panel: representative video frame,
+  synopsis/intent, character/location, dialogue, est. duration, guest
+  interaction, exits, lighting/sound direction, ruled annotation
+  lines), Script & Dialogue (continuous production script — dialogue
+  vs stage direction, guest prompts, expected responses, alternates,
+  fallback dialogue, branches) and Technical Cue Sheet (cue ids,
+  actions, triggers, asset name+version, durations, buses/zones,
+  required/on-failure, transitions, missing-asset warnings).
+- **Experience Flow diagram**: automatically generated, loop-safe
+  SVG — entry, sequential/event/conditional/branch/random/timeout
+  edges, COMPLETED/ABORTED terminals — embedded in every report.
+- **Creative metadata**: optional scene keys (`synopsis`, `intent`,
+  `dialogue`, `character`, `location`, `production_notes`, `thumb_ts`)
+  and cue params (`line`, `alt_lines`, `prompt`, `expects`,
+  `fallback_line`) — backward-compatible and preserved through package
+  export/import. Missing dialogue is marked "not recorded", never
+  invented.
+- **Thumbnails**: browser-side `<video>`+canvas frame grab at
+  `thumb_ts` (default ~30% in) — no ffmpeg dependency; a per-panel
+  scrubber saves the chosen frame to the draft. Deployed-only assets
+  render a placeholder; reports never transfer media.
+- **Print/PDF**: `@page` US Letter/A4, ink-friendly grayscale, compact
+  vs annotation layouts, `break-inside:avoid` panel integrity, fixed
+  footer with name/version/date — browser Print → Save as PDF.
+- Studio routes: `/experiences/<id>/report` (printable) +
+  `/experiences/api/<id>/report` (JSON model); Designer header gains a
+  **Reports…** menu.
+
 ## [0.8.0] — 2026-12-08
 
 ### Added — Speech Recognition & Voice Activation (Vosk, offline)

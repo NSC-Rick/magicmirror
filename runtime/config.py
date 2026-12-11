@@ -97,6 +97,15 @@ DEFAULTS = {
         "settle_ms": 800,
         "activation_cooldown_s": 10,
     },
+    # Sprint 9 — Operational resilience / appliance mode.
+    "lifecycle": {
+        "heartbeat_s": 5.0,         # .runtime-heartbeat cadence
+        "single_instance": True,    # PID flock — no competing runtime
+    },
+    "network": {
+        "enabled": True,            # SHDE connectivity monitoring
+        "wifi_signal": True,        # poll signal on wifi devices
+    },
 }
 
 ENV_MAP = {

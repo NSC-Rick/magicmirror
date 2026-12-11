@@ -189,9 +189,17 @@ class VlcAudioBackend(AudioBackend):
     def __init__(self, output_device=None):
         import vlc  # noqa: F401 — raises ImportError when unavailable
         self._vlc = vlc
-        self._inst = vlc.Instance()
+        # Device pinning only binds when the aout understands the id —
+        # under PipeWire/PulseAudio a 'plughw:CARD=' spec would be
+        # ignored by a pulse aout and audio silently follows the system
+        # default. A concrete ALSA spec therefore forces the ALSA aout;
+        # 'default'/unset keeps normal session routing.
+        force_alsa = bool(output_device) and output_device != "default"
+        self._inst = vlc.Instance("--aout=alsa") if force_alsa \
+            else vlc.Instance()
         self._players = {}                  # inst.id -> MediaPlayer
         self._device = output_device
+        self._aout = "alsa" if force_alsa else "auto"
         self._ended = set()                 # inst ids that reached EndReached
 
     def output_devices(self):
@@ -733,6 +741,7 @@ class AudioEngine:
             "backend": self.backend.name,
             "simulated": self.simulated,
             "available": self.backend.available(),
+            "aout": getattr(self.backend, "_aout", "auto"),
             "output_devices": self.backend.output_devices(),
             "master": dict(self.master),
             "ceiling": self.ceiling,
@@ -788,9 +797,34 @@ def create_audio_engine(config, events, now=None, auto_thread=True,
     acfg = dict((config or {}).get("audio") or {})
     kind = acfg.get("backend", "auto")
     backend = None
+    output_resolution = None
     if kind in ("auto", "vlc", "libvlc"):
+        # Resolve the commissioned output to a stable, present ALSA id.
+        # Numeric hw:N specs resolve through the card name; a missing
+        # USB speaker waits briefly for enumeration then falls back to
+        # 'default' so silence is graceful, not a crash.
+        spec = acfg.get("output_device")
+        resolved = spec
+        if spec:
+            from .hw_ids import wait_for_device
+            wait_s = float(acfg.get("device_wait_s", 10.0))
+            rid, info = wait_for_device(spec, kind="playback",
+                                        timeout_s=wait_s)
+            output_resolution = {"spec": spec, "resolved": rid,
+                                 "info": info}
+            if rid:
+                resolved = rid
+                if rid != spec:
+                    log.info("audio: output %r → %r (%s)",
+                             spec, rid, info.get("reason"))
+            else:
+                log.warning("audio: commissioned output %r absent "
+                            "(%s) — using 'default'",
+                            spec, info.get("reason"))
+                resolved = None
         try:
-            backend = VlcAudioBackend(acfg.get("output_device"))
+            backend = VlcAudioBackend(resolved)
+            backend.output_resolution = output_resolution
         except Exception as e:
             if kind == "auto":
                 log.warning("audio: libvlc unavailable (%s) — simulated",
@@ -800,6 +834,7 @@ def create_audio_engine(config, events, now=None, auto_thread=True,
     if backend is None:
         backend = SimAudioBackend(now=now,
                                   available=acfg.get("available", True))
+        backend.output_resolution = output_resolution
     engine = AudioEngine(backend, now=now, config=acfg,
                          media_volume_cb=media_volume_cb,
                          persist_cb=persist_cb,

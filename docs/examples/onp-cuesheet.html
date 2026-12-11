@@ -1,0 +1,1290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Operation North Pole — Technical Cue Sheet</title>
+<style>
+/* ===================== print-first stylesheet ===================== */
+*{box-sizing:border-box}
+body{font-family:Georgia,'Times New Roman',serif;color:#111;background:#fff;
+     margin:0;padding:0}
+.mono{font-family:Consolas,'Courier New',monospace}
+.dim{color:#555}
+.small{font-size:8.5pt}
+
+/* ---------- on-screen toolbar (never prints) ---------- */
+.rpt-bar{position:sticky;top:0;z-index:50;display:flex;gap:10px;flex-wrap:wrap;
+  align-items:center;padding:8px 16px;background:#1a1d23;color:#dde;
+  font-family:system-ui,sans-serif;font-size:10pt}
+.rpt-bar a,.rpt-bar button{color:#8be;background:none;border:1px solid #456;
+  border-radius:4px;padding:4px 10px;cursor:pointer;text-decoration:none;
+  font-size:9pt}
+.rpt-bar a:hover,.rpt-bar button:hover{border-color:#8be}
+.rpt-bar select{background:#22262e;color:#dde;border:1px solid #456;
+  border-radius:4px;padding:3px 6px}
+.rpt-bar .spacer{flex:1}
+.rpt-bar .on{border-color:#8be;background:#223}
+
+/* ---------- page furniture ---------- */
+.rpt{width:100%;max-width:8.5in;margin:0 auto;padding:14mm 0 20mm}
+.rpt-footer{display:none}
+@media print{
+  .rpt-bar{display:none !important}
+  .rpt{padding:0;max-width:none}
+  .rpt-footer{display:flex;position:fixed;bottom:0;left:0;right:0;
+    font-family:system-ui,sans-serif;font-size:7.5pt;color:#444;
+    justify-content:space-between;border-top:.5pt solid #999;
+    padding-top:2mm;margin:0 14mm}
+  .page-break{page-break-before:always}
+}
+@page{size:letter portrait;
+      margin:16mm 14mm 18mm}
+@page{@bottom-right{content:"Page " counter(page) " / " counter(pages);
+  font-family:system-ui;font-size:7.5pt;color:#666}}
+
+/* ---------- cover ---------- */
+.cover h1{font-size:20pt;margin:0 0 2mm}
+.cover .sub{font-size:10.5pt;color:#333}
+.badges{margin:3mm 0 5mm}
+.badge{display:inline-block;border:.75pt solid #666;border-radius:3mm;
+  padding:.5mm 3mm;font-size:8pt;font-family:system-ui;margin-right:2mm;
+  text-transform:uppercase;letter-spacing:.5px}
+.badge.pub{border-color:#2a7}
+.badge.draft{border-color:#a60}
+table.meta{border-collapse:collapse;font-size:9.5pt;margin:2mm 0 6mm}
+table.meta td{border:.5pt solid #bbb;padding:1mm 3mm}
+table.meta td.k{background:#f2f2f2;font-family:system-ui;font-size:8pt;
+  text-transform:uppercase;color:#444}
+
+/* ---------- flow diagram ---------- */
+.flow{margin:4mm 0}
+.flow h2,h2.sec{font-size:13pt;border-bottom:1pt solid #333;
+  padding-bottom:1mm;margin:0 0 4mm}
+.flow svg{max-width:100%;height:auto}
+.fnode{fill:#fff;stroke:#333;stroke-width:1}
+.fnode.term{fill:#eee;stroke-dasharray:3 2}
+.fnode.entry{stroke-width:2}
+.fedge{stroke:#555;stroke-width:1;fill:none;marker-end:url(#arr)}
+.fedge.timeout{stroke-dasharray:5 3}
+.fedge.branch{stroke-dasharray:2 2}
+.flabel{font-family:system-ui;font-size:7pt;fill:#333}
+.ntext{font-family:system-ui;font-size:9pt;font-weight:700}
+.nsub{font-family:system-ui;font-size:7pt;fill:#555}
+
+/* ---------- storyboard ---------- */
+.sb-grid{display:grid;grid-template-columns:1fr;gap:6mm}
+.sb-grid.compact{grid-template-columns:1fr 1fr;gap:4mm}
+.panel{border:.75pt solid #444;padding:3mm;page-break-inside:avoid;
+  break-inside:avoid}
+.panel .ph{display:flex;justify-content:space-between;align-items:baseline;
+  margin-bottom:2mm}
+.panel .ph .n{font-size:12pt;font-weight:700}
+.panel .ph .st{font-family:system-ui;font-size:7.5pt;text-transform:uppercase;
+  color:#555}
+.thumb{position:relative;border:.75pt solid #333;background:#f4f4f4;
+  aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;
+  overflow:hidden;margin-bottom:2mm}
+.thumb canvas,.thumb img{width:100%;height:100%;object-fit:cover}
+.thumb .ph-txt{font-family:system-ui;font-size:8pt;color:#666;
+  text-align:center;padding:2mm}
+.thumb .ts{position:absolute;bottom:1mm;right:2mm;background:rgba(0,0,0,.55);
+  color:#fff;font-family:system-ui;font-size:6.5pt;padding:.3mm 1.5mm;
+  border-radius:2mm}
+.kv{display:flex;font-size:9pt;margin:.8mm 0}
+.kv .k{min-width:26mm;font-family:system-ui;font-size:7.5pt;
+  text-transform:uppercase;color:#555;padding-top:.4mm}
+.kv .v{flex:1}
+.dlg{font-style:italic}
+.miss{color:#a33;font-style:italic}
+.rules{margin-top:2mm}
+.rules div{border-bottom:.5pt solid #bbb;height:5.5mm}
+.panel.compact .rules div{height:4mm}
+.pick{display:none;margin-top:1.5mm;font-family:system-ui;font-size:7.5pt}
+@media screen{.pick{display:flex;gap:6px;align-items:center}}
+.pick input{flex:1}
+.pick button{font-size:7.5pt;padding:1px 7px;border:.5pt solid #888;
+  border-radius:3px;background:#f6f6f6;cursor:pointer}
+
+/* ---------- script ---------- */
+.script{font-size:10.5pt;line-height:1.55}
+.script .sc{margin:6mm 0;page-break-inside:avoid}
+.script .sc h3{font-size:12pt;margin:0 0 1mm}
+.script .sc .loc{font-family:system-ui;font-size:8pt;color:#555}
+.direction{font-style:italic;color:#333;margin:1.5mm 0;padding-left:6mm}
+.speech{margin:2mm 0 2mm 14mm}
+.speech .who{font-family:system-ui;font-size:8.5pt;font-weight:700;
+  text-transform:uppercase}
+.speech .miss{margin-left:4mm}
+.listen,.branch{font-family:system-ui;font-size:9pt;border-left:2pt solid #555;
+  padding:1mm 3mm;margin:2mm 0;background:#f7f7f7}
+.alt{margin-left:18mm;font-size:9.5pt;color:#333;font-style:italic}
+.alt::before{content:"alt — ";font-variant:small-caps;color:#666}
+
+/* ---------- cue sheet ---------- */
+.cues h3.sc{font-size:11.5pt;margin:6mm 0 1.5mm}
+.cues .schead{display:flex;justify-content:space-between;align-items:baseline}
+table.cuesheet{width:100%;border-collapse:collapse;font-family:system-ui;
+  font-size:8pt}
+table.cuesheet th{background:#e8e8e8;border:.5pt solid #888;padding:1mm 1.5mm;
+  text-align:left;font-size:7.5pt;text-transform:uppercase}
+table.cuesheet td{border:.5pt solid #aaa;padding:1mm 1.5mm;
+  vertical-align:top}
+table.cuesheet tr{page-break-inside:avoid}
+.warn{border:.75pt solid #a33;background:#fdf4f4;padding:2mm 3mm;
+  margin:2mm 0;font-size:9pt}
+.warn::before{content:"⚠ ";color:#a33}
+.req{font-weight:700}
+</style>
+</head>
+<body>
+
+<div class="rpt-bar no-print">
+  <strong>Production Reports</strong>
+  
+  <a class="" href="?type=storyboard&which=published&paper=letter&layout=annotated">
+    Storyboard</a>
+  
+  <a class="" href="?type=script&which=published&paper=letter&layout=annotated">
+    Script</a>
+  
+  <a class="on" href="?type=cuesheet&which=published&paper=letter&layout=annotated">
+    Cue Sheet</a>
+  
+  <span class="spacer"></span>
+  <label>source <select onchange="location.href='?type=cuesheet&which='+this.value+'&paper=letter&layout=annotated'">
+    <option value="auto" >auto (published if any)</option>
+    <option value="draft" >draft</option>
+    <option value="published" selected>published</option>
+  </select></label>
+  <label>paper <select onchange="location.href='?type=cuesheet&which=published&paper='+this.value+'&layout=annotated'">
+    <option value="letter" selected>US Letter</option>
+    <option value="a4" >A4</option>
+  </select></label>
+  <label>layout <select onchange="location.href='?type=cuesheet&which=published&paper=letter&layout='+this.value">
+    <option value="annotated" selected>annotation</option>
+    <option value="standard" >standard</option>
+    <option value="compact" >compact</option>
+  </select></label>
+  <button onclick="window.print()">Print / Save PDF</button>
+  <a href="/experiences/9508b39553114a0b8a3f09f28b5b6b81">← Designer</a>
+</div>
+
+<div class="rpt">
+  <!-- ======================= cover ======================= -->
+  <div class="cover">
+    <h1>Operation North Pole</h1>
+    <div class="sub">Technical Cue Sheet</div>
+    <div class="badges">
+      <span class="badge pub">
+        published v3</span>
+      <span class="badge">source: published</span>
+      <span class="badge">Letter</span>
+      <span class="badge">Santa Claus</span>
+    </div>
+    <table class="meta">
+      <tr><td class="k">Generated</td><td class="mono">2026-12-10T16:59:33 UTC</td>
+          <td class="k">Scenes</td><td>12</td>
+          <td class="k">Cues</td><td>35</td></tr>
+      <tr><td class="k">Activation</td>
+          <td colspan="3" class="mono small">
+            
+            
+            
+            —</td>
+          <td class="k">Missing assets</td><td>17</td></tr>
+    </table>
+    <p class="dim">Festive Santa encounter — reference directed experience (dormant→anticipation→manifestation→greeting→engagement→farewell→recovery).</p>
+    <div class="warn">scene anticipation cue &#39;a_bells&#39;: clip &#39;sleigh_bells&#39; not found in the library</div><div class="warn">scene anticipation cue &#39;a_amb&#39;: clip &#39;north_pole_ambient&#39; not found in the library</div><div class="warn">scene manifestation cue &#39;m_clip&#39;: category &#39;manifestation&#39; not found in the library</div><div class="warn">scene manifestation cue &#39;m_magic&#39;: clip &#39;magical_chime&#39; not found in the library</div><div class="warn">scene manifestation cue &#39;m_scape&#39;: clip &#39;christmas_soundscape&#39; not found in the library</div><div class="warn">scene greeting cue &#39;g_clip&#39;: category &#39;greeting&#39; not found in the library</div><div class="warn">scene question cue &#39;q_clip&#39;: category &#39;question&#39; not found in the library</div><div class="warn">scene listen cue &#39;l_loop&#39;: category &#39;listening&#39; not found in the library</div><div class="warn">scene responded cue &#39;r_call&#39;: category &#39;tinsel_call&#39; not found in the library</div><div class="warn">scene responded cue &#39;r_offscreen&#39;: clip &#39;tinsel_offscreen&#39; not found in the library</div><div class="warn">scene reveal cue &#39;v_clip&#39;: category &#39;nice_list&#39; not found in the library</div><div class="warn">scene no_response cue &#39;n_clip&#39;: category &#39;clarification&#39; not found in the library</div><div class="warn">scene engagement cue &#39;e_idle&#39;: category &#39;idle&#39; not found in the library</div><div class="warn">scene engagement cue &#39;e_ambient&#39;: clip &#39;north_pole_ambient&#39; not found in the library</div><div class="warn">scene farewell cue &#39;f_clip&#39;: category &#39;farewell&#39; not found in the library</div><div class="warn">scene farewell cue &#39;f_sting&#39;: clip &#39;departure_sting&#39; not found in the library</div><div class="warn">scene farewell cue &#39;f_bells&#39;: clip &#39;sleigh_bells&#39; not found in the library</div>
+  </div>
+
+  <!-- =================== flow overview =================== -->
+  <div class="flow page-break">
+    <h2>Experience Flow</h2>
+    
+    <svg width="2440" height="256"
+         viewBox="0 0 2440 256">
+      <defs><marker id="arr" markerWidth="7" markerHeight="7" refX="6" refY="3.5"
+        orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#555"/></marker></defs>
+      
+      <line class="fedge entry" x1="170" y1="43.0"
+            x2="260" y2="43.0"/>
+      <text class="flabel" x="215.0"
+        y="40.0" text-anchor="middle">entry</text>
+      
+      <line class="fedge event" x1="410" y1="43.0"
+            x2="500" y2="43.0"/>
+      <text class="flabel" x="455.0"
+        y="40.0" text-anchor="middle">on &#39;presence_confirmed&#39;</text>
+      
+      <line class="fedge timeout" x1="410" y1="43.0"
+            x2="2180" y2="43.0"/>
+      <text class="flabel" x="1295.0"
+        y="40.0" text-anchor="middle">abort on timeout</text>
+      
+      <line class="fedge cue" x1="650" y1="43.0"
+            x2="740" y2="43.0"/>
+      <text class="flabel" x="695.0"
+        y="40.0" text-anchor="middle">a_advance</text>
+      
+      <line class="fedge timeout" x1="650" y1="43.0"
+            x2="2180" y2="115.0"/>
+      <text class="flabel" x="1415.0"
+        y="76.0" text-anchor="middle">timeout → complete</text>
+      
+      <line class="fedge next" x1="890" y1="43.0"
+            x2="980" y2="43.0"/>
+      <text class="flabel" x="935.0"
+        y="40.0" text-anchor="middle">next</text>
+      
+      <line class="fedge event" x1="890" y1="43.0"
+            x2="980" y2="43.0"/>
+      <text class="flabel" x="935.0"
+        y="40.0" text-anchor="middle">on &#39;playback_completed&#39;</text>
+      
+      <line class="fedge timeout" x1="890" y1="43.0"
+            x2="980" y2="43.0"/>
+      <text class="flabel" x="935.0"
+        y="40.0" text-anchor="middle">timeout → next</text>
+      
+      <line class="fedge next" x1="1130" y1="43.0"
+            x2="1220" y2="43.0"/>
+      <text class="flabel" x="1175.0"
+        y="40.0" text-anchor="middle">next</text>
+      
+      <line class="fedge event" x1="1130" y1="43.0"
+            x2="1220" y2="43.0"/>
+      <text class="flabel" x="1175.0"
+        y="40.0" text-anchor="middle">on &#39;playback_completed&#39;</text>
+      
+      <line class="fedge timeout" x1="1130" y1="43.0"
+            x2="1220" y2="43.0"/>
+      <text class="flabel" x="1175.0"
+        y="40.0" text-anchor="middle">timeout → next</text>
+      
+      <line class="fedge next" x1="1370" y1="43.0"
+            x2="1460" y2="43.0"/>
+      <text class="flabel" x="1415.0"
+        y="40.0" text-anchor="middle">next</text>
+      
+      <line class="fedge event" x1="1370" y1="43.0"
+            x2="1460" y2="43.0"/>
+      <text class="flabel" x="1415.0"
+        y="40.0" text-anchor="middle">on &#39;playback_completed&#39;</text>
+      
+      <line class="fedge timeout" x1="1370" y1="43.0"
+            x2="1460" y2="43.0"/>
+      <text class="flabel" x="1415.0"
+        y="40.0" text-anchor="middle">timeout → next</text>
+      
+      <line class="fedge event" x1="1610" y1="43.0"
+            x2="1700" y2="187.0"/>
+      <text class="flabel" x="1655.0"
+        y="112.0" text-anchor="middle">on &#39;interaction.response_complete&#39;</text>
+      
+      <line class="fedge event" x1="1610" y1="43.0"
+            x2="1700" y2="115.0"/>
+      <text class="flabel" x="1655.0"
+        y="76.0" text-anchor="middle">on &#39;interaction.timeout&#39;</text>
+      
+      <line class="fedge event" x1="1610" y1="43.0"
+            x2="1700" y2="115.0"/>
+      <text class="flabel" x="1655.0"
+        y="76.0" text-anchor="middle">on &#39;interaction.error&#39;</text>
+      
+      <line class="fedge timeout" x1="1610" y1="43.0"
+            x2="1700" y2="43.0"/>
+      <text class="flabel" x="1655.0"
+        y="40.0" text-anchor="middle">timeout → departure</text>
+      
+      <line class="fedge next" x1="1850" y1="187.0"
+            x2="1940" y2="187.0"/>
+      <text class="flabel" x="1895.0"
+        y="184.0" text-anchor="middle">next</text>
+      
+      <line class="fedge event" x1="1850" y1="187.0"
+            x2="1940" y2="187.0"/>
+      <text class="flabel" x="1895.0"
+        y="184.0" text-anchor="middle">on &#39;playback_completed&#39;</text>
+      
+      <line class="fedge timeout" x1="1850" y1="187.0"
+            x2="1940" y2="187.0"/>
+      <text class="flabel" x="1895.0"
+        y="184.0" text-anchor="middle">timeout → next</text>
+      
+      <line class="fedge next" x1="2015.0" y1="164"
+            x2="2015.0" y2="66"/>
+      <text class="flabel" x="2015.0"
+        y="112.0" text-anchor="middle">next</text>
+      
+      <line class="fedge event" x1="2015.0" y1="164"
+            x2="2015.0" y2="66"/>
+      <text class="flabel" x="2015.0"
+        y="112.0" text-anchor="middle">on &#39;playback_completed&#39;</text>
+      
+      <line class="fedge timeout" x1="2015.0" y1="164"
+            x2="2015.0" y2="66"/>
+      <text class="flabel" x="2015.0"
+        y="112.0" text-anchor="middle">timeout → next</text>
+      
+      <line class="fedge next" x1="1850" y1="115.0"
+            x2="1940" y2="43.0"/>
+      <text class="flabel" x="1895.0"
+        y="76.0" text-anchor="middle">next</text>
+      
+      <line class="fedge event" x1="1850" y1="115.0"
+            x2="1940" y2="43.0"/>
+      <text class="flabel" x="1895.0"
+        y="76.0" text-anchor="middle">on &#39;playback_completed&#39;</text>
+      
+      <line class="fedge timeout" x1="1850" y1="115.0"
+            x2="1940" y2="43.0"/>
+      <text class="flabel" x="1895.0"
+        y="76.0" text-anchor="middle">timeout → next</text>
+      
+      <line class="fedge event" x1="2015.0" y1="20"
+            x2="1775.0" y2="66"/>
+      <text class="flabel" x="1895.0"
+        y="40.0" text-anchor="middle">on &#39;presence_lost&#39;</text>
+      
+      <line class="fedge event" x1="2015.0" y1="20"
+            x2="1775.0" y2="66"/>
+      <text class="flabel" x="1895.0"
+        y="40.0" text-anchor="middle">on &#39;visitor_departing&#39;</text>
+      
+      <line class="fedge event" x1="2015.0" y1="20"
+            x2="1775.0" y2="66"/>
+      <text class="flabel" x="1895.0"
+        y="40.0" text-anchor="middle">on &#39;manual_farewell&#39;</text>
+      
+      <line class="fedge timeout" x1="2015.0" y1="20"
+            x2="1775.0" y2="66"/>
+      <text class="flabel" x="1895.0"
+        y="40.0" text-anchor="middle">timeout → departure</text>
+      
+      <line class="fedge next" x1="1850" y1="43.0"
+            x2="1940" y2="115.0"/>
+      <text class="flabel" x="1895.0"
+        y="76.0" text-anchor="middle">next</text>
+      
+      <line class="fedge event" x1="1850" y1="43.0"
+            x2="1940" y2="115.0"/>
+      <text class="flabel" x="1895.0"
+        y="76.0" text-anchor="middle">on &#39;playback_completed&#39;</text>
+      
+      <line class="fedge timeout" x1="1850" y1="43.0"
+            x2="1940" y2="115.0"/>
+      <text class="flabel" x="1895.0"
+        y="76.0" text-anchor="middle">timeout → next</text>
+      
+      <line class="fedge timeout" x1="2090" y1="115.0"
+            x2="2180" y2="43.0"/>
+      <text class="flabel" x="2135.0"
+        y="76.0" text-anchor="middle">abort on timeout</text>
+      
+      <line class="fedge end" x1="2090" y1="115.0"
+            x2="2180" y2="115.0"/>
+      <text class="flabel" x="2135.0"
+        y="112.0" text-anchor="middle">ends</text>
+      
+      
+      <g>
+        <rect class="fnode  entry"
+              x="20" y="20" width="150" height="46" rx="4"/>
+        <text class="ntext" x="26" y="36">
+          START</text>
+        
+      </g>
+      
+      <g>
+        <rect class="fnode  "
+              x="260" y="20" width="150" height="46" rx="4"/>
+        <text class="ntext" x="266" y="36">
+          1. Dormant</text>
+        <text class="nsub" x="266" y="50">dormant</text>
+      </g>
+      
+      <g>
+        <rect class="fnode  "
+              x="500" y="20" width="150" height="46" rx="4"/>
+        <text class="ntext" x="506" y="36">
+          2. Anticipation</text>
+        <text class="nsub" x="506" y="50">anticipation</text>
+      </g>
+      
+      <g>
+        <rect class="fnode  "
+              x="740" y="20" width="150" height="46" rx="4"/>
+        <text class="ntext" x="746" y="36">
+          3. Manifestation</text>
+        <text class="nsub" x="746" y="50">manifestation</text>
+      </g>
+      
+      <g>
+        <rect class="fnode  "
+              x="980" y="20" width="150" height="46" rx="4"/>
+        <text class="ntext" x="986" y="36">
+          4. Greeting</text>
+        <text class="nsub" x="986" y="50">engagement</text>
+      </g>
+      
+      <g>
+        <rect class="fnode  "
+              x="1220" y="20" width="150" height="46" rx="4"/>
+        <text class="ntext" x="1226" y="36">
+          5. The Question</text>
+        <text class="nsub" x="1226" y="50">engagement</text>
+      </g>
+      
+      <g>
+        <rect class="fnode  "
+              x="1460" y="20" width="150" height="46" rx="4"/>
+        <text class="ntext" x="1466" y="36">
+          6. Listening</text>
+        <text class="nsub" x="1466" y="50">engagement</text>
+      </g>
+      
+      <g>
+        <rect class="fnode  "
+              x="1700" y="164" width="150" height="46" rx="4"/>
+        <text class="ntext" x="1706" y="180">
+          7. Nice List Check</text>
+        <text class="nsub" x="1706" y="194">engagement</text>
+      </g>
+      
+      <g>
+        <rect class="fnode  "
+              x="1940" y="164" width="150" height="46" rx="4"/>
+        <text class="ntext" x="1946" y="180">
+          8. Nice List Reveal</text>
+        <text class="nsub" x="1946" y="194">engagement</text>
+      </g>
+      
+      <g>
+        <rect class="fnode  "
+              x="1700" y="92" width="150" height="46" rx="4"/>
+        <text class="ntext" x="1706" y="108">
+          9. No Response</text>
+        <text class="nsub" x="1706" y="122">engagement</text>
+      </g>
+      
+      <g>
+        <rect class="fnode  "
+              x="1940" y="20" width="150" height="46" rx="4"/>
+        <text class="ntext" x="1946" y="36">
+          10. Engagement</text>
+        <text class="nsub" x="1946" y="50">engagement</text>
+      </g>
+      
+      <g>
+        <rect class="fnode  "
+              x="1700" y="20" width="150" height="46" rx="4"/>
+        <text class="ntext" x="1706" y="36">
+          11. Farewell</text>
+        <text class="nsub" x="1706" y="50">departure</text>
+      </g>
+      
+      <g>
+        <rect class="fnode  "
+              x="1940" y="92" width="150" height="46" rx="4"/>
+        <text class="ntext" x="1946" y="108">
+          12. Recovery</text>
+        <text class="nsub" x="1946" y="122">recovery</text>
+      </g>
+      
+      <g>
+        <rect class="fnode term "
+              x="2180" y="92" width="150" height="46" rx="4"/>
+        <text class="ntext" x="2186" y="108">
+          COMPLETED → dormant</text>
+        
+      </g>
+      
+      <g>
+        <rect class="fnode term "
+              x="2180" y="20" width="150" height="46" rx="4"/>
+        <text class="ntext" x="2186" y="36">
+          ABORTED</text>
+        
+      </g>
+      
+    </svg>
+  </div>
+
+  <!-- =================== report body =================== -->
+  
+  <div class="page-break cues">
+    <h2 class="sec">Technical Cue Sheet</h2>
+    
+    <h3 class="sc"><span class="schead">
+      <span>1. Dormant <span class="dim mono">(dormant)</span></span>
+      <span class="dim small">dormant · ⏱900s → __aborted__
+        · manual</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      
+      <tr>
+        <td class="mono">d_black</td>
+        <td>Show black frame<br><span class="dim mono">media.black</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">d_lights_off</td>
+        <td>Lights off<br><span class="dim mono">lighting.off</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">d_audio_off</td>
+        <td>Stop all audio<br><span class="dim mono">audio.stop_all</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;presence_confirmed&#39;</td>
+          <td colspan="4">→ <b>anticipation</b></td></tr>
+      
+    </table>
+    
+    <h3 class="sc"><span class="schead">
+      <span>2. Anticipation <span class="dim mono">(anticipation)</span></span>
+      <span class="dim small">anticipation · ⏱15s → __completed__
+        · all_cues_done</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      
+      <tr>
+        <td class="mono">a_twinkle</td>
+        <td>Start lighting effect<br><span class="dim mono">lighting.effect</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          <br><span class="dim">effect twinkle · zone perimeter · color #ffd166</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">a_bells</td>
+        <td>Play audio asset<br><span class="dim mono">audio.play</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">clip “sleigh_bells” MISSING</span>
+          
+          <br><span class="dim">clip:sleigh_bells · bus sound_effects · gain 30% · fade 2000ms</span>
+          
+        </td>
+        <td>6.0s</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">a_amb</td>
+        <td>Play audio asset (looping)<br><span class="dim mono">audio.loop</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">clip “north_pole_ambient” MISSING</span>
+          
+          <br><span class="dim">clip:north_pole_ambient · bus ambience · gain 15% · fade 3000ms</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">a_advance</td>
+        <td>Go to scene<br><span class="dim mono">control.transition</span></td>
+        <td>after 6.0s</td>
+        <td>
+          
+          <br><span class="dim">→ manifestation</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      
+    </table>
+    
+    <h3 class="sc"><span class="schead">
+      <span>3. Manifestation <span class="dim mono">(manifestation)</span></span>
+      <span class="dim small">manifestation · ⏱30s → greeting
+        · all_cues_done</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      
+      <tr>
+        <td class="mono">m_clip</td>
+        <td>Play video by category<br><span class="dim mono">media.play_category</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">category “manifestation” MISSING</span>
+          
+          <br><span class="dim">category:manifestation</span>
+          
+        </td>
+        <td>4.0s</td>
+        <td>req</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">m_warm</td>
+        <td>Transition lighting<br><span class="dim mono">lighting.transition</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          <br><span class="dim">effect breathing · zone perimeter · color #e25822</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">m_magic</td>
+        <td>Play audio asset<br><span class="dim mono">audio.play</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">clip “magical_chime” MISSING</span>
+          
+          <br><span class="dim">clip:magical_chime · bus sound_effects · gain 45%</span>
+          
+        </td>
+        <td>1.5s</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">m_scape</td>
+        <td>Play audio asset (looping)<br><span class="dim mono">audio.loop</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">clip “christmas_soundscape” MISSING</span>
+          
+          <br><span class="dim">clip:christmas_soundscape · bus ambience · gain 20%</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;playback_completed&#39;</td>
+          <td colspan="4">→ <b>greeting</b></td></tr>
+      
+    </table>
+    
+    <h3 class="sc"><span class="schead">
+      <span>4. Greeting <span class="dim mono">(greeting)</span></span>
+      <span class="dim small">engagement · ⏱30s → question
+        · all_cues_done</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      
+      <tr>
+        <td class="mono">g_clip</td>
+        <td>Play video by category<br><span class="dim mono">media.play_category</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">category “greeting” MISSING</span>
+          
+          <br><span class="dim">category:greeting · dialogue</span>
+          
+        </td>
+        <td>4.0s</td>
+        <td>req</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">g_light</td>
+        <td>Start lighting effect<br><span class="dim mono">lighting.effect</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          <br><span class="dim">effect solid · zone perimeter · color #dc2626</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;playback_completed&#39;</td>
+          <td colspan="4">→ <b>question</b></td></tr>
+      
+    </table>
+    
+    <h3 class="sc"><span class="schead">
+      <span>5. The Question <span class="dim mono">(question)</span></span>
+      <span class="dim small">engagement · ⏱30s → listen
+        · all_cues_done</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      
+      <tr>
+        <td class="mono">q_clip</td>
+        <td>Play video by category<br><span class="dim mono">media.play_category</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">category “question” MISSING</span>
+          
+          <br><span class="dim">category:question · dialogue</span>
+          
+        </td>
+        <td>4.0s</td>
+        <td>req</td>
+        <td>continue</td>
+      </tr>
+      
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;playback_completed&#39;</td>
+          <td colspan="4">→ <b>listen</b></td></tr>
+      
+    </table>
+    
+    <h3 class="sc"><span class="schead">
+      <span>6. Listening <span class="dim mono">(listen)</span></span>
+      <span class="dim small">engagement · ⏱45s → farewell
+        · manual</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      
+      <tr>
+        <td class="mono">l_arm</td>
+        <td>Arm guest interaction<br><span class="dim mono">interaction.arm</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">l_await</td>
+        <td>Wait for guest response<br><span class="dim mono">interaction.await</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">l_loop</td>
+        <td>Play video by category<br><span class="dim mono">media.play_category</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">category “listening” MISSING</span>
+          
+          <br><span class="dim">category:listening · loop</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">l_attentive</td>
+        <td>Start lighting effect<br><span class="dim mono">lighting.effect</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          <br><span class="dim">effect breathing · zone perimeter · color #fbbf24</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;interaction.response_complete&#39;</td>
+          <td colspan="4">→ <b>responded</b></td></tr>
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;interaction.timeout&#39;</td>
+          <td colspan="4">→ <b>no_response</b></td></tr>
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;interaction.error&#39;</td>
+          <td colspan="4">→ <b>no_response</b></td></tr>
+      
+    </table>
+    
+    <h3 class="sc"><span class="schead">
+      <span>7. Nice List Check <span class="dim mono">(responded)</span></span>
+      <span class="dim small">engagement · ⏱30s → reveal
+        · all_cues_done</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      
+      <tr>
+        <td class="mono">r_call</td>
+        <td>Play video by category<br><span class="dim mono">media.play_category</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">category “tinsel_call” MISSING</span>
+          
+          <br><span class="dim">category:tinsel_call · dialogue</span>
+          
+        </td>
+        <td>4.0s</td>
+        <td>req</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">r_offscreen</td>
+        <td>Play audio asset<br><span class="dim mono">audio.play</span></td>
+        <td>after 1.5s</td>
+        <td>
+          <span class="miss">clip “tinsel_offscreen” MISSING</span>
+          
+          <br><span class="dim">clip:tinsel_offscreen · bus sound_effects · gain 30%</span>
+          
+        </td>
+        <td>2.5s</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;playback_completed&#39;</td>
+          <td colspan="4">→ <b>reveal</b></td></tr>
+      
+    </table>
+    
+    <h3 class="sc"><span class="schead">
+      <span>8. Nice List Reveal <span class="dim mono">(reveal)</span></span>
+      <span class="dim small">engagement · ⏱30s → engagement
+        · all_cues_done</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      
+      <tr>
+        <td class="mono">v_clip</td>
+        <td>Play video by category<br><span class="dim mono">media.play_category</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">category “nice_list” MISSING</span>
+          
+          <br><span class="dim">category:nice_list · dialogue</span>
+          
+        </td>
+        <td>4.0s</td>
+        <td>req</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">v_sparkle</td>
+        <td>Start lighting effect<br><span class="dim mono">lighting.effect</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          <br><span class="dim">effect twinkle · zone perimeter · color #ffd166</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;playback_completed&#39;</td>
+          <td colspan="4">→ <b>engagement</b></td></tr>
+      
+    </table>
+    
+    <h3 class="sc"><span class="schead">
+      <span>9. No Response <span class="dim mono">(no_response)</span></span>
+      <span class="dim small">engagement · ⏱30s → engagement
+        · all_cues_done</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      
+      <tr>
+        <td class="mono">n_clip</td>
+        <td>Play video by category<br><span class="dim mono">media.play_category</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">category “clarification” MISSING</span>
+          
+          <br><span class="dim">category:clarification · dialogue</span>
+          
+        </td>
+        <td>3.0s</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;playback_completed&#39;</td>
+          <td colspan="4">→ <b>engagement</b></td></tr>
+      
+    </table>
+    
+    <h3 class="sc"><span class="schead">
+      <span>10. Engagement <span class="dim mono">(engagement)</span></span>
+      <span class="dim small">engagement · ⏱120s → farewell
+        · manual</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      
+      <tr>
+        <td class="mono">e_idle</td>
+        <td>Play video by category<br><span class="dim mono">media.play_category</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">category “idle” MISSING</span>
+          
+          <br><span class="dim">category:idle · loop</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">e_ambient</td>
+        <td>Play audio asset (looping)<br><span class="dim mono">audio.loop</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">clip “north_pole_ambient” MISSING</span>
+          
+          <br><span class="dim">clip:north_pole_ambient · bus ambience · gain 15%</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">e_react</td>
+        <td>Play sound group<br><span class="dim mono">audio.play_group</span></td>
+        <td>on event &#39;interaction.response_complete&#39;</td>
+        <td>
+          
+          <br><span class="dim">group:santa_reactions · bus sound_effects · gain 25%</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">e_festive</td>
+        <td>Start lighting effect<br><span class="dim mono">lighting.effect</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          <br><span class="dim">effect twinkle · zone perimeter · color #16a34a</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;presence_lost&#39;</td>
+          <td colspan="4">→ <b>farewell</b></td></tr>
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;visitor_departing&#39;</td>
+          <td colspan="4">→ <b>farewell</b></td></tr>
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;manual_farewell&#39;</td>
+          <td colspan="4">→ <b>farewell</b></td></tr>
+      
+    </table>
+    
+    <h3 class="sc"><span class="schead">
+      <span>11. Farewell <span class="dim mono">(farewell)</span></span>
+      <span class="dim small">departure · ⏱20s → recovery
+        · all_cues_done</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      
+      <tr>
+        <td class="mono">f_clip</td>
+        <td>Play video by category<br><span class="dim mono">media.play_category</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">category “farewell” MISSING</span>
+          
+          <br><span class="dim">category:farewell · dialogue</span>
+          
+        </td>
+        <td>3.0s</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">f_fade</td>
+        <td>Fade lighting<br><span class="dim mono">lighting.fade</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          <br><span class="dim">zone perimeter · color #000000</span>
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">f_sting</td>
+        <td>Play audio asset<br><span class="dim mono">audio.play</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">clip “departure_sting” MISSING</span>
+          
+          <br><span class="dim">clip:departure_sting · bus sound_effects · gain 40%</span>
+          
+        </td>
+        <td>2.5s</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">f_bells</td>
+        <td>Play audio asset<br><span class="dim mono">audio.play</span></td>
+        <td>on scene entry</td>
+        <td>
+          <span class="miss">clip “sleigh_bells” MISSING</span>
+          
+          <br><span class="dim">clip:sleigh_bells · bus sound_effects · gain 25%</span>
+          
+        </td>
+        <td>2.5s</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      
+      <tr><td class="mono dim">transition</td><td colspan="2">on &#39;playback_completed&#39;</td>
+          <td colspan="4">→ <b>recovery</b></td></tr>
+      
+    </table>
+    
+    <h3 class="sc"><span class="schead">
+      <span>12. Recovery <span class="dim mono">(recovery)</span></span>
+      <span class="dim small">recovery · ⏱10s → __aborted__
+        · all_cues_done</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      
+      <tr>
+        <td class="mono">r_black</td>
+        <td>Show black frame<br><span class="dim mono">media.black</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          
+          
+        </td>
+        <td>—</td>
+        <td>req</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">r_lights</td>
+        <td>Lights off<br><span class="dim mono">lighting.off</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">r_audio</td>
+        <td>Stop audio<br><span class="dim mono">audio.stop</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          
+          
+        </td>
+        <td>—</td>
+        <td>req</td>
+        <td>continue</td>
+      </tr>
+      
+      <tr>
+        <td class="mono">r_fx</td>
+        <td>Stop physical effect<br><span class="dim mono">physical.stop</span></td>
+        <td>on scene entry</td>
+        <td>
+          
+          
+          
+        </td>
+        <td>—</td>
+        <td>opt</td>
+        <td>continue</td>
+      </tr>
+      
+      
+    </table>
+    
+  </div>
+  
+</div>
+
+<div class="rpt-footer">
+  <span>Operation North Pole — Cue Sheet</span>
+  <span>published v3 · 2026-12-10</span>
+</div>
+
+<script>
+/* -------- frame extraction: <video> + canvas, no ffmpeg needed -------- */
+const EXP_ID = "9508b39553114a0b8a3f09f28b5b6b81";
+function grabFrame(box, url, ts, done){
+  const v=document.createElement('video');
+  v.muted=true; v.preload='auto'; v.src=url; v.crossOrigin='anonymous';
+  const fail=()=>{const t=box.querySelector('.ph-txt');
+    if(t)t.textContent='frame unavailable — video not readable';};
+  v.addEventListener('loadedmetadata',()=>{
+    let t=parseFloat(ts)||0;
+    if(isFinite(v.duration)){t=Math.min(Math.max(t,0.05),Math.max(v.duration-0.05,0.05));}
+    try{v.currentTime=t;}catch(e){fail();}
+  });
+  v.addEventListener('seeked',()=>{
+    try{
+      const c=document.createElement('canvas');
+      c.width=v.videoWidth||640; c.height=v.videoHeight||360;
+      c.getContext('2d').drawImage(v,0,0,c.width,c.height);
+      const ph=box.querySelector('.ph-txt'); if(ph)ph.remove();
+      box.insertBefore(c,box.firstChild);
+      box.dataset.grabbed='1';
+      if(done)done(v.duration);
+    }catch(e){fail();}
+  });
+  v.addEventListener('error',fail);
+}
+document.querySelectorAll('.pick').forEach(p=>{
+  const box=p.parentElement.querySelector('.thumb');
+  const slider=p.querySelector('input'), tsv=p.querySelector('.tsv');
+  grabFrame(box,p.dataset.url,p.dataset.ts,dur=>{
+    if(isFinite(dur)){slider.max=dur;slider.value=p.dataset.ts;}});
+  slider.addEventListener('change',()=>{
+    const ts=parseFloat(slider.value);tsv.textContent=ts.toFixed(1)+'s';
+    p.dataset.ts=ts;
+    const old=box.querySelector('canvas');if(old)old.remove();
+    grabFrame(box,p.dataset.url,ts);
+  });
+});
+/* save chosen thumb_ts into the DRAFT definition (explicit user action —
+   report generation itself never writes) */
+async function saveThumb(btn){
+  const p=btn.closest('.pick');const scene=p.dataset.scene;
+  const ts=parseFloat(p.dataset.ts);
+  btn.disabled=true;
+  try{
+    const r=await fetch(`/experiences/api/${EXP_ID}/definition`);
+    const j=await r.json();const defn=(j.data||j).definition||{};
+    (defn.scenes||[]).forEach(s=>{if(s.id===scene)s.thumb_ts=ts;});
+    const pr=await fetch(`/experiences/api/${EXP_ID}/definition`,{
+      method:'PUT',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({definition:defn})});
+    const pj=await pr.json();
+    btn.textContent=(pj.ok||pj.data)?'saved':'failed';
+    setTimeout(()=>{btn.textContent='save default';btn.disabled=false;},1500);
+  }catch(e){btn.textContent='failed';btn.disabled=false;}
+}
+</script>
+</body>
+</html>

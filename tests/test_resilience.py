@@ -1,0 +1,816 @@
+"""Operational Resilience & Appliance Mode (v0.9).
+
+Covers the lifecycle journal (boot records, restart counts, clean vs
+unclean termination, heartbeat, single-instance lock), the readiness
+registry, the NetworkMonitor (nmcli parsing, outage tracking,
+transitions), appliance-mode state, the new SHDE providers
+(lifecycle/network/display incl. geometry-drift recovery) and the
+/system/readiness, /system/lifecycle, /network/status API contracts.
+"""
+
+import json
+import os
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from runtime import appliance as appliance_mod
+from runtime.lifecycle import Lifecycle
+from runtime.network import NetworkMonitor
+from runtime.readiness import Readiness
+from runtime.health.providers.lifecycle import RuntimeLifecycleProvider
+from runtime.health.providers.network import NetworkHealthProvider
+from runtime.health.providers.display import DisplayHealthProvider
+from tests.conftest import AUTH
+
+
+# ---------------------------------------------------------------------------
+# lifecycle journal
+# ---------------------------------------------------------------------------
+
+class TestLifecycle:
+    def _life(self, tmp, t=1000.0):
+        return Lifecycle(str(tmp), version="9.9.9",
+                         now=lambda: t, heartbeat_s=1)
+
+    def test_first_boot(self, tmp_path):
+        life = self._life(tmp_path)
+        st = life.record_boot()
+        assert st["booted"] and st["restarts"] == 0
+        assert st["history"][0]["pid"] == os.getpid()
+        assert st["last_termination"]["reason"] is None
+        assert (tmp_path / ".lifecycle.json").exists()
+
+    def test_clean_exit_then_reboot(self, tmp_path):
+        l1 = self._life(tmp_path)
+        l1.record_boot()
+        l1.mark_exit("sigterm")
+        l2 = self._life(tmp_path, t=2000.0)
+        st = l2.record_boot()
+        assert st["restarts"] == 1
+        assert st["last_termination"]["reason"] == "sigterm"
+        assert len(st["history"]) == 2
+
+    def test_unclean_termination_detected(self, tmp_path):
+        l1 = self._life(tmp_path)
+        l1.record_boot()          # never mark_exit — crash/power/kill
+        l2 = self._life(tmp_path, t=2000.0)
+        st = l2.record_boot()
+        assert "unclean" in st["last_termination"]["reason"]
+
+    def test_mark_exit_idempotent_first_reason_wins(self, tmp_path):
+        life = self._life(tmp_path)
+        life.record_boot()
+        life.mark_exit("sigterm")
+        life.mark_exit("atexit")   # ignored
+        d = json.loads((tmp_path / ".lifecycle.json").read_text())
+        assert d["end_reason"] == "sigterm"
+
+    def test_history_bounded(self, tmp_path):
+        for i in range(70):
+            life = Lifecycle(str(tmp_path), now=lambda t=i: t)
+            life.record_boot()
+            life.mark_exit("test")
+        d = json.loads((tmp_path / ".lifecycle.json").read_text())
+        assert len(d["history"]) <= 60
+
+    def test_heartbeat_file_and_age(self, tmp_path):
+        life = self._life(tmp_path)
+        life.record_boot()
+        life.heartbeat_once()
+        hb = tmp_path / ".runtime-heartbeat"
+        assert hb.exists()
+        assert life.heartbeat_age() < 5
+        life.mark_exit("done")
+        assert not hb.exists()         # heartbeat cleared on clean exit
+
+    def test_corrupt_journal_recovers(self, tmp_path):
+        (tmp_path / ".lifecycle.json").write_text("{not json")
+        life = self._life(tmp_path)
+        st = life.record_boot()
+        assert st["booted"]
+
+    @pytest.mark.skipif(os.name != "posix",
+                        reason="flock is POSIX-only")
+    def test_single_instance_lock(self, tmp_path):
+        l1 = self._life(tmp_path)
+        l2 = self._life(tmp_path)
+        assert l1.acquire_lock() is True
+        assert l2.acquire_lock() is False   # second instance refuses
+        l1.release_lock()
+        assert l2.acquire_lock() is True    # released → reacquire ok
+        l2.release_lock()
+
+    def test_second_context_refused_when_locked(self, tmp_path,
+                                                monkeypatch):
+        """create_app exits rather than competing for the display."""
+        from runtime.config import Config
+        from runtime import main as rt_main
+        monkeypatch.setattr(Lifecycle, "acquire_lock",
+                            lambda self: False)
+        cfg = Config({"device_id": "t", "api_token": "t",
+                      "media_dir": str(tmp_path / "m"),
+                      "log_file": str(tmp_path / "l.log"),
+                      "player": "null", "state_timeouts": {}})
+        with pytest.raises(SystemExit):
+            rt_main.create_app(cfg)
+
+
+# ---------------------------------------------------------------------------
+# readiness registry
+# ---------------------------------------------------------------------------
+
+class TestReadiness:
+    def test_ready_when_all_critical_ok(self):
+        r = Readiness()
+        r.record("media_engine")
+        r.record("display")
+        assert r.ready()
+
+    def test_critical_failure_blocks_ready(self):
+        r = Readiness()
+        r.record("media_engine")
+        r.record("display", status="failed")
+        assert not r.ready()
+        assert "display" in r.report()["failed"]
+
+    def test_optional_failure_never_blocks(self):
+        r = Readiness()
+        r.record("media_engine")
+        r.record("esp32_coprocessor", status="failed", critical=False)
+        assert r.ready()
+        assert "esp32_coprocessor" in r.failed()
+
+    def test_degraded_counts(self):
+        r = Readiness()
+        r.record("speech_engine", status="degraded", critical=False)
+        assert r.ready()
+        assert "speech_engine" in r.degraded()
+
+    def test_record_updates_in_place(self):
+        r = Readiness()
+        r.record("speech_engine", status="degraded", critical=False)
+        r.record("speech_engine", status="ok", critical=False)
+        comps = r.report()["components"]
+        assert len([c for c in comps
+                    if c["component"] == "speech_engine"]) == 1
+        assert comps[0]["status"] == "ok"
+
+    def test_report_shape(self):
+        r = Readiness()
+        r.record("media_engine")
+        rep = r.report()
+        assert {"ready", "components", "failed", "degraded", "at"} \
+            <= set(rep)
+
+
+# ---------------------------------------------------------------------------
+# network monitor
+# ---------------------------------------------------------------------------
+
+def _runner(responses):
+    """Fake nmcli runner — maps arg-lists to canned stdout."""
+    def run(args, timeout=3.0):
+        return responses.get(tuple(args))
+    return run
+
+
+NM_ONLINE = _runner({
+    ("-f", "STATE,CONNECTIVITY", "general"): "connected:full\n",
+    ("-f", "DEVICE,TYPE,STATE", "dev"):
+        "wlan0:wifi:connected\neth0:ethernet:unavailable\n",
+    ("-f", "IP4.ADDRESS", "dev", "show", "wlan0"):
+        "IP4.ADDRESS[1]:192.168.1.42/24\n",
+    ("-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi",
+     "list", "--rescan", "no"): "*:HomeNet:82\n :Other:41\n",
+})
+
+NM_OFFLINE = _runner({
+    ("-f", "STATE,CONNECTIVITY", "general"): "disconnected:none\n",
+    ("-f", "DEVICE,TYPE,STATE", "dev"):
+        "wlan0:wifi:disconnected\n",
+    ("-f", "IP4.ADDRESS", "dev", "show", "wlan0"): "",
+    ("-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi",
+     "list", "--rescan", "no"): "",
+})
+
+
+class TestNetworkMonitor:
+    def test_online_sample_parses(self):
+        m = NetworkMonitor(runner=NM_ONLINE)
+        s = m.sample()
+        assert s["connected"] is True
+        assert s["state"] == "connected"
+        assert s["ip"] == "192.168.1.42"
+        assert s["device"] == "wlan0" and s["kind"] == "wifi"
+        assert s["ssid"] == "HomeNet" and s["signal_dbm"] == 82
+
+    def test_offline_sample(self):
+        m = NetworkMonitor(runner=NM_OFFLINE)
+        s = m.sample()
+        assert s["connected"] is False
+        assert s["state"] == "disconnected"
+
+    def test_drop_and_recovery_tracked(self):
+        t = [1000.0]
+        m = NetworkMonitor(now=lambda: t[0], runner=NM_ONLINE)
+        m.sample()
+        m._run = NM_OFFLINE
+        s = m.sample()
+        assert m.summary()["drops"] == 1
+        assert m.summary()["lost_at"] == 1000.0
+        t[0] += 300.0                       # 5-minute outage
+        m._run = NM_ONLINE
+        s = m.sample()
+        sm = m.summary()
+        assert sm["connected"] is True
+        assert sm["restored_at"] == 1300.0
+        assert sm["offline_s"] == 300.0
+        hist = sm["history"]
+        assert hist[-2]["to"] == "offline" and hist[-1]["to"] == "online"
+        assert hist[-1]["offline_s"] == 300.0
+
+    def test_current_outage_duration(self):
+        t = [1000.0]
+        m = NetworkMonitor(now=lambda: t[0], runner=NM_ONLINE)
+        m.sample()
+        m._run = NM_OFFLINE
+        m.sample()
+        t[0] += 120.0
+        assert m.offline_seconds() == 120.0
+
+    def test_no_nmcli_unknown_not_offline(self):
+        m = NetworkMonitor(runner=lambda a, timeout=3.0: None)
+        s = m.sample()
+        assert s["available"] is False
+        assert s["connected"] is None       # unknown, not fabricated
+        assert m.summary()["drops"] == 0
+
+    def test_nmcli_output_malformed(self):
+        m = NetworkMonitor(runner=lambda a, timeout=3.0: "garbage\n")
+        s = m.sample()
+        assert s["connected"] is not True   # degraded parsing, no crash
+
+
+# ---------------------------------------------------------------------------
+# appliance mode state
+# ---------------------------------------------------------------------------
+
+class TestApplianceMode:
+    def test_default_development(self, tmp_path):
+        assert appliance_mod.read_mode(str(tmp_path)) == "development"
+
+    def test_write_and_read(self, tmp_path):
+        appliance_mod.write_mode(str(tmp_path), "appliance",
+                                 by="appliance.sh")
+        assert appliance_mod.read_mode(str(tmp_path)) == "appliance"
+        st = appliance_mod.status(str(tmp_path))
+        assert st["mode"] == "appliance"
+        assert st["updated_by"] == "appliance.sh"
+
+    def test_invalid_mode_rejected(self, tmp_path):
+        with pytest.raises(ValueError):
+            appliance_mod.write_mode(str(tmp_path), "quantum")
+
+    def test_corrupt_file_defaults(self, tmp_path):
+        (tmp_path / ".appliance.json").write_text("~~~")
+        assert appliance_mod.read_mode(str(tmp_path)) == "development"
+
+
+# ---------------------------------------------------------------------------
+# health providers
+# ---------------------------------------------------------------------------
+
+def _rt(tmp_path, **kw):
+    media = SimpleNamespace(
+        display_size={"w": 1080, "h": 1920},
+        display_cfg={"scale_percent": 80, "scaling_mode": "fit",
+                     "fullscreen": True},
+        backend=SimpleNamespace(name="null"),
+        tracker=SimpleNamespace(status="idle"),
+        _surface_released=False,
+        refresh_display=lambda: kw.setdefault("refreshed", True))
+    life = Lifecycle(str(tmp_path), version="t")
+    life.record_boot()
+    ready = Readiness()
+    ready.record("media_engine")
+    rt = SimpleNamespace(
+        config=SimpleNamespace(device_id="t", display_env={},
+                               media_dir=str(tmp_path)),
+        media=media, lifecycle=life, readiness=ready,
+        network=kw.get("network"),
+        events=kw.get("events"))
+    rt.readiness_report = lambda: {**ready.report(),
+                                   "appliance": {"mode": "development"}}
+    return rt
+
+
+class TestLifecycleProvider:
+    def test_collect_shape(self, tmp_path):
+        p = RuntimeLifecycleProvider(_rt(tmp_path))
+        rec = p.collect()
+        assert rec["health"] == "HEALTHY"
+        assert rec["metrics"]["runtime_uptime_s"]["value"] >= 0
+        assert "readiness" in rec["capabilities"]
+        assert rec["detail"]["ready"] is True
+
+    def test_unclean_termination_warns(self, tmp_path):
+        rt = _rt(tmp_path)
+        life2 = Lifecycle(str(tmp_path))
+        life2.record_boot()
+        rt.lifecycle = life2
+        rec = RuntimeLifecycleProvider(rt).collect()
+        assert any("abnormally" in w for w in rec["warnings"])
+
+    def test_failed_component_faults(self, tmp_path):
+        rt = _rt(tmp_path)
+        rt.readiness.record("audio_engine", status="failed")
+        rec = RuntimeLifecycleProvider(rt).collect()
+        assert rec["health"] == "DEGRADED"
+        assert any(f["code"] == "component_failed"
+                   for f in rec["fault_candidates"])
+
+
+class TestNetworkProvider:
+    def test_online(self, tmp_path):
+        rt = _rt(tmp_path, network=NetworkMonitor(runner=NM_ONLINE))
+        rec = NetworkHealthProvider(rt).collect()
+        assert rec["health"] == "HEALTHY"
+        assert rec["metrics"]["signal_dbm"]["value"] == 82
+        assert rec["detail"]["ip"] == "192.168.1.42"
+
+    def test_offline_fault_and_events(self, tmp_path):
+        m = NetworkMonitor(runner=NM_ONLINE)
+        m.sample()
+        m._run = NM_OFFLINE
+        rt = _rt(tmp_path, network=m)
+        p = NetworkHealthProvider(rt)
+        rec = p.collect()                  # collects the drop
+        assert rec["health"] == "OFFLINE"
+        assert rec["reason"].startswith("network offline")
+        assert any(f["code"] == "network_offline"
+                   for f in rec["fault_candidates"])
+        assert any(e["event_type"] == "device_disconnected"
+                   for e in rec["events"])
+
+    def test_recovery_event(self, tmp_path):
+        m = NetworkMonitor(runner=NM_OFFLINE)
+        rt = _rt(tmp_path, network=m)
+        p = NetworkHealthProvider(rt)
+        p.collect()                        # offline first
+        m._run = NM_ONLINE
+        rec = p.collect()
+        assert rec["health"] == "HEALTHY"
+        assert any(e["event_type"] == "device_recovered"
+                   for e in rec["events"])
+
+    def test_no_nmcli_unknown(self, tmp_path):
+        rt = _rt(tmp_path, network=NetworkMonitor(
+            runner=lambda a, timeout=3.0: None))
+        rt.network._available = False
+        p = NetworkHealthProvider(rt)
+        rec = p.collect()
+        assert rec["health"] == "UNKNOWN"
+        assert p.data_source == "unavailable"
+
+    def test_disabled_monitor(self, tmp_path):
+        rt = _rt(tmp_path, network=None)
+        rec = NetworkHealthProvider(rt).collect()
+        assert rec["health"] == "UNKNOWN"
+
+
+class TestDisplayProvider:
+    def _probe(self, w, h, **kw):
+        return {"connected": True, "width": w, "height": h,
+                "rotation_degrees": 90, "refresh_hz": 60,
+                "session_type": "wayland", "source": "test",
+                "output": "HDMI-A-1", **kw}
+
+    def test_healthy_matching_geometry(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("runtime.health.providers.display."
+                            "diagnostics.probe_display",
+                            lambda env=None: self._probe(1080, 1920))
+        rt = _rt(tmp_path)
+        rec = DisplayHealthProvider(rt).collect()
+        assert rec["health"] == "HEALTHY"
+        assert rec["metrics"]["width_px"]["value"] == 1080
+
+    def test_drift_triggers_refresh(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("runtime.health.providers.display."
+                            "diagnostics.probe_display",
+                            lambda env=None: self._probe(1920, 1080))
+        flag = {}
+        rt = _rt(tmp_path)
+        rt.media.refresh_display = lambda: flag.update(done=True)
+        rec = DisplayHealthProvider(rt).collect()
+        assert flag.get("done")           # geometry re-adopted
+        assert rec["metrics"]["geometry_recoveries"]["value"] == 1
+        assert any(e["event_type"] == "sensor_recovery"
+                   for e in rec["events"])
+
+    def test_no_display_degraded(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("runtime.health.providers.display."
+                            "diagnostics.probe_display",
+                            lambda env=None: {"connected": False,
+                                              "width": None,
+                                              "height": None})
+        rec = DisplayHealthProvider(_rt(tmp_path)).collect()
+        assert rec["health"] == "DEGRADED"
+
+
+# ---------------------------------------------------------------------------
+# runtime wiring + API contracts
+# ---------------------------------------------------------------------------
+
+class TestResilienceWiring:
+    def test_lifecycle_and_heartbeat(self, runtime_ctx):
+        life = runtime_ctx.lifecycle
+        assert life.status()["booted"]
+        assert (runtime_ctx.lifecycle._heartbeat_file).exists()
+
+    def test_readiness_report_complete(self, runtime_ctx):
+        rep = runtime_ctx.readiness_report()
+        names = {c["component"] for c in rep["components"]}
+        for c in ("state_machine", "media_engine", "asset_store",
+                  "sequence_engine", "audio_engine",
+                  "interaction_engine", "experience_director",
+                  "speech_engine", "health_engine", "http_api"):
+            assert c in names, f"missing readiness entry {c}"
+        assert rep["ready"] is True
+        assert rep["appliance"]["mode"] in ("development", "appliance")
+
+    def test_optional_components_never_critical(self, runtime_ctx):
+        rep = runtime_ctx.readiness_report()
+        for c in rep["components"]:
+            if c["component"] in ("esp32_coprocessor", "speech_engine",
+                                  "microphone", "health_engine",
+                                  "appliance_mode"):
+                assert c["critical"] is False, c
+
+    def test_lifecycle_journal_on_disk(self, runtime_ctx):
+        d = json.loads(runtime_ctx.lifecycle._journal_file.read_text())
+        assert d["booted"] and d["history"]
+
+    def test_health_subsystems_registered(self, runtime_ctx):
+        for sid in ("runtime_lifecycle", "network", "display"):
+            rec = runtime_ctx.health.record(sid)
+            assert rec, f"{sid} not registered"
+            assert rec["health"] in (
+                "HEALTHY", "DEGRADED", "UNKNOWN", "OFFLINE")
+
+
+class TestResilienceAPI:
+    def test_readiness_endpoint(self, runtime_client):
+        r = runtime_client.get("/api/v1/system/readiness", headers=AUTH)
+        assert r.status_code == 200
+        d = r.get_json()["data"]
+        assert d["ready"] is True
+        assert isinstance(d["components"], list) and d["components"]
+
+    def test_lifecycle_endpoint(self, runtime_client):
+        r = runtime_client.get("/api/v1/system/lifecycle", headers=AUTH)
+        assert r.status_code == 200
+        d = r.get_json()["data"]
+        assert "lifecycle" in d and "appliance" in d
+        assert d["lifecycle"]["uptime_s"] >= 0
+
+    def test_network_endpoint(self, runtime_client):
+        r = runtime_client.get("/api/v1/network/status", headers=AUTH)
+        assert r.status_code == 200
+        assert "network" in r.get_json()["data"]
+
+    def test_unauthorized(self, runtime_client):
+        for ep in ("/api/v1/system/readiness",
+                   "/api/v1/system/lifecycle", "/api/v1/network/status"):
+            assert runtime_client.get(ep).status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# appliance readiness sprint — stable hardware ids (§5/§6)
+# ---------------------------------------------------------------------------
+
+from runtime import hw_ids
+from runtime import display_commission as dcomm
+from runtime.health.providers.audio import AudioHealthProvider
+
+APLAY_USB = """\
+**** List of PLAYBACK Hardware Devices ****
+card 0: ALSA [bcm2835 ALSA], device 0: bcm2835 ALSA [bcm2835 ALSA]
+  Subdevices: 7/7
+card 1: Device [USB Audio Device], device 0: USB Audio [USB Audio]
+  Subdevices: 1/1
+"""
+
+APLAY_REORDERED = """\
+card 0: Device [USB Audio Device], device 0: USB Audio [USB Audio]
+card 1: ALSA [bcm2835 ALSA], device 0: bcm2835 ALSA [bcm2835 ALSA]
+"""
+
+ARECORD_MIC = """\
+card 0: Device [USB Microphone], device 0: USB Audio [USB Audio]
+  Subdevices: 1/1
+"""
+
+
+class TestHwIds:
+    def _devs(self, monkeypatch, text):
+        monkeypatch.setattr(hw_ids.shutil, "which", lambda c: "/usr/bin/x")
+        monkeypatch.setattr(hw_ids.subprocess, "run",
+                            lambda *a, **k: SimpleNamespace(stdout=text))
+        return hw_ids.playback_devices()
+
+    def test_parse_aplay(self, monkeypatch):
+        devs = self._devs(monkeypatch, APLAY_USB)
+        assert len(devs) == 2
+        assert devs[1]["card_name"] == "Device"
+        assert devs[1]["id"] == "plughw:CARD=Device,DEV=0"
+
+    def test_numeric_spec_resolves_to_stable(self, monkeypatch):
+        devs = self._devs(monkeypatch, APLAY_USB)
+        rid, info = hw_ids.resolve_alsa_id("hw:1,0", devs)
+        assert rid == "plughw:CARD=Device,DEV=0"
+        assert info["matched"]
+
+    def test_stable_spec_survives_reorder(self, monkeypatch):
+        devs = self._devs(monkeypatch, APLAY_REORDERED)
+        rid, info = hw_ids.resolve_alsa_id(
+            "plughw:CARD=Device,DEV=0", devs)
+        assert rid == "plughw:CARD=Device,DEV=0"
+
+    def test_numeric_spec_wrong_after_reorder_but_resolves(self,
+                                                           monkeypatch):
+        # A bare hw:0 would now be the USB device — resolution converts
+        # it to the stable form of whatever card 0 is NOW (honest:
+        # numeric ids follow enumeration, stable ids follow hardware).
+        devs = self._devs(monkeypatch, APLAY_REORDERED)
+        rid, info = hw_ids.resolve_alsa_id("hw:0", devs)
+        assert rid == "plughw:CARD=Device,DEV=0"
+        assert "numeric" in info["reason"]
+
+    def test_missing_card_returns_none(self, monkeypatch):
+        devs = self._devs(monkeypatch, "card 0: ALSA [bcm2835], "
+                                     "device 0: x [x]\n")
+        rid, info = hw_ids.resolve_alsa_id("plughw:CARD=Gone,DEV=0",
+                                           devs)
+        assert rid is None
+        assert not info["matched"]
+
+    def test_non_alsa_passthrough(self, monkeypatch):
+        rid, _ = hw_ids.resolve_alsa_id("pulse-out-42", [])
+        assert rid == "pulse-out-42"
+
+    def test_default_and_none(self):
+        assert hw_ids.resolve_alsa_id(None, [])[0] == "default"
+        assert hw_ids.resolve_alsa_id("default", [])[0] == "default"
+
+    def test_wait_for_device_eventual(self, monkeypatch):
+        calls = {"n": 0}
+        monkeypatch.setattr(hw_ids.shutil, "which", lambda c: "/x")
+        def fake_run(*a, **k):
+            calls["n"] += 1
+            return SimpleNamespace(stdout=APLAY_USB if calls["n"] >= 3
+                                   else "")
+        monkeypatch.setattr(hw_ids.subprocess, "run", fake_run)
+        rid, info = hw_ids.wait_for_device(
+            "plughw:CARD=Device,DEV=0", kind="playback",
+            timeout_s=10, poll_s=0, sleep=lambda s: None)
+        assert rid == "plughw:CARD=Device,DEV=0"
+        assert calls["n"] == 3
+
+    def test_wait_for_device_timeout(self, monkeypatch):
+        monkeypatch.setattr(hw_ids.shutil, "which", lambda c: "/x")
+        monkeypatch.setattr(hw_ids.subprocess, "run",
+                            lambda *a, **k: SimpleNamespace(stdout=""))
+        rid, info = hw_ids.wait_for_device(
+            "plughw:CARD=Ghost,DEV=0", timeout_s=0.01, poll_s=0,
+            sleep=lambda s: None)
+        assert rid is None and info.get("timed_out")
+
+
+# ---------------------------------------------------------------------------
+# display commissioning (§4)
+# ---------------------------------------------------------------------------
+
+class TestDisplayCommission:
+    def test_intended_prefers_os_file(self):
+        intended = dcomm.intended_from(
+            {"rotation_degrees": 270, "output": "HDMI-A-1"},
+            {"orientation_degrees": 0})
+        assert intended["rotation_degrees"] == 270
+        assert intended["commissioned"] is True
+
+    def test_intended_falls_back_to_config(self):
+        intended = dcomm.intended_from({}, {"orientation_degrees": 90})
+        assert intended["rotation_degrees"] == 90
+        assert intended["commissioned"] is False
+
+    def test_mismatches_rotation(self):
+        mm = dcomm.mismatches(
+            {"rotation_degrees": 0, "native_width": 1920},
+            {"rotation_degrees": 90})
+        assert mm == [{"field": "rotation", "expected": 90,
+                       "actual": 0}]
+
+    def test_no_mismatch_when_uncommissioned(self):
+        assert dcomm.mismatches({"rotation_degrees": 0},
+                                {"rotation_degrees": None}) == []
+
+    def test_commission_verified_no_apply(self, tmp_path, monkeypatch):
+        (tmp_path / dcomm.DISPLAY_OS_FILE).write_text(json.dumps(
+            {"rotation_degrees": 90}))
+        monkeypatch.setattr(dcomm.diagnostics, "probe_display",
+                            lambda env=None: {"connected": True,
+                                              "rotation_degrees": 90})
+        rep = dcomm.commission(str(tmp_path))
+        assert rep["verified"] is True and rep["applied"] is False
+
+    def test_commission_applies_on_mismatch(self, tmp_path,
+                                            monkeypatch):
+        (tmp_path / dcomm.DISPLAY_OS_FILE).write_text(json.dumps(
+            {"rotation_degrees": 90, "output": "HDMI-A-1"}))
+        # Stateful fake — a background health thread can also call
+        # probe_display while this test's monkeypatch is active, so an
+        # iterator would be drained concurrently.
+        state = {"rot": 0}
+        monkeypatch.setattr(
+            dcomm.diagnostics, "probe_display",
+            lambda env=None: {"connected": True,
+                              "rotation_degrees": state["rot"]})
+        applied = {}
+        def fake_apply(*a, **k):
+            applied["done"] = True
+            state["rot"] = 90
+            return True, "wlr-randr"
+        monkeypatch.setattr(dcomm, "apply_os_rotation", fake_apply)
+        rep = dcomm.commission(str(tmp_path), apply=True)
+        assert applied.get("done")
+        assert rep["verified"] is True
+
+    def test_commission_apply_fails_reports_mismatch(self, tmp_path,
+                                                   monkeypatch):
+        (tmp_path / dcomm.DISPLAY_OS_FILE).write_text(json.dumps(
+            {"rotation_degrees": 90}))
+        monkeypatch.setattr(dcomm.diagnostics, "probe_display",
+                            lambda env=None: {"connected": True,
+                                              "rotation_degrees": 0})
+        monkeypatch.setattr(dcomm, "apply_os_rotation",
+                            lambda *a, **k: (False, "no tool"))
+        rep = dcomm.commission(str(tmp_path), apply=True)
+        assert rep["verified"] is False
+        assert rep["mismatches"]
+
+    def test_commission_no_display(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(dcomm.diagnostics, "probe_display",
+                            lambda env=None: {"connected": False})
+        rep = dcomm.commission(str(tmp_path))
+        assert rep["verified"] is None     # nothing to verify
+
+# ---------------------------------------------------------------------------
+# audio health provider (§5/§10)
+# ---------------------------------------------------------------------------
+
+from runtime.health.providers.audio import AudioHealthProvider
+
+
+def _rt_audio(tmp_path, snap, res=None):
+    backend = SimpleNamespace(name="libvlc", output_resolution=res)
+    eng = SimpleNamespace(backend=backend, snapshot=lambda: dict(snap))
+    return SimpleNamespace(config=SimpleNamespace(device_id="t"),
+                           audio=eng)
+
+
+SNAP_OK = {"backend": "libvlc", "simulated": False, "available": True,
+           "output_devices": ["default", "USB Audio Device"],
+           "master": {"volume": 60, "muted": False},
+           "buses": {"master": {}, "voice": {}}, "instances": [],
+           "persisted": True}
+
+
+class TestAudioProvider:
+    def test_healthy_resolved(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "runtime.hw_ids.resolve_playback",
+            lambda s: ("plughw:CARD=Device,DEV=0", {"matched": True}))
+        rt = _rt_audio(tmp_path, SNAP_OK, res={
+            "spec": "plughw:CARD=Device,DEV=0",
+            "resolved": "plughw:CARD=Device,DEV=0",
+            "info": {"matched": True}})
+        rec = AudioHealthProvider(rt).collect()
+        assert rec["health"] == "HEALTHY"
+        assert rec["detail"]["output_resolution"]["resolved"]
+
+    def test_unresolved_commissioned_device_degraded(self, tmp_path,
+                                                     monkeypatch):
+        monkeypatch.setattr("runtime.hw_ids.resolve_playback",
+                            lambda s: (None, {"matched": False}))
+        rt = _rt_audio(tmp_path, SNAP_OK, res={
+            "spec": "plughw:CARD=Device,DEV=0",
+            "resolved": None,
+            "info": {"reason": "commissioned card not enumerated",
+                     "waited_s": 10.0}})
+        rec = AudioHealthProvider(rt).collect()
+        assert rec["health"] == "DEGRADED"
+        assert "not present" in rec["reason"]
+        assert any(e["fault_code"] == "audio_output_missing"
+                   for e in rec["events"])
+
+    def test_replug_recovery_event(self, tmp_path, monkeypatch):
+        # first collect: device absent → fault event; second: back →
+        # recovered event + backend re-routes to the stable id
+        rid = {"v": None}
+        monkeypatch.setattr("runtime.hw_ids.resolve_playback",
+                            lambda s: (rid["v"], {}))
+        backend_res = {"spec": "plughw:CARD=Device,DEV=0",
+                       "resolved": None, "info": {}}
+        rt = _rt_audio(tmp_path, SNAP_OK, res=backend_res)
+        p = AudioHealthProvider(rt)
+        rec1 = p.collect()
+        assert any(e["fault_code"] == "audio_output_missing"
+                   for e in rec1["events"])
+        rid["v"] = "plughw:CARD=Device,DEV=0"
+        rec2 = p.collect()
+        assert any(e["event_type"] == "device_recovered"
+                   for e in rec2["events"])
+        assert rt.audio.backend._device == \
+            "plughw:CARD=Device,DEV=0"
+
+    def test_simulated_backend(self, tmp_path):
+        rt = _rt_audio(tmp_path, {**SNAP_OK, "simulated": True})
+        p = AudioHealthProvider(rt)
+        rec = p.collect()
+        assert rec["health"] == "DEGRADED"
+        assert p.data_source == "simulated"
+
+    def test_snapshot_failure_faulted(self, tmp_path):
+        rt = SimpleNamespace(
+            config=SimpleNamespace(device_id="t"),
+            audio=SimpleNamespace(backend=SimpleNamespace(name="x"),
+                                  snapshot=lambda: 1 / 0))
+        rec = AudioHealthProvider(rt).collect()
+        assert rec["health"] == "FAULTED"
+
+
+# ---------------------------------------------------------------------------
+# netwatch state surfacing (§7/§10)
+# ---------------------------------------------------------------------------
+
+class TestNetwatchSurfacing:
+    def test_watchdog_state_in_detail(self, tmp_path):
+        (tmp_path / "netwatch.json").write_text(json.dumps(
+            {"state": "recovering", "t1_attempts": 2,
+             "last_action": "tier1 reconnect", "escalations": 2}))
+        rt = _rt(tmp_path, network=NetworkMonitor(runner=NM_ONLINE))
+        rec = NetworkHealthProvider(rt).collect()
+        assert rec["detail"]["watchdog"]["state"] == "recovering"
+        assert rec["health"] == "DEGRADED"   # recovery in progress
+        assert "os_watchdog" in rec["capabilities"]
+
+    def test_no_watchdog_file_clean(self, tmp_path):
+        rt = _rt(tmp_path, network=NetworkMonitor(runner=NM_ONLINE))
+        rec = NetworkHealthProvider(rt).collect()
+        assert rec["health"] == "HEALTHY"
+        assert rec["detail"]["watchdog"] is None
+
+
+# ---------------------------------------------------------------------------
+# display commission surfacing + experiences readiness (§4/§8)
+# ---------------------------------------------------------------------------
+
+class TestCommissionSurfacing:
+    def test_mismatch_warns_and_events_once(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("runtime.health.providers.display."
+                            "diagnostics.probe_display",
+                            lambda env=None: {"connected": True,
+                                              "width": 1080,
+                                              "height": 1920})
+        rt = _rt(tmp_path)
+        rt.display_os = {"intended": {"rotation_degrees": 90},
+                         "mismatches": [{"field": "rotation",
+                                         "expected": 90, "actual": 0}],
+                         "applied": False, "verified": False}
+        p = DisplayHealthProvider(rt)
+        rec = p.collect()
+        assert rec["health"] == "DEGRADED"
+        assert any("compositor mismatch" in w for w in rec["warnings"])
+        assert rec["detail"]["mismatches"]
+        n = len([e for e in rec["events"]
+                 if e["fault_code"] == "display_commission_mismatch"])
+        assert n == 1
+        rec2 = p.collect()                 # same state → no repeat
+        assert not any(
+            e["fault_code"] == "display_commission_mismatch"
+            for e in rec2["events"])
+
+    def test_experiences_readiness_recorded(self, runtime_ctx):
+        rep = runtime_ctx.readiness_report()
+        exp = [c for c in rep["components"]
+               if c["component"] == "experiences"]
+        assert exp, "experiences readiness entry missing"
+        assert exp[0]["critical"] is False
+
+    def test_audio_subsystem_registered(self, runtime_ctx):
+        rec = runtime_ctx.health.record("audio")
+        assert rec, "audio health provider not registered"
+        assert rec["health"] in ("HEALTHY", "DEGRADED", "UNKNOWN",
+                                 "OFFLINE", "FAULTED")

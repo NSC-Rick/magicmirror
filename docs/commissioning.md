@@ -755,3 +755,121 @@ mic feed, queue depth, latency, counters, active inhibition reason;
 UNCOMMISSIONED until the first real recognition. Without vosk or a
 model the card reports OFFLINE/not_configured and every other
 subsystem is unaffected.
+
+## v0.9 — Operational Resilience & Appliance Mode
+
+**Goal**: the mirror boots, recovers and protects the display with no
+operator, no SSH session and no network. Studio remains a commissioning
+tool — never an operational dependency.
+
+**Setup**: `deployment/raspberry-pi/install.sh` installs both units;
+then `sudo bash deployment/raspberry-pi/appliance.sh enable` switches
+development → appliance mode.
+
+**Acceptance checklist** (target: Runtime back ≤30s after termination):
+
+- [ ] **Cold boot** — power on; Runtime reaches DORMANT with black
+      surface, no login or SSH required
+- [ ] **Power interruption** — appliance returns to dormant readiness
+      after the boot cycle
+- [ ] **SSH disconnect** — close the session mid-run; playback
+      continues (verify `journalctl -u magicmirror-runtime` keeps
+      appending)
+- [ ] **Kill the Runtime** — `sudo kill -9 <pid>`; systemd restarts it
+      within ~5s; `GET /api/v1/system/lifecycle` shows
+      `last_exit.clean=false` and an incremented `boot_count`
+- [ ] **Black guard while Runtime is dead** — with the runtime stopped,
+      the screen stays black (no desktop flash);
+      `sudo systemctl stop magicmirror-black` is the documented escape
+- [ ] **Wi-Fi down 5 min** — pull the AP or block the client; local
+      playback, Director, audio and voice activation all continue;
+      `/api/v1/network/status` reports the outage with `lost_at` and
+      `offline_duration_s` growing
+- [ ] **Wi-Fi restored** — NetworkManager reconnects on its own
+      (`autoconnect-retries 0`, powersave off); Studio reachable again;
+      `restored_at` recorded
+- [ ] **No internet** — WAN disabled; offline voice activation and
+      local experiences keep working end-to-end
+- [ ] **Studio closed** — kill Studio; Runtime runs independently
+- [ ] **Wrong boot orientation** — boot in landscape; persisted
+      portrait calibration applies before the first media cue (verify
+      `display` readiness + geometry in `/api/v1/system/readiness`)
+- [ ] **Display geometry change** — rotate via `wlr-randr`/`xrandr`
+      while running; Display health provider detects drift and
+      recovers without losing `.display.json` calibration
+- [ ] **Crash loop** — force repeated failures; systemd
+      `StartLimitBurst` gives up cleanly and `runtime_lifecycle`
+      health reports it
+- [ ] **ESP32 unplugged** — device component reports `degraded`/
+      `skipped`, `ready` stays true, local experiences still run
+- [ ] **Overnight idle** — next morning: heartbeat fresh in
+      `system/lifecycle`, voice activation still fires
+- [ ] **Operation North Pole regression** — full run: seamless
+      transitions, ducking, listening branch and farewell path all
+      identical to pre-v0.9 behavior
+- [ ] **Back to development** — `appliance.sh dev` stops the black
+      guard; normal commissioning workflow (desktop, Studio,
+      manual `python -m runtime.main`) available again
+
+**Where to look**: System Health → `runtime_lifecycle`, `network` and
+`display` cards; `GET /api/v1/system/{readiness,lifecycle}` and
+`/network/status`; `appliance.sh status` + `logs` for the same data
+without Studio.
+
+**Production reports** (Studio-only): Experience Designer →
+**Reports…** → Storyboard / Script & Dialogue / Cue Sheet. Verify:
+the flow diagram matches the intended choreography (loops don't
+duplicate scenes), panels stay whole across page breaks in Print
+Preview, deployed-only assets show a placeholder (not a fetch), and
+scenes without recorded dialogue are marked "not recorded" — never
+invented.
+
+## v0.9 — Appliance Readiness & Autonomous Recovery
+
+The appliance-release physical acceptance table. Every row must pass
+on the commissioned Pi **in appliance mode** before the release ships.
+Run `bash scripts/appliance_diag.sh` after failures — it captures the
+full bundle (units, lifecycle, API, display, audio, mic, netwatch,
+journals) into `$MM_HOME/diag-<ts>.txt`.
+
+Target: operational readiness (dormant black, activation armed)
+**within 60 seconds** of power-on, subject to hardware init.
+
+| # | Test | Pass criteria |
+|---|------|---------------|
+| 1 | Normal reboot (`sudo reboot`) | Fully autonomous startup; dormant black; activation armed — no keyboard/SSH/Studio |
+| 2 | Cold power-on | Same as reboot — OS autostart → black guard → runtime → dormant |
+| 3 | Repeated cold starts | **10 consecutive** successful starts; `journalctl -u magicmirror-runtime -b` clean each time |
+| 4 | Display persistence | Portrait 1920×1080 @ commissioned rotation after every boot; `display_commission.sh verify` exits 0; `commission.verified: true` in `/display/status` |
+| 5 | Audio persistence | Commissioned USB speaker resolves (`plughw:CARD=…` in audio health `output_resolution`); audible character playback |
+| 6 | Microphone persistence | `arecord -l` device present; interaction provider `connected`, `capturing` true; voice activation fires |
+| 7 | Runtime termination | `sudo kill -9 <runtime pid>` → systemd restarts ≤ ~10s; black guard covers the gap; `lifecycle.last_exit.clean=false` |
+| 8 | SSH disconnection | Runtime continues; no hangup death |
+| 9 | Studio restart | Studio reconnects on return without runtime-side steps |
+| 10 | Wi-Fi interruption | Watchdog recovers: `netwatch.json` shows `recovering` → `connected`, `recoveries` incremented, escalation tier recorded |
+| 11 | Offline startup | Boot with AP down — local experience arms, dormant black, no degradation beyond `network OFFLINE` |
+| 12 | USB mic reconnection | Unplug/replug mid-run — `disconnected` then `reconnected` events; capture resumes without restart |
+| 13 | USB speaker reconnection | Unplug/replug mid-run — audio health `audio_output_missing` clears, playback routes to commissioned device |
+| 14 | Experience restoration | ONP armed at boot (readiness `experiences: ok`, `n armed`); no auto-play — stays dormant until activated |
+| 15 | Dormant display | Black surface only — no desktop, no cursor, no console text visible at any boot phase |
+| 16 | Manual intervention | Zero during normal startup — the count of operator touches per boot is the metric |
+
+**Commissioning commands (one-time, on the Pi):**
+
+```bash
+# compositor rotation — persists .display-os.json + labwc autostart
+bash scripts/display_commission.sh persist --rotation 90   # or 270
+
+# stable audio id — pick the USB speaker's plughw:CARD= id:
+aplay -l          # then Studio → Audio Lab → output device
+
+# stable mic id — pick the USB mic's plughw:CARD= id:
+arecord -l        # then Studio → Interaction → device
+
+# enable appliance supervision (runtime + black guard + netwatch)
+sudo bash deployment/raspberry-pi/appliance.sh enable
+```
+
+**Regression:** the full ONP experience must behave identically to
+pre-sprint behavior — seamless transitions, ducking, single volume
+writer, listening branch, farewell path.

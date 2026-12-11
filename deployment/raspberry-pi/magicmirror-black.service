@@ -1,0 +1,40 @@
+[Unit]
+Description=Magic Mirror independent black-display guard
+# Deliberately INDEPENDENT of magicmirror-runtime.service: this small
+# supervisor keeps a fallback black surface over the desktop whenever
+# the Runtime process is dead, so a crash/restart can't expose the
+# desktop through the mirror. It must not be Wanted/Required/BindsTo
+# the runtime unit.
+After=graphical.target display-manager.service
+Wants=display-manager.service
+StartLimitIntervalSec=300
+StartLimitBurst=20
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__REPO__
+Environment=MM_HOME=__MM_HOME__
+Environment=MM_BLACK_UNIT=magicmirror-runtime
+Environment=MM_BLACK_STALE_S=45
+Environment=MM_BLACK_POLL_S=2
+
+# --- graphical session environment ---------------------------------------
+Environment=DISPLAY=:0
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+
+ExecStart=/usr/bin/bash __REPO__/scripts/black_guard.sh
+
+# The guard itself is cheap to restart — never leave it down.
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+KillSignal=SIGTERM
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=magicmirror-black
+
+[Install]
+WantedBy=graphical.target

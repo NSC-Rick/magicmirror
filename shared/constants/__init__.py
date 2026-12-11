@@ -648,7 +648,32 @@ RENDERING_MODES = [
 APP_NAME = "Magic Mirror Studio"
 APP_SUBTITLE = "Interactive Character Platform"
 RUNTIME_NAME = "Magic Mirror Runtime"
-VERSION = "0.8.0"
+VERSION = "0.9.0"
+
+# ---------------------------------------------------------------------------
+# Appliance Mode & Operational Resilience (v0.9)
+# ---------------------------------------------------------------------------
+
+APPLIANCE_CONTRACT_VERSION = "1.0.0"
+APPLIANCE_MIN_RUNTIME_VERSION = "0.9.0"
+
+APPLIANCE_MODES = ["development", "appliance"]
+
+# Readiness component statuses.
+READINESS_STATUSES = ["ok", "degraded", "failed", "skipped"]
+
+# Network monitor states (mirrors nmcli STATE vocabulary).
+NETWORK_STATES = ["connected", "connected_site", "connecting",
+                  "disconnected", "asleep", "unknown"]
+
+# Lifecycle/network/readiness diagnostic event types appended to the
+# runtime journal + SHDE event stream.
+RESILIENCE_EVENTS = [
+    "runtime_boot", "runtime_exit", "runtime_heartbeat_stale",
+    "network_offline", "network_online",
+    "display_geometry_changed", "display_unavailable",
+    "readiness_changed",
+]
 
 
 # ---------------------------------------------------------------------------

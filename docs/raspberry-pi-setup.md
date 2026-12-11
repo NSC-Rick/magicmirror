@@ -144,6 +144,102 @@ journalctl -u magicmirror-runtime -f               # follow logs
 sudo systemctl disable magicmirror-runtime         # disable autostart
 ```
 
+### 6a. Appliance mode (v0.9+)
+
+`install.sh` installs a second unit, `magicmirror-black.service` — an
+independent black guard (`scripts/black_guard.sh`) that keeps the
+screen black even while the Runtime is stopped or mid-restart. It owns
+no playback surface, so it never races the media engine.
+
+```bash
+sudo bash deployment/raspberry-pi/appliance.sh enable   # appliance on
+sudo bash deployment/raspberry-pi/appliance.sh dev      # back to development
+sudo bash deployment/raspberry-pi/appliance.sh status   # units + readiness
+sudo bash deployment/raspberry-pi/appliance.sh logs     # follow both journals
+```
+
+- **appliance** — both units enabled: auto-start, auto-restart,
+  desktop exposure protection. No keyboard/mouse/SSH needed.
+- **development** — black guard stopped; desktop + manual runtime
+  runs available for commissioning.
+
+Appliance mode also enables `magicmirror-netwatch.service` — the
+OS-level Wi-Fi watchdog (`scripts/net_watchdog.sh`). NetworkManager
+autoconnect gets a grace window; then bounded escalation: profile
+reconnect (×3) → radio power-cycle (×2) → networking restart (rare).
+It never reboots and never touches credentials. Persistent state and
+recovery history live in `~/magicmirror-data/media/netwatch.json` and feed
+Runtime's `network` health card.
+
+The mode persists in `.appliance.json` and is reported by
+`GET /api/v1/system/lifecycle`. Runtime PID is locked via
+`.runtime.pid` — duplicate processes refuse to start.
+
+Runtime health surface for commissioning:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8080/api/v1/system/readiness   # component init report
+curl -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8080/api/v1/system/lifecycle   # boot journal, last exit
+curl -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8080/api/v1/network/status     # connectivity snapshot
+```
+
+### 6b. Commissioning persistence (v0.9)
+
+Commission once; every layer persists and restores:
+
+| Setting | File | Owned by |
+|---|---|---|
+| Compositor rotation/mode | `~/magicmirror-data/media/.display-os.json` | `scripts/display_commission.sh persist` + labwc autostart |
+| Media transforms (scale/crop/offsets) | `~/magicmirror-data/media/.display.json` | Runtime + Studio display page |
+| Mixer state + volumes | `~/magicmirror-data/media/.audio.json` | AudioEngine persist_cb |
+| Audio output device | config `audio.output_device` — stable `plughw:CARD=` id | Studio Audio Lab |
+| Mic device + sensitivity | `~/magicmirror-data/media/.interaction.json` | Studio Interaction page |
+| Speech config + rules | `~/magicmirror-data/media/.speech.json` | Studio Speech page |
+| Armed experiences | `~/magicmirror-data/media/.experiences.json` | Deploy API — re-armed at boot, never auto-played |
+| Network recovery state | `~/magicmirror-data/media/netwatch.json` | netwatch daemon |
+
+```bash
+# commission the compositor rotation (physical, once):
+bash scripts/display_commission.sh persist --rotation 90   # or 270
+bash scripts/display_commission.sh verify   # exit 0 = matches
+
+# consolidated diagnostics — one file for support:
+bash scripts/appliance_diag.sh              # → $MM_HOME/diag-<ts>.txt
+```
+
+### 6c. Exact deployment commands — commissioned Pi (v0.9 update)
+
+```bash
+cd ~/magicmirror
+git fetch --tags && git checkout <release-tag>
+runtime/venv/bin/pip install -r runtime/requirements.txt
+
+# units changed (ExecStartPre + netwatch) — reinstall + reload:
+sudo bash deployment/raspberry-pi/appliance.sh enable
+sudo systemctl restart magicmirror-runtime
+
+# verify the boot chain:
+bash scripts/display_commission.sh verify
+bash scripts/appliance_diag.sh
+```
+
+### 6d. Rollback
+
+```bash
+# units back to previous generation:
+sudo bash deployment/raspberry-pi/appliance.sh dev
+git checkout <previous-tag>
+runtime/venv/bin/pip install -r runtime/requirements.txt
+sudo bash deployment/raspberry-pi/appliance.sh enable
+
+# config backups from the last install run live in:
+#   ~/magicmirror-data/backups/install-<timestamp>/
+# restore individually as needed (settings are never auto-overwritten)
+```
+
 ## 7. Maintenance mode & remote preview
 
 - Studio → device page → **Maintenance**: releases the fullscreen surface
@@ -201,6 +297,11 @@ at startup and regenerated automatically — no manual cleanup needed.
 | Screenshot fails on Wayland | `which grim`; the runtime discovers `WAYLAND_DISPLAY` from the socket even when launched via SSH |
 | Cropping looks wrong | Device → Display page: verify scaling mode + offsets vs detected 600×1024 |
 | Partial uploads playable | can't happen — uploads are checksummed + atomically renamed |
+| Orientation back to landscape after boot | `bash scripts/display_commission.sh status` — commissioned vs actual; re-run `persist --rotation 90`; check `~/.config/labwc/autostart` has the `# magicmirror-display` line |
+| Audio silent after boot | audio health card `output_resolution` — `resolved: null` means the commissioned card never enumerated; `aplay -l` to confirm the USB speaker, pick its `plughw:CARD=` id |
+| Mic dead after boot | interaction health `last_error` "not enumerated" = USB enumeration lost; `arecord -l`; commission the `plughw:CARD=` id, never bare `hw:N` |
+| Wi-Fi down forever | `cat ~/magicmirror-data/media/netwatch.json` — watchdog state/escalations; `journalctl -u magicmirror-netwatch`; verify the profile still exists via `nmcli connection show` |
+| Desktop flashed at boot | `journalctl -u magicmirror-black` — the guard polls unit state + heartbeat; a gap means the runtime unit failed early, check StartLimitBurst |
 
 ## 10. Hardware validation checklist (do on real hardware)
 

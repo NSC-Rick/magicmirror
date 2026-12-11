@@ -997,3 +997,58 @@ def api_package_import_confirm():
                            f"import failed, nothing written: {e}")), 500
 
 
+# =============================================================================
+# Production Reports — storyboard, script & technical cue sheet (v0.9)
+# =============================================================================
+
+@bp.route("/<exp_id>/report")
+def report_page(exp_id):
+    """Printable production report preview. Query params:
+    type=storyboard|script|cuesheet  which=draft|published|auto
+    paper=letter|a4  layout=standard|annotated|compact"""
+    from shared.production_report import LAYOUTS, PAPERS, REPORT_TYPES
+    from ..services.reports import report_for
+    exp = db.session.get(Experience, exp_id)
+    if not exp or (exp.kind or "sequence") != "directed":
+        return render_template("placeholder.html", title="Not found",
+                               description="Directed experience not found.",
+                               planned=[]), 404
+    rtype = request.args.get("type", "storyboard")
+    if rtype not in REPORT_TYPES:
+        rtype = "storyboard"
+    which = request.args.get("which", "auto")
+    if which not in ("auto", "draft", "published"):
+        which = "auto"
+    paper = request.args.get("paper", "letter")
+    if paper not in PAPERS:
+        paper = "letter"
+    layout = request.args.get("layout", "annotated")
+    if layout not in LAYOUTS:
+        layout = "annotated"
+    report = report_for(exp, which)
+    return render_template(
+        "report.html", report=report, rtype=rtype, which=which,
+        paper=paper, layout=layout, paper_label=PAPERS[paper],
+        report_types=REPORT_TYPES, _MISSING="not recorded")
+
+
+@bp.route("/api/<exp_id>/report")
+def api_report(exp_id):
+    """The production report model as JSON — same data the printable
+    views render."""
+    from ..services.reports import report_for
+    exp = db.session.get(Experience, exp_id)
+    if not exp or (exp.kind or "sequence") != "directed":
+        return jsonify(err(C.ERR_NOT_FOUND,
+                           "directed experience not found")), 404
+    which = request.args.get("which", "auto")
+    if which not in ("auto", "draft", "published"):
+        which = "auto"
+    report = report_for(exp, which)
+    # strip non-serializable helper keys
+    for s in report["scenes"]:
+        for r in s["cues"]:
+            r.pop("_params", None)
+    return jsonify(ok({"report": report}))
+
+

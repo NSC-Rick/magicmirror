@@ -1040,4 +1040,30 @@ def create_api(runtime):
         runtime.request_restart()
         return respond({"restarting": True}, 202)
 
+    # -- operational resilience (v0.9) -------------------------------------------
+
+    @bp.route("/system/readiness", methods=["GET"])
+    def system_readiness():
+        """Ordered component-init report + the ready gate: critical
+        components must be ok/degraded; optional failures never block."""
+        return respond(runtime.readiness_report())
+
+    @bp.route("/system/lifecycle", methods=["GET"])
+    def system_lifecycle():
+        """Boot journal: uptime, restart count, last termination
+        reason, heartbeat freshness, bounded history."""
+        return respond({"lifecycle": runtime.lifecycle.status(),
+                        "appliance": runtime.readiness_report()
+                                     .get("appliance")})
+
+    @bp.route("/network/status", methods=["GET"])
+    def network_status():
+        """NetworkManager connectivity: state, IP, wifi signal, outage
+        tracking — observational only (NM owns reconnection)."""
+        if runtime.network is None:
+            return respond({"network": {"available": False,
+                                        "connected": None,
+                                        "state": "disabled"}})
+        return respond({"network": runtime.network.summary()})
+
     return bp

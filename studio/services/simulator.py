@@ -482,6 +482,57 @@ class SimulatedRuntime:
         return ok({"events": self.speech.journal(limit),
                    "simulated": True})
 
+    # -- operational resilience (v0.9) ------------------------------------------
+
+    def system_readiness(self):
+        return ok({
+            "ready": True, "failed": [], "degraded": ["microphone"],
+            "components": [
+                {"component": c, "status": "ok",
+                 "critical": True, "detail": ""}
+                for c in ("state_machine", "media_engine",
+                          "asset_store", "sequence_engine",
+                          "animation_engine", "audio_engine",
+                          "interaction_engine", "experience_director",
+                          "http_api")] + [
+                {"component": "esp32_coprocessor", "status": "ok",
+                 "critical": False, "detail": "simulated"},
+                {"component": "speech_engine", "status": "degraded",
+                 "critical": False,
+                 "detail": "provider=simulated"},
+                {"component": "microphone", "status": "degraded",
+                 "critical": False, "detail": "provider=simulated"},
+                {"component": "health_engine", "status": "ok",
+                 "critical": False, "detail": ""},
+                {"component": "appliance_mode", "status": "ok",
+                 "critical": False, "detail": "development"}],
+            "appliance": {"mode": "development",
+                          "updated_by": "simulated"},
+            "simulated": True})
+
+    def system_lifecycle(self):
+        return ok({"lifecycle": {
+                        "version": C.VERSION,
+                        "uptime_s": round(time.time() -
+                                          self.started_at, 1),
+                        "restarts": 0,
+                        "last_termination": {"reason": "first boot"},
+                        "heartbeat_age_s": 0.0,
+                        "history": []},
+                   "appliance": {"mode": "development"},
+                   "simulated": True})
+
+    def network_status(self):
+        return ok({"network": {
+                        "available": True, "connected": True,
+                        "state": "connected", "kind": "wifi",
+                        "device": "wlan0", "ip": "192.168.0.42",
+                        "ssid": "simulated", "signal_dbm": 74,
+                        "offline_s": None, "drops": 0,
+                        "transitions": 0, "history": [],
+                        "simulated": True},
+                   "simulated": True})
+
     def _health_refresh(self):
         """Collect at most every 2s — sim cadence, deterministic."""
         if time.time() - self._last_health_collect >= 2:

@@ -346,6 +346,7 @@ class ArecordMicProvider(AudioInputProvider):
         self._connected = False
         self._last_error = None
         self._reopen_at = 0.0
+        self._resolved_device = None
         self._stop = threading.Event()
         self._mgr = None
 
@@ -411,8 +412,24 @@ class ArecordMicProvider(AudioInputProvider):
                     continue
             time.sleep(0.2)
 
+    def _resolve_device(self):
+        """Resolve the commissioned spec to this boot's ALSA id.
+
+        Stable plughw:CARD= specs pass through; transient numeric
+        hw:N specs resolve through the card name so a different USB
+        enumeration order can never silently capture from the wrong
+        device. An absent device yields None → the supervisor waits."""
+        from ..hw_ids import resolve_capture
+        rid, info = resolve_capture(self.device)
+        if rid is None:
+            self._last_error = (f"mic {self.device!r} not enumerated "
+                                f"({info.get('reason')})")
+        return rid
+
     def _spawn(self):
-        dev = self.device or "default"
+        dev = self._resolve_device()
+        if not dev:
+            return False
         args = ["arecord", "-q", "-D", dev, "-f", "S16_LE",
                 "-r", str(self.sample_rate), "-c", str(self.channels),
                 "-t", "raw"]
@@ -423,6 +440,8 @@ class ArecordMicProvider(AudioInputProvider):
             self._last_error = str(e)
             self._proc = None
             return False
+        if dev != self.device:
+            self._resolved_device = dev
         self._reader = threading.Thread(
             target=self._read, args=(self._proc,), daemon=True,
             name="interaction-mic-read")
@@ -478,5 +497,6 @@ class ArecordMicProvider(AudioInputProvider):
             "frame_age_s": (round(time.time() - self._last_capture, 1)
                             if self._last_capture else None),
             "devices": self.devices(),
+            "resolved_device": getattr(self, "_resolved_device", None),
             "last_error": self._last_error})
         return st

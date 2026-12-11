@@ -1,0 +1,206 @@
+# Operational Resilience & Appliance Mode — shared contract, v0.9.0
+# APPLIANCE_MIN_RUNTIME_VERSION = "0.9.0" (shared/constants/__init__.py)
+contract: appliance
+version: "1.0.0"
+runtime_min: "0.9.0"
+
+# Runtime lifecycle journal — <media_dir>/.lifecycle.json +
+# .runtime-heartbeat (mtime = liveness). Written by runtime/lifecycle.py.
+lifecycle:
+  journal_file: .lifecycle.json
+  heartbeat_file: .runtime-heartbeat
+  pid_lock_file: .runtime.pid        # single-instance enforcement
+  captures:
+    - boot_id                        # uuid per process start
+    - started_at / started_ts        # ISO + epoch of this boot
+    - pid / ppid / version
+    - boot_count                     # cumulative Runtime starts
+    - last_exit                      # {at, signal, clean} of previous run
+    - history                        # bounded list of prior boots
+  termination_detection:
+    clean: exit marker written by atexit / SIGTERM/SIGINT handlers
+    crash: stale journal without exit marker (next boot reports
+      last_exit.clean = false — termination while unsupervised)
+  heartbeat: mtime refreshed every ~15s while the event loop runs;
+    staleness >60s (or dead PID) = zombie/hung detection
+
+# Component readiness — runtime/readiness.py; ordered init record.
+readiness:
+  statuses: [ok, degraded, failed, skipped]
+  components:                        # in init order
+    display: critical                # geometry probe + black surface
+    media: critical                  # playback engine
+    audio: degraded_ok               # optional — failure degrades
+    assets: critical                 # asset index
+    director: critical               # Experience Director
+    devices: degraded_ok             # ESP32 / coprocessor — optional hw
+    interaction: degraded_ok         # mic / GIE
+    speech: degraded_ok              # voice activation — optional
+    health: critical                 # SHDE
+    api: critical                    # REST surface
+  ready_gate: ready = all critical components ok|degraded
+  semantics: an absent ESP32, sensor or model must NEVER block
+    readiness — it records degraded/skipped instead
+
+# Network monitor — runtime/network.py; observational only.
+network:
+  manager: NetworkManager            # nmcli polling; NM owns reconnect —
+                                     # no competing reconnection loops
+  states: [connected, connected_site, connecting, disconnected,
+           asleep, unknown]
+  connected_semantics:
+    true:  link observed up (state or device IP)
+    false: observable AND nothing connected
+    null:  unobservable — nmcli absent/failed (NEVER a false offline)
+  tracks: [state, device, kind, ip, ssid, signal_dbm, lost_at,
+           restored_at, offline_duration_s, last_offline_s, drops,
+           transitions, history]
+
+# systemd supervision — deployment/raspberry-pi/
+systemd:
+  units:
+    magicmirror-runtime.service:     # hardened primary unit
+      After: graphical.target display-manager.service
+      Wants: network-online.target   # wants, not requires — offline boot OK
+      Environment: DISPLAY / WAYLAND_DISPLAY / XDG_RUNTIME_DIR
+      ExecStartPre: scripts/display_commission.sh apply   # tolerant (-)
+      ExecStart: <repo>/runtime/venv/bin/python -m runtime.main
+      Restart: always                # RestartSec=5 — any death restarts
+      StartLimit: 5-in-300s burst → crash-loop give-up (systemd native)
+      TimeoutStopSec / KillSignal: SIGTERM graceful shutdown first
+      SyslogIdentifier: magicmirror-runtime → journald
+    magicmirror-black.service:       # independent black guard
+      role: black fullscreen surface that SURVIVES runtime death —
+            a second process, so runtime termination cannot expose
+            the desktop during the ~5s restart window
+      implementation: scripts/black_guard.sh — watches the runtime
+        unit state + heartbeat; raises a black surface when the
+        runtime is dead/hung, lowers it when healthy; suspend file
+        /tmp/mm-black-suspend for maintenance
+      escape: systemctl stop magicmirror-black (maintenance path)
+    magicmirror-netwatch.service:    # OS-level Wi-Fi recovery (§7)
+      role: bounded, escalating reconnection INDEPENDENT of runtime —
+            NM autoconnect gets the grace window first
+      implementation: scripts/net_watchdog.sh daemon loop:
+        grace 60s → tier1 `nmcli connection/device up` (max 3,
+        cooldown 90s) → tier2 radio power-cycle (max 2, cooldown
+        300s) → tier3 wifi-device reset (disconnect + managed
+        no/yes, ≥30min gap); all actions scoped to the wifi
+        device/radio — ethernet and local experiences untouched;
+        resets on recovery; NEVER reboots, NEVER loops aggressively
+      state_file: $MM_HOME/media/netwatch.json — persistent across
+        reboots: state, offline_since, attempts, last_action,
+        last_ip/ssid, last_connected_at, recoveries, escalations,
+        transition history. Runtime's network health provider
+        surfaces it read-only; watchdog never touches credentials
+      profile_selection: first autoconnect 802-11-wireless profile —
+        portable across commissioned networks, no SSID hardcoded
+  guarantees:
+    - single instance: one systemd unit + runtime .runtime.pid lock
+    - no SSH/TTY dependency: Type=simple, standard journal
+    - no network requirement to start
+
+# Appliance control — deployment/raspberry-pi/appliance.sh
+appliance:
+  state_file: $MM_HOME/.appliance.json
+  modes: [development, appliance]
+  commands: [enable, disable, dev, status, logs, diag, restart,
+             reset-failed]
+  enable: enable+start magicmirror-runtime AND magicmirror-black AND
+    magicmirror-netwatch, persist mode, autologin stays graphical —
+    no operator steps
+  dev|disable: stop black guard + netwatch, keep runtime unit
+    manageable
+  status: units + lifecycle + readiness + netwatch snapshot
+  diag: consolidated export via scripts/appliance_diag.sh —
+    units, lifecycle, heartbeat, readiness/lifecycle/network API,
+    .display-os.json + .display.json, aplay -l / arecord -l /
+    pactl sinks, nmcli state, netwatch.json, experiences, health.db
+    recent faults, bounded journals — one file under $MM_HOME/diag-*.txt
+
+# New REST endpoints (all under the existing /api/v1 bearer auth)
+api:
+  - GET /system/readiness      # ordered component report + ready flag
+  - GET /system/lifecycle      # boot journal + appliance block
+  - GET /network/status        # connectivity snapshot (observational)
+
+# Stable hardware identification — runtime/hw_ids.py (§5/§6)
+hardware_ids:
+  rationale: ALSA card NUMBERS reorder with USB enumeration timing;
+    card NAMES are stable. Commissioned specs must be CARD= forms;
+    numeric hw:N configs are auto-resolved through the card name at
+    open so a different boot order can never silently hit the wrong
+    device.
+  spec_forms: [plughw:CARD=<name>,DEV=<d>, hw:CARD=<name>, CARD=<name>,
+               hw:<n> / plughw:<n> (transient — resolved to CARD= form),
+               default, other (verbatim passthrough)]
+  playback: aplay -l  → {card, device, card_name, id, hw_id}
+  capture:  arecord -l → same shape
+  wait_for_device: bounded USB-enumeration grace (poll ~1s, default
+    10s audio / supervisor-backoff mic) — returns resolved id or
+    timed_out, never raises
+
+# Compositor display commissioning — runtime/display_commission.py +
+# scripts/display_commission.sh (§4)
+display_commission:
+  authoritative_file: $MM_HOME/media/.display-os.json
+    {output, transform, rotation_degrees, native_width, native_height}
+  layered_separation:
+    .display-os.json: compositor state (wlr-randr/xrandr transform,
+      mode, output) — owned by OS layer + commissioning script
+    .display.json: runtime media transforms (scaling_mode,
+      scale_percent, offsets) — owned by Runtime/Studio, applied
+      inside MediaEngine — NEVER writes to the compositor
+  boot_flow: ExecStartPre apply → Runtime commission() verifies
+    (probe vs intended) → bounded single restore attempt → re-probe →
+    report kept on runtime.display_os → readiness "display" +
+    display health provider intended-vs-actual detail
+  persistence: display_commission.sh persist ALSO registers a managed
+    wlr-randr line (# magicmirror-display) in ~/.config/labwc/autostart
+    so OS reboots restore rotation before Runtime launches
+  never: overwrite commissioned settings with defaults; double-rotate
+    or double-scale (compositor vs media transforms stay separate)
+
+# Audio commissioning — create_audio_engine resolves output_device via
+# hw_ids stable-id + device_wait_s grace (§5)
+audio:
+  persistence: mixer state in $MM_HOME/media/.audio.json (unchanged);
+    output_device spec resolved to stable plughw:CARD= id at boot;
+    absent device → 'default' fallback + audio_output_missing SHDE
+    event — silence degrades gracefully, never crashes
+  single_volume_writer: unchanged — engine remains the only writer;
+    commissioning adds no competing volume control
+
+# Persistent experience readiness (§8)
+experience_restore:
+  armed_at_boot: $MM_HOME/media/.experiences.json — every published
+    definition re-deploys (arms) through director.deploy() at startup
+  never: auto-PLAY an experience on restart — dormant black state is
+    the boot resting state; activation requires the configured trigger
+  readiness_component: "experiences" — count armed + missing-asset
+    detection (scene cue asset_ids vs asset index), degraded not failed
+
+# Health providers registered in create_health_engine (v0.9)
+health_providers:
+  runtime_lifecycle: uptime, boot count, last exit, heartbeat, pid lock,
+    readiness gate, appliance mode
+  network: connection state/IP/signal/offline duration; OFFLINE fault
+    on observable loss, UNKNOWN when nmcli absent; drop/restore events;
+    watchdog state (netwatch.json) surfaced in detail
+  display: geometry probe drift vs configured orientation — re-probe
+    recovery, unavailable-display degraded state; commissioned-vs-actual
+    mismatch warnings + display_commission_mismatch event
+  audio: backend/simulated, commissioned output resolution, mixer
+    persistence, active players; audio_output_missing event on
+    unresolved commissioned device
+events:                            # appended to the diag journal
+  - runtime_boot
+  - runtime_exit
+  - runtime_heartbeat_stale
+  - network_offline
+  - network_online
+  - display_geometry_changed
+  - display_unavailable
+  - display_commission_mismatch
+  - audio_output_missing
+  - readiness_changed

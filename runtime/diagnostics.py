@@ -247,6 +247,7 @@ def probe_display(display_env=None):
         "native_width": None, "native_height": None,
         "rotation_degrees": None,
         "transform": None,
+        "scale": None,              # compositor output scale (wlroots)
         "refresh_hz": None,
         "orientation": None,        # landscape|portrait from effective aspect
         "output": None,
@@ -271,6 +272,7 @@ def probe_display(display_env=None):
                             native_height=out.get("native_height"),
                             rotation_degrees=out.get("rotation_degrees"),
                             transform=out.get("transform"),
+                            scale=out.get("scale"),
                             refresh_hz=out.get("refresh_hz"),
                             source="wlr-randr")
                         break

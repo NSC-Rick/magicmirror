@@ -1,0 +1,65 @@
+# Production Reports — Studio-side contract, v0.9.0
+# Printable creative + technical reports from the experience definition.
+# Studio-owned; Runtime is never touched (spec: generation must not
+# modify the experience or interrupt Runtime operation).
+contract: production_reports
+version: "1.0.0"
+runtime_min: "0.0.0"                 # no runtime dependency
+
+report_types:
+  storyboard:                        # Creative Storyboard
+    panels_per_scene: scene #, name, stage, representative video frame,
+      description, synopsis/intent, character/location, spoken
+      dialogue, est. duration, guest interaction, transitions/timeout,
+      lighting+sound direction, ruled annotation lines
+    thumbnail: first resolvable media cue asset; browser-side
+      <video>+canvas frame grab at scene.thumb_ts (default ~30% in);
+      category/clip refs and deployed-only assets show an explicit
+      placeholder — media is never transferred for a report
+  script:                            # Script & Dialogue
+    continuous production script; dialogue vs stage direction
+    distinguished typographically; missing script text renders an
+    explicit "not recorded" marker — dialogue is NEVER invented
+  cuesheet:                          # Technical Cue Sheet
+    per-scene table: cue id, action, trigger, asset name+version,
+    duration, bus/zone/effect detail, required, on-failure, plus
+    transition/timeout rows and a missing-asset warning banner
+  flow:                              # Experience Flow (embedded in all)
+    SVG diagram — entry, sequential/event/conditional/cue/branch/
+    random/timeout edges, terminal COMPLETED/ABORTED nodes; BFS-
+    layered, loop-safe, unreachable scenes placed after the span
+
+creative_metadata:                   # optional scene keys — all
+  scene:                             # backward compatible, pass through
+    - synopsis                       # draft defn → publish → package
+    - intent                         # export/import untouched
+    - dialogue                       # script text / transcript
+    - character
+    - location
+    - production_notes
+    - thumb_ts                       # storyboard frame seconds offset
+  cue_params:
+    - line                           # spoken line (voice.*/dialogue media)
+    - alt_lines                      # alternate takes
+    - prompt                         # guest prompt (interaction.await)
+    - expects                        # expected responses
+    - fallback_line                  # timeout/fallback dialogue
+
+print:
+  papers: [letter, a4]               # @page size switch
+  layouts: [annotated, standard, compact]
+  ink_friendly: white bg, grayscale, hairline rules
+  panel_integrity: break-inside: avoid keeps panels whole across pages
+  footer: fixed — name · status v · generated date; page numbers via
+    browser print header/footer + @page margin boxes where supported
+  pdf: browser Print → Save as PDF (no server-side PDF dep)
+
+studio_routes:
+  - GET /experiences/<id>/report?type=&which=&paper=&layout=
+                                               # printable preview
+  - GET /experiences/api/<id>/report?which=    # JSON model
+
+which_resolution:
+  auto: published definition when present, else draft
+  draft: the editable draft (may be invalid — report shows it anyway)
+  published: the versioned deployed definition

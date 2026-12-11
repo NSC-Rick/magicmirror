@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{{ report.meta.name }} — {{ {'storyboard':'Creative Storyboard','script':'Script & Dialogue','cuesheet':'Technical Cue Sheet'}[rtype] }}</title>
+<style>
+/* ===================== print-first stylesheet ===================== */
+*{box-sizing:border-box}
+body{font-family:Georgia,'Times New Roman',serif;color:#111;background:#fff;
+     margin:0;padding:0}
+.mono{font-family:Consolas,'Courier New',monospace}
+.dim{color:#555}
+.small{font-size:8.5pt}
+
+/* ---------- on-screen toolbar (never prints) ---------- */
+.rpt-bar{position:sticky;top:0;z-index:50;display:flex;gap:10px;flex-wrap:wrap;
+  align-items:center;padding:8px 16px;background:#1a1d23;color:#dde;
+  font-family:system-ui,sans-serif;font-size:10pt}
+.rpt-bar a,.rpt-bar button{color:#8be;background:none;border:1px solid #456;
+  border-radius:4px;padding:4px 10px;cursor:pointer;text-decoration:none;
+  font-size:9pt}
+.rpt-bar a:hover,.rpt-bar button:hover{border-color:#8be}
+.rpt-bar select{background:#22262e;color:#dde;border:1px solid #456;
+  border-radius:4px;padding:3px 6px}
+.rpt-bar .spacer{flex:1}
+.rpt-bar .on{border-color:#8be;background:#223}
+
+/* ---------- page furniture ---------- */
+.rpt{width:100%;max-width:8.5in;margin:0 auto;padding:14mm 0 20mm}
+.rpt-footer{display:none}
+@media print{
+  .rpt-bar{display:none !important}
+  .rpt{padding:0;max-width:none}
+  .rpt-footer{display:flex;position:fixed;bottom:0;left:0;right:0;
+    font-family:system-ui,sans-serif;font-size:7.5pt;color:#444;
+    justify-content:space-between;border-top:.5pt solid #999;
+    padding-top:2mm;margin:0 14mm}
+  .page-break{page-break-before:always}
+}
+@page{size:{{ 'letter' if paper=='letter' else 'A4' }} portrait;
+      margin:16mm 14mm 18mm}
+@page{@bottom-right{content:"Page " counter(page) " / " counter(pages);
+  font-family:system-ui;font-size:7.5pt;color:#666}}
+
+/* ---------- cover ---------- */
+.cover h1{font-size:20pt;margin:0 0 2mm}
+.cover .sub{font-size:10.5pt;color:#333}
+.badges{margin:3mm 0 5mm}
+.badge{display:inline-block;border:.75pt solid #666;border-radius:3mm;
+  padding:.5mm 3mm;font-size:8pt;font-family:system-ui;margin-right:2mm;
+  text-transform:uppercase;letter-spacing:.5px}
+.badge.pub{border-color:#2a7}
+.badge.draft{border-color:#a60}
+table.meta{border-collapse:collapse;font-size:9.5pt;margin:2mm 0 6mm}
+table.meta td{border:.5pt solid #bbb;padding:1mm 3mm}
+table.meta td.k{background:#f2f2f2;font-family:system-ui;font-size:8pt;
+  text-transform:uppercase;color:#444}
+
+/* ---------- flow diagram ---------- */
+.flow{margin:4mm 0}
+.flow h2,h2.sec{font-size:13pt;border-bottom:1pt solid #333;
+  padding-bottom:1mm;margin:0 0 4mm}
+.flow svg{max-width:100%;height:auto}
+.fnode{fill:#fff;stroke:#333;stroke-width:1}
+.fnode.term{fill:#eee;stroke-dasharray:3 2}
+.fnode.entry{stroke-width:2}
+.fedge{stroke:#555;stroke-width:1;fill:none;marker-end:url(#arr)}
+.fedge.timeout{stroke-dasharray:5 3}
+.fedge.branch{stroke-dasharray:2 2}
+.flabel{font-family:system-ui;font-size:7pt;fill:#333}
+.ntext{font-family:system-ui;font-size:9pt;font-weight:700}
+.nsub{font-family:system-ui;font-size:7pt;fill:#555}
+
+/* ---------- storyboard ---------- */
+.sb-grid{display:grid;grid-template-columns:1fr;gap:6mm}
+.sb-grid.compact{grid-template-columns:1fr 1fr;gap:4mm}
+.panel{border:.75pt solid #444;padding:3mm;page-break-inside:avoid;
+  break-inside:avoid}
+.panel .ph{display:flex;justify-content:space-between;align-items:baseline;
+  margin-bottom:2mm}
+.panel .ph .n{font-size:12pt;font-weight:700}
+.panel .ph .st{font-family:system-ui;font-size:7.5pt;text-transform:uppercase;
+  color:#555}
+.thumb{position:relative;border:.75pt solid #333;background:#f4f4f4;
+  aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;
+  overflow:hidden;margin-bottom:2mm}
+.thumb canvas,.thumb img{width:100%;height:100%;object-fit:cover}
+.thumb .ph-txt{font-family:system-ui;font-size:8pt;color:#666;
+  text-align:center;padding:2mm}
+.thumb .ts{position:absolute;bottom:1mm;right:2mm;background:rgba(0,0,0,.55);
+  color:#fff;font-family:system-ui;font-size:6.5pt;padding:.3mm 1.5mm;
+  border-radius:2mm}
+.kv{display:flex;font-size:9pt;margin:.8mm 0}
+.kv .k{min-width:26mm;font-family:system-ui;font-size:7.5pt;
+  text-transform:uppercase;color:#555;padding-top:.4mm}
+.kv .v{flex:1}
+.dlg{font-style:italic}
+.miss{color:#a33;font-style:italic}
+.rules{margin-top:2mm}
+.rules div{border-bottom:.5pt solid #bbb;height:5.5mm}
+.panel.compact .rules div{height:4mm}
+.pick{display:none;margin-top:1.5mm;font-family:system-ui;font-size:7.5pt}
+@media screen{.pick{display:flex;gap:6px;align-items:center}}
+.pick input{flex:1}
+.pick button{font-size:7.5pt;padding:1px 7px;border:.5pt solid #888;
+  border-radius:3px;background:#f6f6f6;cursor:pointer}
+
+/* ---------- script ---------- */
+.script{font-size:10.5pt;line-height:1.55}
+.script .sc{margin:6mm 0;page-break-inside:avoid}
+.script .sc h3{font-size:12pt;margin:0 0 1mm}
+.script .sc .loc{font-family:system-ui;font-size:8pt;color:#555}
+.direction{font-style:italic;color:#333;margin:1.5mm 0;padding-left:6mm}
+.speech{margin:2mm 0 2mm 14mm}
+.speech .who{font-family:system-ui;font-size:8.5pt;font-weight:700;
+  text-transform:uppercase}
+.speech .miss{margin-left:4mm}
+.listen,.branch{font-family:system-ui;font-size:9pt;border-left:2pt solid #555;
+  padding:1mm 3mm;margin:2mm 0;background:#f7f7f7}
+.alt{margin-left:18mm;font-size:9.5pt;color:#333;font-style:italic}
+.alt::before{content:"alt — ";font-variant:small-caps;color:#666}
+
+/* ---------- cue sheet ---------- */
+.cues h3.sc{font-size:11.5pt;margin:6mm 0 1.5mm}
+.cues .schead{display:flex;justify-content:space-between;align-items:baseline}
+table.cuesheet{width:100%;border-collapse:collapse;font-family:system-ui;
+  font-size:8pt}
+table.cuesheet th{background:#e8e8e8;border:.5pt solid #888;padding:1mm 1.5mm;
+  text-align:left;font-size:7.5pt;text-transform:uppercase}
+table.cuesheet td{border:.5pt solid #aaa;padding:1mm 1.5mm;
+  vertical-align:top}
+table.cuesheet tr{page-break-inside:avoid}
+.warn{border:.75pt solid #a33;background:#fdf4f4;padding:2mm 3mm;
+  margin:2mm 0;font-size:9pt}
+.warn::before{content:"⚠ ";color:#a33}
+.req{font-weight:700}
+</style>
+</head>
+<body>
+{% set m = report.meta %}
+<div class="rpt-bar no-print">
+  <strong>Production Reports</strong>
+  {% for t in report_types %}
+  <a class="{{ 'on' if t==rtype }}" href="?type={{ t }}&which={{ which }}&paper={{ paper }}&layout={{ layout }}">
+    {{ {'storyboard':'Storyboard','script':'Script','cuesheet':'Cue Sheet'}[t] }}</a>
+  {% endfor %}
+  <span class="spacer"></span>
+  <label>source <select onchange="location.href='?type={{ rtype }}&which='+this.value+'&paper={{ paper }}&layout={{ layout }}'">
+    <option value="auto" {{ 'selected' if which=='auto' }}>auto (published if any)</option>
+    <option value="draft" {{ 'selected' if which=='draft' }}>draft</option>
+    <option value="published" {{ 'selected' if which=='published' }}>published</option>
+  </select></label>
+  <label>paper <select onchange="location.href='?type={{ rtype }}&which={{ which }}&paper='+this.value+'&layout={{ layout }}'">
+    <option value="letter" {{ 'selected' if paper=='letter' }}>US Letter</option>
+    <option value="a4" {{ 'selected' if paper=='a4' }}>A4</option>
+  </select></label>
+  <label>layout <select onchange="location.href='?type={{ rtype }}&which={{ which }}&paper={{ paper }}&layout='+this.value">
+    <option value="annotated" {{ 'selected' if layout=='annotated' }}>annotation</option>
+    <option value="standard" {{ 'selected' if layout=='standard' }}>standard</option>
+    <option value="compact" {{ 'selected' if layout=='compact' }}>compact</option>
+  </select></label>
+  <button onclick="window.print()">Print / Save PDF</button>
+  <a href="/experiences/{{ m.id }}">← Designer</a>
+</div>
+
+<div class="rpt">
+  <!-- ======================= cover ======================= -->
+  <div class="cover">
+    <h1>{{ m.name }}</h1>
+    <div class="sub">{{ {'storyboard':'Creative Storyboard','script':'Script & Dialogue','cuesheet':'Technical Cue Sheet'}[rtype] }}</div>
+    <div class="badges">
+      <span class="badge {{ 'pub' if m.status=='published' else 'draft' }}">
+        {{ m.status }}{{ ' v%d'|format(m.version) if m.status=='published' }}</span>
+      <span class="badge">source: {{ m.which }}</span>
+      <span class="badge">{{ paper_label }}</span>
+      {% if m.character %}<span class="badge">{{ m.character.name }}</span>{% endif %}
+    </div>
+    <table class="meta">
+      <tr><td class="k">Generated</td><td class="mono">{{ m.generated_at[:19] }} UTC</td>
+          <td class="k">Scenes</td><td>{{ report.counts.scenes }}</td>
+          <td class="k">Cues</td><td>{{ report.counts.cues }}</td></tr>
+      <tr><td class="k">Activation</td>
+          <td colspan="3" class="mono small">
+            {% set a = report.activation %}
+            {% if a.trigger %}trigger {{ a.trigger }}{% endif %}
+            {% if a.cooldown_s %} · cooldown {{ a.cooldown_s }}s{% endif %}
+            {% if not a %}—{% endif %}</td>
+          <td class="k">Missing assets</td><td>{{ report.counts.missing_assets }}</td></tr>
+    </table>
+    {% if m.description %}<p class="dim">{{ m.description }}</p>{% endif %}
+    {% for w in report.warnings %}<div class="warn">{{ w }}</div>{% endfor %}
+  </div>
+
+  <!-- =================== flow overview =================== -->
+  <div class="flow page-break">
+    <h2>Experience Flow</h2>
+    {% set fl = report.flow %}
+    <svg width="{{ fl.width }}" height="{{ fl.height }}"
+         viewBox="0 0 {{ fl.width }} {{ fl.height }}">
+      <defs><marker id="arr" markerWidth="7" markerHeight="7" refX="6" refY="3.5"
+        orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#555"/></marker></defs>
+      {% for e in fl.edges %}
+      <line class="fedge {{ e.kind }}" x1="{{ e.x1 }}" y1="{{ e.y1 }}"
+            x2="{{ e.x2 }}" y2="{{ e.y2 }}"/>
+      {% if e.label %}<text class="flabel" x="{{ (e.lx)|round(1) }}"
+        y="{{ (e.ly - 3)|round(1) }}" text-anchor="middle">{{ e.label }}</text>{% endif %}
+      {% endfor %}
+      {% for n in fl.nodes %}
+      <g>
+        <rect class="fnode {{ 'term' if n.kind=='terminal' else '' }} {{ 'entry' if n.kind=='entry' else '' }}"
+              x="{{ n.x }}" y="{{ n.y }}" width="{{ n.w }}" height="{{ n.h }}" rx="4"/>
+        <text class="ntext" x="{{ n.x + 6 }}" y="{{ n.y + 16 }}">
+          {% if n.num %}{{ n.num }}. {% endif %}{{ n.label }}</text>
+        {% if n.stage %}<text class="nsub" x="{{ n.x + 6 }}" y="{{ n.y + 30 }}">{{ n.stage }}</text>{% endif %}
+      </g>
+      {% endfor %}
+    </svg>
+  </div>
+
+  <!-- =================== report body =================== -->
+  {% if rtype == 'storyboard' %}
+  <div class="page-break">
+    <h2 class="sec">Storyboard</h2>
+    <div class="sb-grid {{ 'compact' if layout=='compact' }}">
+      {% for s in report.scenes %}
+      <div class="panel {{ 'compact' if layout=='compact' }}">
+        <div class="ph"><span class="n">{{ s.num }}. {{ s.name }}</span>
+          <span class="st">{{ s.stage }}{% if s.est_duration_s %} · ~{{ '%.0f'|format(s.est_duration_s) }}s
+            {%- if s.duration_indeterminate %}+{% endif %}{% endif %}</span></div>
+        <div class="thumb" data-scene="{{ s.id }}">
+          {% if s.thumb and s.thumb.kind in ('video','image') and s.thumb.url %}
+            {% if s.thumb.kind == 'video' %}
+            <div class="ph-txt">loading frame…</div>
+            <span class="ts">{{ s.thumb.ts }}s · {{ s.thumb.name }}</span>
+            {% else %}
+            <img src="{{ s.thumb.url }}" alt="{{ s.thumb.name }}">
+            {% endif %}
+          {% elif s.thumb %}
+            <div class="ph-txt">no local frame —
+              {% if s.thumb.ref.kind == 'category' %}category “{{ s.thumb.ref.name }}”
+              {% elif s.thumb.ref.kind == 'clip' %}clip “{{ s.thumb.ref.name }}”
+              {% else %}asset {{ s.thumb.ref.id }}{% endif %}
+              (deployed to runtime or not in library)</div>
+          {% else %}
+            <div class="ph-txt">no visual media in this scene</div>
+          {% endif %}
+        </div>
+        {% if s.thumb and s.thumb.kind == 'video' and s.thumb.url %}
+        <div class="pick" data-asset="{{ s.thumb.asset_id }}" data-ts="{{ s.thumb.ts }}"
+             data-url="{{ s.thumb.url }}" data-scene="{{ s.id }}">
+          <input type="range" min="0" max="100" value="{{ (s.thumb.ts or 0) }}">
+          <span class="tsv">{{ s.thumb.ts }}s</span>
+          <button onclick="saveThumb(this)">save default</button>
+        </div>
+        {% endif %}
+        {% if s.synopsis %}<div class="kv"><span class="k">Synopsis</span><span class="v">{{ s.synopsis }}</span></div>{% endif %}
+        {% if s.description %}<div class="kv"><span class="k">Action</span><span class="v">{{ s.description }}</span></div>{% endif %}
+        {% if s.intent %}<div class="kv"><span class="k">Intent</span><span class="v">{{ s.intent }}</span></div>{% endif %}
+        {% if s.character or s.location %}<div class="kv">
+          {% if s.character %}<span class="k">Character</span><span class="v">{{ s.character }}</span>{% endif %}
+          {% if s.location %}<span class="k">Location</span><span class="v">{{ s.location }}</span>{% endif %}</div>{% endif %}
+        {% for b in s.script if b.kind == 'dialogue' %}
+          {% if b.text %}<div class="dlg">“{{ b.text }}”</div>
+          {% else %}<div class="miss">dialogue {{ _MISSING }}{% if b.ref %} — {{ b.ref.kind }} {{ b.ref.name or b.ref.id }}{% endif %}</div>{% endif %}
+        {% endfor %}
+        {% if s.interaction %}<div class="kv"><span class="k">Guest</span>
+          <span class="v">interaction: {{ s.interaction|map(attribute='label')|join('; ') }}</span></div>{% endif %}
+        {% if s.lighting %}<div class="kv"><span class="k">Lighting</span>
+          <span class="v small">{{ s.lighting|map(attribute='detail')|join(' · ') }}</span></div>{% endif %}
+        {% if s.audio %}<div class="kv"><span class="k">Sound</span>
+          <span class="v small">{{ s.audio|map(attribute='detail')|join(' · ') }}</span></div>{% endif %}
+        {% if s.transitions or s.next or s.timeout_s %}
+        <div class="kv"><span class="k">Exits</span><span class="v small">
+          {% if s.next %}next → {{ s.next }}; {% endif %}
+          {% for t in s.transitions %}{{ t.label }} → {{ t.to_scene }}; {% endfor %}
+          {% if s.timeout_s %}⏱ {{ s.timeout_s }}s → {{ s.timeout_target }};{% endif %}
+        </span></div>{% endif %}
+        {% if s.production_notes %}<div class="kv"><span class="k">Notes</span>
+          <span class="v small dim">{{ s.production_notes }}</span></div>{% endif %}
+        <div class="rules">
+          {% set nlines = 6 if layout=='annotated' else (1 if layout=='compact' else 3) %}
+          {% for i in range(nlines) %}<div></div>{% endfor %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+
+  {% elif rtype == 'script' %}
+  <div class="page-break script">
+    <h2 class="sec">Script &amp; Dialogue</h2>
+    {% for s in report.scenes %}
+    <div class="sc">
+      <h3>{{ s.num }}. {{ s.name|upper }}</h3>
+      <div class="loc">{{ s.stage }}{% if s.location %} · {{ s.location }}{% endif %}
+        {% if s.est_duration_s %} · ~{{ '%.0f'|format(s.est_duration_s) }}s{% endif %}</div>
+      {% if s.synopsis %}<div class="direction">[ {{ s.synopsis }} ]</div>{% endif %}
+      {% if s.description %}<div class="direction">[ {{ s.description }} ]</div>{% endif %}
+      {% for b in s.script %}
+        {% if b.kind == 'dialogue' %}
+        <div class="speech">
+          <div class="who">{{ b.character or s.character or m.character.name or 'CHARACTER' }}</div>
+          {% if b.text %}<div>{{ b.text }}{% if b.note %} <span class="dim">({{ b.note }})</span>{% endif %}</div>
+          {% else %}<div class="miss">[ dialogue {{ _MISSING }} — {{ (b.ref or {}).kind or 'cue' }}
+            {{ (b.ref or {}).name or (b.ref or {}).id or b.cue }} ]</div>{% endif %}
+        </div>
+        {% elif b.kind == 'alt' %}
+        <div class="alt">{{ b.text }}</div>
+        {% elif b.kind == 'listen' %}
+        <div class="listen">
+          GUEST LISTENS{% if b.prompt %} — prompt: “{{ b.prompt }}”{% endif %}
+          {% if b.expects %}<div>expects: {{ b.expects|join(', ') }}</div>{% endif %}
+          {% if b.fallback %}<div>fallback: “{{ b.fallback }}”</div>{% endif %}
+        </div>
+        {% elif b.kind == 'branch' %}
+        <div class="branch">BRANCH — {{ b.condition }}
+          {% if b.then %}<div>then → {{ b.then }}</div>{% endif %}
+          {% if b.else %}<div>else → {{ b.else }}</div>{% endif %}
+          {% if b.options %}<div>options → {{ b.options|join(', ') }}</div>{% endif %}
+        </div>
+        {% endif %}
+      {% endfor %}
+      {% if s.script_missing %}<div class="direction miss">
+        [ script content {{ _MISSING }} for this scene — add scene.dialogue
+        or cue params.line in the Designer ]</div>{% endif %}
+      {% for t in s.transitions %}<div class="direction small">
+        → on {{ t.label }} go to <b>{{ t.to_scene }}</b></div>{% endfor %}
+      {% if s.timeout_s %}<div class="direction small">
+        → after {{ s.timeout_s }}s: {{ s.timeout_label }}</div>{% endif %}
+    </div>
+    {% endfor %}
+  </div>
+
+  {% else %}
+  <div class="page-break cues">
+    <h2 class="sec">Technical Cue Sheet</h2>
+    {% for s in report.scenes %}
+    <h3 class="sc"><span class="schead">
+      <span>{{ s.num }}. {{ s.name }} <span class="dim mono">({{ s.id }})</span></span>
+      <span class="dim small">{{ s.stage }}{% if s.timeout_s %} · ⏱{{ s.timeout_s }}s → {{ s.timeout_target }}{% endif %}
+        · {{ s.completion }}</span></span></h3>
+    <table class="cuesheet">
+      <tr><th style="width:16%">Cue</th><th style="width:17%">Action</th>
+          <th style="width:14%">Trigger</th><th>Asset / Detail</th>
+          <th style="width:8%">Dur</th><th style="width:9%">Req</th>
+          <th style="width:12%">On fail</th></tr>
+      {% for r in s.cues %}
+      <tr>
+        <td class="mono">{{ r.id }}</td>
+        <td>{{ r.label }}<br><span class="dim mono">{{ r.type }}</span></td>
+        <td>{{ r.trigger }}</td>
+        <td>
+          {% if r.asset %}{{ r.asset.name }}{% if r.asset.version %} <span class="dim">v{{ r.asset.version }}</span>{% endif %}
+            {% if r.asset.deployed is sameas false %} <span class="miss">not deployed</span>
+            {% elif r.asset.deployed is sameas true %} <span class="dim">✓deployed</span>{% endif %}
+          {% elif r.missing %}<span class="miss">{{ r.ref.kind }} “{{ r.ref.name or r.ref.id }}” MISSING</span>
+          {% endif %}
+          {% if r.detail %}<br><span class="dim">{{ r.detail }}</span>{% endif %}
+          {% if r.condition %}<br><span class="dim">if {{ r.condition }}</span>{% endif %}
+        </td>
+        <td>{% if r.duration_s is not none %}{{ '%.1f'|format(r.duration_s) }}s{% else %}—{% endif %}</td>
+        <td>{{ 'req' if r.required else 'opt' }}</td>
+        <td>{{ r.on_failure }}</td>
+      </tr>
+      {% endfor %}
+      {% for t in s.transitions %}
+      <tr><td class="mono dim">transition</td><td colspan="2">{{ t.label }}</td>
+          <td colspan="4">→ <b>{{ t.to_scene }}</b></td></tr>
+      {% endfor %}
+    </table>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+
+<div class="rpt-footer">
+  <span>{{ m.name }} — {{ {'storyboard':'Storyboard','script':'Script','cuesheet':'Cue Sheet'}[rtype] }}</span>
+  <span>{{ m.status }} v{{ m.version }} · {{ m.generated_at[:10] }}</span>
+</div>
+
+<script>
+/* -------- frame extraction: <video> + canvas, no ffmpeg needed -------- */
+const EXP_ID = {{ m.id | tojson }};
+function grabFrame(box, url, ts, done){
+  const v=document.createElement('video');
+  v.muted=true; v.preload='auto'; v.src=url; v.crossOrigin='anonymous';
+  const fail=()=>{const t=box.querySelector('.ph-txt');
+    if(t)t.textContent='frame unavailable — video not readable';};
+  v.addEventListener('loadedmetadata',()=>{
+    let t=parseFloat(ts)||0;
+    if(isFinite(v.duration)){t=Math.min(Math.max(t,0.05),Math.max(v.duration-0.05,0.05));}
+    try{v.currentTime=t;}catch(e){fail();}
+  });
+  v.addEventListener('seeked',()=>{
+    try{
+      const c=document.createElement('canvas');
+      c.width=v.videoWidth||640; c.height=v.videoHeight||360;
+      c.getContext('2d').drawImage(v,0,0,c.width,c.height);
+      const ph=box.querySelector('.ph-txt'); if(ph)ph.remove();
+      box.insertBefore(c,box.firstChild);
+      box.dataset.grabbed='1';
+      if(done)done(v.duration);
+    }catch(e){fail();}
+  });
+  v.addEventListener('error',fail);
+}
+document.querySelectorAll('.pick').forEach(p=>{
+  const box=p.parentElement.querySelector('.thumb');
+  const slider=p.querySelector('input'), tsv=p.querySelector('.tsv');
+  grabFrame(box,p.dataset.url,p.dataset.ts,dur=>{
+    if(isFinite(dur)){slider.max=dur;slider.value=p.dataset.ts;}});
+  slider.addEventListener('change',()=>{
+    const ts=parseFloat(slider.value);tsv.textContent=ts.toFixed(1)+'s';
+    p.dataset.ts=ts;
+    const old=box.querySelector('canvas');if(old)old.remove();
+    grabFrame(box,p.dataset.url,ts);
+  });
+});
+/* save chosen thumb_ts into the DRAFT definition (explicit user action —
+   report generation itself never writes) */
+async function saveThumb(btn){
+  const p=btn.closest('.pick');const scene=p.dataset.scene;
+  const ts=parseFloat(p.dataset.ts);
+  btn.disabled=true;
+  try{
+    const r=await fetch(`/experiences/api/${EXP_ID}/definition`);
+    const j=await r.json();const defn=(j.data||j).definition||{};
+    (defn.scenes||[]).forEach(s=>{if(s.id===scene)s.thumb_ts=ts;});
+    const pr=await fetch(`/experiences/api/${EXP_ID}/definition`,{
+      method:'PUT',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({definition:defn})});
+    const pj=await pr.json();
+    btn.textContent=(pj.ok||pj.data)?'saved':'failed';
+    setTimeout(()=>{btn.textContent='save default';btn.disabled=false;},1500);
+  }catch(e){btn.textContent='failed';btn.disabled=false;}
+}
+</script>
+</body>
+</html>

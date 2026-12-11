@@ -26,7 +26,12 @@ from .event_manager import EventManager
 from .sequence_engine import SequenceEngine
 from .animation_engine import AnimationEngine
 from .api import create_api
+from .lifecycle import Lifecycle
+from .network import NetworkMonitor
+from .readiness import Readiness
+from . import appliance as appliance_mod
 from . import diagnostics
+from . import display_commission
 from . import esp32 as esp32_mod
 
 log = logging.getLogger("runtime")
@@ -36,17 +41,71 @@ class RuntimeContext:
     def __init__(self, config):
         self.config = config
         self.events = EventManager(config.log_file)
+        # Operational resilience (v0.9): lifecycle journal first — it
+        # records this boot against the previous run's termination, then
+        # the PID lock guarantees one Runtime owns the mirror.
+        lcfg = dict(getattr(config, "lifecycle", {}) or {})
+        self.lifecycle = Lifecycle(config.media_dir, version=C.VERSION)
+        if lcfg.get("single_instance", True) and \
+                not self.lifecycle.acquire_lock():
+            raise SystemExit(
+                "another Runtime instance holds the mirror lock "
+                f"({self.lifecycle._lock_file}) — refusing to compete "
+                "for the display")
+        self.lifecycle.record_boot()
+        self.readiness = Readiness()
+        ncfg = dict(getattr(config, "network", {}) or {})
+        self.network = NetworkMonitor() \
+            if ncfg.get("enabled", True) else None
         self.sm = StateMachine(
             timeouts=config.state_timeouts,
             on_transition=self._on_transition)
-        self.media = MediaEngine(config, on_event=self._on_player_event)
-        self.assets = AssetManager(config.media_dir)
-        self.sequences = SequenceEngine(self.sm, self.media, self.events,
-                                        self.assets)
-        self.esp32 = esp32_mod.create_coprocessor(
-            config, on_event=self._on_esp32_event, event_log=self.events)
-        self.animations = AnimationEngine(
-            self.sm, self.media, self.events, self.assets, esp32=self.esp32)
+        self.readiness.record("state_machine")
+        # Compositor commissioning BEFORE MediaEngine probes geometry —
+        # restoring rotation here guarantees the engine measures the
+        # intended framebuffer, not a transient landscape boot state.
+        dcfg = dict(getattr(config, "display", {}) or {})
+        try:
+            self.display_os = display_commission.commission(
+                config.media_dir, dcfg, config.display_env,
+                apply=dcfg.get("apply_os_transform", True))
+        except Exception as e:
+            log.warning("display commissioning failed: %s", e)
+            self.display_os = {"intended": {}, "probed": {},
+                               "mismatches": [], "applied": False,
+                               "verified": None, "error": str(e)}
+        self.media = self._init_critical(
+            "media_engine",
+            lambda: MediaEngine(config, on_event=self._on_player_event))
+        disp_ok = self.media.display_size and \
+            self.display_os.get("verified") is not False
+        det = f"{self.media.display_size or 'undetected'}"
+        if self.display_os.get("mismatches"):
+            det += ", mismatch: " + "; ".join(
+                f"{m['field']} want={m['expected']} got={m['actual']}"
+                for m in self.display_os["mismatches"])
+        elif self.display_os.get("applied"):
+            det += f" (restored: {self.display_os['apply_detail']})"
+        self.readiness.record(
+            "display", status=("ok" if disp_ok else "degraded"),
+            detail=det)
+        self.assets = self._init_critical(
+            "asset_store", lambda: AssetManager(config.media_dir))
+        self.sequences = self._init_critical(
+            "sequence_engine",
+            lambda: SequenceEngine(self.sm, self.media, self.events,
+                                   self.assets))
+        self.esp32 = self._init_optional(
+            "esp32_coprocessor",
+            lambda: esp32_mod.create_coprocessor(
+                config, on_event=self._on_esp32_event,
+                event_log=self.events),
+            fallback=lambda: None)
+        self.animations = self._init_critical(
+            "animation_engine",
+            lambda: AnimationEngine(
+                self.sm, self.media, self.events, self.assets,
+                esp32=self.esp32))
         # AudioEngine — layered buses feeding the same output device as
         # video. character_media bus level drives the libVLC video
         # player's audio so embedded dialogue ducks with the mix.
@@ -56,11 +115,13 @@ class RuntimeContext:
         saved_audio = self._load_json(self._audio_file)
         if saved_audio:                     # persisted mixer wins over
             acfg.update(saved_audio)        # the config.yaml seed
-        self.audio = create_audio_engine(
-            {"audio": acfg},
-            self.events,
-            media_volume_cb=lambda pct: self.media.set_volume(pct),
-            persist_cb=lambda s: self._save_json(self._audio_file, s))
+        self.audio = self._init_critical(
+            "audio_engine",
+            lambda: create_audio_engine(
+                {"audio": acfg},
+                self.events,
+                media_volume_cb=lambda pct: self.media.set_volume(pct),
+                persist_cb=lambda s: self._save_json(self._audio_file, s)))
         self.audio.on_event = self._on_audio_event
         self.sequences.audio = self.audio
         self.audio_presets = {}
@@ -80,19 +141,38 @@ class RuntimeContext:
                             "(%s) — using config.yaml defaults", errs)
             else:
                 icfg = clean
-        self.interaction = create_interaction_engine(
-            icfg,
-            events_log=self.events,
-            on_director_event=self._on_interaction_event,
-            playback_active=self._audio_surface_active,
-            persist_cb=lambda s: self._save_json(
-                self._interaction_file, s))
+        self.interaction = self._init_critical(
+            "interaction_engine",
+            lambda: create_interaction_engine(
+                icfg,
+                events_log=self.events,
+                on_director_event=self._on_interaction_event,
+                playback_active=self._audio_surface_active,
+                persist_cb=lambda s: self._save_json(
+                    self._interaction_file, s)))
+        # Mic capture may be simulated or physically unavailable —
+        # record it separately so readiness shows voice-input health
+        # without blocking the experience path.
+        iprovider = getattr(self.interaction, "provider", None)
+        mic_avail = iprovider and (
+            getattr(iprovider, "available", lambda: not getattr(
+                iprovider, "simulated", True))())
+        self.readiness.record(
+            "microphone",
+            status=("ok" if mic_avail and not
+                    getattr(iprovider, "simulated", False)
+                    else "degraded"),
+            critical=False,
+            detail=f"provider={getattr(iprovider, 'name', '?')}"
+                   f"{', simulated' if getattr(iprovider, 'simulated', False) else ''}")
         # Experience Director — orchestration on top of existing engines.
         from .experience_director import ExperienceDirector
         from .subsystems import build_subsystems
-        self.director = ExperienceDirector(
-            build_subsystems(self), self.events,
-            device_id=config.device_id)
+        self.director = self._init_critical(
+            "experience_director",
+            lambda: ExperienceDirector(
+                build_subsystems(self), self.events,
+                device_id=config.device_id))
         # Speech Recognition Engine — offline ASR tapped off the GIE's
         # single capture stream (no second mic process). Publishes
         # speech.* events; armed mode requests activations through the
@@ -115,19 +195,27 @@ class RuntimeContext:
                         (saved_speech.get("config") or {}):
                     scfg["mode"] = saved_speech["mode"]
             saved_rules = saved_speech.get("rules")
-        self.speech = create_speech_engine(
-            scfg, rules=saved_rules,
-            pcm_source=self.interaction.provider,
-            events_log=self.events,
-            on_director_event=self._on_speech_event,
-            playback_active=self._audio_surface_active,
-            experience_active=lambda: bool(
-                getattr(self, "director", None)
-                and self.director._exec is not None),
-            runtime_state=lambda: self.sm.state,
-            request_activation=self._speech_activation,
-            persist_cb=lambda s: self._save_json(
-                self._speech_file, s))
+        self.speech = self._init_optional(
+            "speech_engine",
+            lambda: create_speech_engine(
+                scfg, rules=saved_rules,
+                pcm_source=self.interaction.provider,
+                events_log=self.events,
+                on_director_event=self._on_speech_event,
+                playback_active=self._audio_surface_active,
+                experience_active=lambda: bool(
+                    getattr(self, "director", None)
+                    and self.director._exec is not None),
+                runtime_state=lambda: self.sm.state,
+                request_activation=self._speech_activation,
+                persist_cb=lambda s: self._save_json(
+                    self._speech_file, s)),
+            fallback=lambda: None,
+            degraded_when=lambda e: e.provider.simulated or
+            not e.provider.status().get("open", True),
+            degraded_detail=lambda e:
+            f"provider={e.provider.name}"
+            + (", simulated" if e.provider.simulated else ""))
         # System Health & Diagnostics Engine — runtime-owned collection;
         # persists fault journal + metrics to SQLite under media_dir and
         # keeps monitoring with Studio closed.
@@ -137,12 +225,17 @@ class RuntimeContext:
         config.health = hcfg
         if hcfg.get("enabled", True):
             from .health import create_health_engine
-            self.health = create_health_engine(
-                self,
-                auto_thread=hcfg.pop("auto_thread", True),
-                now=hcfg.pop("now", None))
+            self.health = self._init_optional(
+                "health_engine",
+                lambda: create_health_engine(
+                    self,
+                    auto_thread=hcfg.pop("auto_thread", True),
+                    now=hcfg.pop("now", None)),
+                fallback=lambda: None)
         else:
             self.health = None
+            self.readiness.record("health_engine", status="skipped",
+                                  critical=False, detail="disabled")
 
         self.active_character = None
         self.experiences = {}
@@ -153,6 +246,7 @@ class RuntimeContext:
         self._load_experiences()
         self._load_profiles()
         self._load_display_config()
+        self._record_experience_readiness()
 
         self.events.log("runtime_startup",
                         f"{C.RUNTIME_NAME} {C.VERSION} started",
@@ -160,10 +254,72 @@ class RuntimeContext:
                         data={"backend": self.media.backend.name,
                               "orientation": config.orientation,
                               "display": self.media.display_size,
-                              "esp32": getattr(self.esp32, "name", "none")})
+                              "esp32": getattr(self.esp32, "name", "none"),
+                              "restarts": self.lifecycle.status()
+                                        .get("restarts"),
+                              "last_termination": self.lifecycle.status()
+                                        .get("last_termination")})
         self.sm.transition(C.STATE_DORMANT, "startup complete")
         # Establish the persistent black surface immediately at boot.
         self.media.black()
+        # Heartbeat for the independent black-display guard + first
+        # network sample so health has a baseline immediately.
+        self.lifecycle.start_heartbeat()
+        if self.network:
+            try:
+                self.network.sample()
+            except Exception:
+                pass
+        self.readiness.record(
+            "appliance_mode", status="ok", critical=False,
+            detail=appliance_mod.read_mode(config.media_dir))
+
+    # -- init helpers (v0.9 readiness) -----------------------------------------
+
+    def _init_critical(self, name, factory):
+        """A critical component: failure marks readiness failed AND
+        re-raises — the mirror can't run without it; the supervisor
+        restarts the process."""
+        try:
+            comp = factory()
+        except Exception as e:
+            log.error("critical component '%s' failed to init: %s",
+                      name, e, exc_info=True)
+            self.readiness.record(name, status="failed",
+                                  critical=True, detail=str(e))
+            raise
+        self.readiness.record(name)
+        return comp
+
+    def _init_optional(self, name, factory, fallback=None,
+                       degraded_when=None, degraded_detail=None):
+        """An optional/degradable component: failure marks readiness
+        failed but returns a safe fallback — an unavailable ESP32,
+        missing vosk or a dead sensor must never block a local
+        experience."""
+        try:
+            comp = factory()
+        except Exception as e:
+            log.error("optional component '%s' failed to init: %s",
+                      name, e, exc_info=True)
+            self.readiness.record(name, status="failed",
+                                  critical=False, detail=str(e))
+            return fallback() if fallback else None
+        if degraded_when and degraded_when(comp):
+            self.readiness.record(
+                name, status="degraded", critical=False,
+                detail=degraded_detail(comp) if degraded_detail
+                else "degraded")
+        else:
+            self.readiness.record(name, status="ok", critical=False)
+        return comp
+
+    # -- resilience reporting -----------------------------------------------------
+
+    def readiness_report(self):
+        r = self.readiness.report()
+        r["appliance"] = appliance_mod.status(self.config.media_dir)
+        return r
 
     # -- state / player events -------------------------------------------------
 
@@ -452,6 +608,29 @@ class RuntimeContext:
         except OSError:
             pass
 
+    def _record_experience_readiness(self):
+        """Post-boot verdict: experiences restored + local assets
+        verified. Missing assets degrade readiness honestly instead of
+        failing silently at first activation."""
+        missing = []
+        deployed = len(self.experiences)
+        for exp in self.experiences.values():
+            if not isinstance(exp, dict):
+                continue
+            for sc in exp.get("scenes") or []:
+                for cue in sc.get("cues") or []:
+                    aid = (cue.get("params") or {}).get("asset_id") or \
+                        cue.get("asset_id")
+                    if aid and not self.assets.get(aid):
+                        missing.append(aid)
+        status = "ok" if deployed and not missing else \
+            ("degraded" if missing else "ok")
+        self.readiness.record(
+            "experiences", status=status, critical=False,
+            detail=f"{deployed} armed" +
+                   (f", missing assets: {sorted(set(missing))}"
+                    if missing else ""))
+
     # -- small persisted-state helpers (.audio.json / .interaction.json) --------
 
     def _load_json(self, path):
@@ -509,6 +688,7 @@ class RuntimeContext:
     def display_status(self):
         return {"detected": diagnostics.probe_display(
                     self.config.display_env),
+                "commission": getattr(self, "display_os", None),
                 "configured": self.media.display_cfg,
                 "size": self.media.display_size,
                 "surface_released": self.media._surface_released,
@@ -538,6 +718,7 @@ def create_app(config=None):
     app.config["MAX_CONTENT_LENGTH"] = \
         int(config.max_upload_mb) * 1024 * 1024
     app.register_blueprint(create_api(ctx))
+    ctx.readiness.record("http_api")
     app.ctx = ctx
     return app
 
@@ -563,6 +744,11 @@ def main():
                     "MM_API_TOKEN for real devices.")
         log.warning("Ephemeral token for this session: %s", config.api_token)
     app = create_app(config)
+    # Clean-exit journaling: SIGTERM (systemd stop/restart), SIGINT and
+    # interpreter exit mark .lifecycle.json so the next boot can tell a
+    # clean shutdown from a crash/power loss.
+    from .lifecycle import install_shutdown_hooks
+    install_shutdown_hooks(app.ctx.lifecycle)
     log.info("Runtime listening on %s:%s (backend=%s)",
              config.host, config.port, app.ctx.media.backend.name)
     app.run(host=config.host, port=config.port, debug=False,

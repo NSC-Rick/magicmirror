@@ -32,11 +32,31 @@ display:
   scale_percent: 100         # 50-150
   offset_x: 0                # ±display-width px (dynamic limit)
   offset_y: 0                # ±display-height px
-  orientation_degrees: 0     # informational; OS owns actual rotation
+  orientation_degrees: 0     # intended compositor rotation — hint only;
+                           # .display-os.json (commissioned) wins
+  apply_os_transform: true   # restore compositor rotation at boot
   fullscreen: true
   hide_cursor: true
   background_color: "#000000"
   transition: direct_cut     # direct_cut | matched_frame | fade_black
+
+# Audio output (v0.9) — stable ALSA card-name ids, never bare hw:N
+# (card numbers reorder when USB enumerates differently at boot).
+audio:
+  backend: auto            # auto | vlc | simulated
+  # output_device: "plughw:CARD=Device,DEV=0"
+  device_wait_s: 10        # bounded USB-enumeration grace at boot
+
+# Guest interaction / mic capture (v0.9)
+interaction:
+  provider: auto           # auto | arecord | simulated
+  # device: "plughw:CARD=mic,DEV=0"
+
+# Operational resilience (v0.9)
+lifecycle:
+  single_instance: true    # PID lock — refuse a second Runtime
+network:
+  enabled: true            # connectivity observation (SHDE feed)
 
 # ESP32 coprocessor: simulated (default) | none
 esp32:

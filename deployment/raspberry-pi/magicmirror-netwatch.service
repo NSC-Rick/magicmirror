@@ -1,0 +1,24 @@
+# Magic Mirror — OS-level network watchdog (v0.9).
+# Independent of the Runtime: bounded, escalating Wi-Fi recovery with
+# persistent diagnostics ($MM_HOME/netwatch.json). Never reboots.
+# __MM_HOME__ is substituted by install.sh / appliance.sh.
+
+[Unit]
+Description=Magic Mirror network watchdog — bounded Wi-Fi recovery
+After=NetworkManager.service
+Wants=NetworkManager.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Environment=MM_HOME=__MM_HOME__
+ExecStart=__REPO__/scripts/net_watchdog.sh
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mm-netwatch
+
+[Install]
+WantedBy=multi-user.target

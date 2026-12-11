@@ -301,6 +301,131 @@ target. Per-state timeouts (config) drive auto-departure from IDLE, etc.
   offline afterward. `scripts/speech_diag.py` is a standalone
   arecord→vosk chain check used for commissioning.
 
+## Operational Resilience & Appliance Mode (v0.9)
+
+The v0.9 sprint turns the Runtime into a self-starting, self-recovering
+appliance that owes nothing to Studio, an SSH session or the network.
+
+- **Lifecycle journal** (`runtime/lifecycle.py`): every boot appends a
+  record to `<media_dir>/.lifecycle.json` — boot id, timestamps, pid,
+  version, cumulative `boot_count` and the *previous* run's exit
+  (clean vs missing marker = unsupervised termination). A
+  `.runtime-heartbeat` file's mtime refreshes every ~15s; staleness
+  detects a hung/zombie process. A `.runtime.pid` lock enforces single
+  instance before any subsystem starts.
+- **Component readiness** (`runtime/readiness.py`): init is recorded
+  in order — display, media, audio, assets, director, devices,
+  interaction, speech, health, api — each `ok|degraded|failed|
+  skipped` against a critical/degraded_ok classification. `ready`
+  requires every *critical* component; a missing ESP32, sensor or
+  speech model degrades, never blocks.
+- **Network monitor** (`runtime/network.py`): polls NetworkManager
+  (`nmcli`) — state, device, IP, SSID, signal, outage tracking and a
+  bounded transition history. Observational only: NM owns
+  reconnection, the monitor never runs competing reconnect loops.
+  Crucially, an absent/failed `nmcli` reports `connected=null`
+  (unknown) — never a false OFFLINE.
+- **systemd supervision**: `magicmirror-runtime.service` is ordered
+  after `graphical.target`/`display-manager.service`, exports the
+  Wayland env, uses the explicit venv interpreter, restarts on failure
+  (`RestartSec=5`, `StartLimitBurst` crash-loop protection), and
+  hardens (`NoNewPrivileges`, `ProtectSystem=full`, graceful
+  `TimeoutStopSec`). `magicmirror-black.service` is the **independent
+  black guard**: a second, minimal unit (`scripts/black_guard.sh`)
+  holding a static black surface so a Runtime crash cannot expose the
+  desktop inside the restart window — no playback, no window
+  ownership, no race with the media surface.
+- **Appliance mode** (`runtime/appliance.py` +
+  `deployment/raspberry-pi/appliance.sh`): persisted development ↔
+  appliance switching. `enable` turns on both units; `dev` releases
+  the black guard for desktop commissioning.
+- **API**: `/api/v1/system/readiness`, `/api/v1/system/lifecycle`,
+  `/api/v1/network/status` — Studio Health Center reads the same
+  payloads.
+- **SHDE**: three new providers — `runtime_lifecycle` (uptime, boot
+  count, last exit, heartbeat), `network` (state/IP/signal/offline
+  duration; OFFLINE fault only on *observed* loss), `display`
+  (geometry drift vs configured orientation → re-probe recovery).
+  Resilience events (`runtime_boot`, `network_offline`, …) flow into
+  the diag journal like any other fault event.
+
+The appliance-readiness milestone extends this with commissioned-state
+persistence and autonomous recovery:
+
+- **Stable hardware ids** (`runtime/hw_ids.py`): ALSA card numbers are
+  transient (USB enumeration order races at boot); card names are
+  stable. Commissioned mic/speaker specs persist as
+  `plughw:CARD=<name>,DEV=<d>`; bare `hw:N` specs resolve through the
+  card name at open. `wait_for_device` gives delayed USB enumeration a
+  bounded grace window.
+- **Two display layers, kept separate** (`runtime/display_commission.py`
+  + `scripts/display_commission.sh`): `.display-os.json` is the
+  compositor record (wlr-randr/xrandr transform, output, native mode)
+  — applied by the unit's `ExecStartPre` and persisted into the
+  labwc autostart so an OS reboot restores rotation before Runtime
+  launches; `.display.json` remains the media-transform record
+  (scale/crop/offsets) applied inside MediaEngine. Runtime verifies
+  intended-vs-actual at boot and surfaces mismatches through the
+  display health card.
+- **Network watchdog** (`scripts/net_watchdog.sh` +
+  `magicmirror-netwatch.service`): OS-level recovery independent of
+  Runtime — NM-autoconnect grace, then bounded escalation (profile
+  reconnect → radio power-cycle → networking restart), never a
+  reboot, never aggressive loops, never credential access. Persistent
+  state (`netwatch.json`) is surfaced read-only by the runtime
+  network provider — Runtime observes, the OS acts.
+- **Audio commissioning**: the audio engine resolves its output spec
+  through `hw_ids` with a USB-enumeration grace; an absent device
+  falls back to `default` and emits `audio_output_missing` rather
+  than crashing. Mixer state remains `.audio.json`; the single
+  volume-writer rule is unchanged.
+- **Experience readiness**: boot records an `experiences` component —
+  every published definition in `.experiences.json` re-arms through
+  `director.deploy()` and missing asset_ids degrade honestly. The
+  mirror boots to dormant black; nothing auto-plays.
+- **Consolidated diagnostics** (`scripts/appliance_diag.sh`): one
+  command exports units, lifecycle, API snapshots, display/audio/mic
+  commissioning, nmcli, netwatch, experiences and bounded journals to
+  `$MM_HOME/diag-<ts>.txt` — field support without shell archaeology.
+  `appliance.sh` gains `diag` and manages all three units.
+
+## Production Reports (v0.9)
+
+Printable creative and technical documents generated **in Studio**
+from the experience definition — Runtime is never queried or
+interrupted.
+
+- **Pure builder** (`shared/production_report.py`): composes the
+  report model — enriched scenes (numbering, creative metadata, cue
+  rows, script blocks, thumbnail selection, transitions, timeout
+  destinations resolved with the same `abort|departure|next|scene:<id>`
+  semantics the Director executes) plus the loop-safe, BFS-layered
+  flow graph (entry → sequential/event/conditional/cue/branch/random/
+  timeout edges → COMPLETED/ABORTED terminals).
+- **Creative metadata**: optional scene keys (`synopsis`, `intent`,
+  `dialogue`, `character`, `location`, `production_notes`,
+  `thumb_ts`) and cue params (`line`, `alt_lines`, `prompt`,
+  `expects`, `fallback_line`) — plain JSON that passes through the
+  draft → publish → package pipeline untouched. Missing script text
+  renders a "not recorded" marker; reports never invent dialogue.
+- **Three report types + flow**: Creative Storyboard (per-scene panel
+  with representative frame, direction summary and ruled annotation
+  lines), Script & Dialogue (continuous script — speech vs stage
+  direction typographically distinct, guest-listen prompts, expected
+  responses, fallback dialogue, branch paths), Technical Cue Sheet
+  (cue id/type/trigger, asset name+version, durations, buses/zones,
+  required/on-failure, transition rows, missing-asset warnings).
+- **Thumbnails without ffmpeg**: the printable page grabs frames
+  browser-side (`<video>`+canvas at `thumb_ts`, default ~30%) so a
+  Studio host with no ffmpeg still gets real panels; deployed-only or
+  library-missing assets show an explicit placeholder — media is never
+  transferred for reporting. A per-panel frame scrubber saves
+  `thumb_ts` back to the draft as an explicit user action.
+- **Print**: dedicated `report.html` — `@page` US Letter/A4 switch,
+  ink-friendly grayscale, `break-inside:avoid` panel integrity, fixed
+  footer (name · status v · date), compact vs annotation layouts,
+  browser Print → Save as PDF.
+
 ## Provider architecture (future)
 
 `shared/protocols` defines abstract providers: speech recognition,

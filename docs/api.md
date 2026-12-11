@@ -95,6 +95,9 @@ Authorization: Bearer <device-api-token>
 | POST | `/speech/simulate` | Simulated provider only (`422 not_simulated` on real hardware): `{action: partial|final|text|failure, text?, confidence?, error?}` — scripted transcript/fault injection |
 | GET | `/speech/journal?limit=` | Activation journal (max 500): `{id, ts, outcome, mode, rule_id, experience_id, normalized, score, confidence, reason?}` |
 | POST | `/system/restart` | Soft restart: stop playback → INITIALIZING → DORMANT |
+| GET | `/system/readiness` | Ordered component-init report — each component `ok\|degraded\|failed\|skipped` with critical/degraded_ok classification; `ready` = all critical components healthy. Optional hardware (ESP32, sensors, speech model) never blocks readiness |
+| GET | `/system/lifecycle` | Boot journal: boot_id, uptime, `boot_count`, `last_exit` (`clean` vs unsupervised termination), heartbeat freshness, bounded boot history + `appliance` block (mode, units) |
+| GET | `/network/status` | NetworkManager connectivity snapshot: `state`, `connected` (true/false/**null when unobservable**), device, IP, SSID, signal, `lost_at`, `offline_duration_s`, drop/transition counts, history |
 
 ## Experience step vocabulary
 
@@ -182,3 +185,7 @@ local development — see Security notes):
   `/experiences/api/<id>/publish|launch|archive|rollback`,
   `/experiences/api/rehearse[/<sid>/<action>|/state|/log]`,
   `/experiences/api/monitor[/<action>]`
+- Production Reports: `/experiences/<id>/report?type=storyboard|script|
+  cuesheet&which=draft|published|auto&paper=letter|a4&layout=annotated|
+  standard|compact` (printable page), `/experiences/api/<id>/report?
+  which=` (the report model as JSON)

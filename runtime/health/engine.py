@@ -415,8 +415,12 @@ class HealthEngine:
 
 def create_health_engine(runtime, auto_thread=True, now=None):
     """Build the engine + providers for a RuntimeContext."""
+    from .providers.display import DisplayHealthProvider
     from .providers.esp32 import build_esp32_providers
+    from .providers.audio import AudioHealthProvider
     from .providers.interaction import InteractionHealthProvider
+    from .providers.lifecycle import RuntimeLifecycleProvider
+    from .providers.network import NetworkHealthProvider
     from .providers.runtime_host import RuntimeHostProvider
     from .providers.speech import SpeechHealthProvider
 
@@ -433,6 +437,10 @@ def create_health_engine(runtime, auto_thread=True, now=None):
                           events_log=runtime.events, now=now,
                           auto_thread=False)
     engine.register(RuntimeHostProvider(runtime))
+    engine.register(RuntimeLifecycleProvider(runtime))
+    engine.register(DisplayHealthProvider(runtime))
+    engine.register(AudioHealthProvider(runtime))
+    engine.register(NetworkHealthProvider(runtime))
     engine.register(InteractionHealthProvider(runtime))
     engine.register(SpeechHealthProvider(runtime))
     for p in build_esp32_providers(runtime):
