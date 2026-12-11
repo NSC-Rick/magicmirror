@@ -155,10 +155,21 @@ class AVPreHarness:
             time.sleep(1.0)
 
     def teardown(self):
+        """Bounded stop — wait for a terminal state so GC teardown
+        can't race a live player (native crash on exit is a known
+        python-vlc hazard)."""
         try:
             self.player.stop()
-        except Exception:
-            pass
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 2.0:
+                if self.player.get_state() in (
+                        self.vlc.State.Stopped,
+                        self.vlc.State.Ended,
+                        self.vlc.State.Error):
+                    break
+                time.sleep(0.02)
+        except Exception as e:
+            M.note(f"teardown: {e}")
 
 
 def scenario(h, video, sfx, cycles):
@@ -268,15 +279,68 @@ def main():
     import vlc
     h = AVPreHarness(vlc, a.master, a.device)
     if a.smoketest:
-        off = audio_start_offset(a.video)
-        sid = h.play_clip(a.video)
-        time.sleep(2.0)
-        s = h.mx.sources[sid]
-        print(f"  smoketest: offset={off:.3f}s armed={s.armed} "
-              f"buf={len(s.buf)} state={h.player.get_state()}")
-        h.teardown()
-        print("RESULT smoketest: PASS")
-        sys.exit(0)
+        import traceback
+        fails = []
+        try:
+            off = audio_start_offset(a.video)
+            sid = h.play_clip(a.video)
+            s = h.mx.sources[sid]
+            t0 = time.monotonic()
+            time.sleep(2.0)
+            # consume like the mixer would (armed source → frames)
+            consumed = 0
+            for _ in range(60):
+                t = s.take()
+                if isinstance(t, bytes):
+                    consumed += 1
+                    s.frames += 1
+                time.sleep(0.02)
+            proc_rc = s.proc.poll() if s.proc else None
+            dec_alive = s.thread.is_alive()
+            checks = [
+                ("source registered", s.id in h.mx.sources,
+                 "id in mx.sources", sid),
+                ("armed after Playing", s.armed, "True", s.armed),
+                ("arm offset < 1000ms", h.arm_offset_ms < 1000,
+                 "<1000", h.arm_offset_ms),
+                ("decoder thread alive/eof",
+                 dec_alive or s.eof, "alive|eof",
+                 f"alive={dec_alive} eof={s.eof} "
+                 f"err={s.dec_err}"),
+                ("pcm buffered or consumed",
+                 len(s.buf) + consumed > 0, ">0",
+                 f"buf={len(s.buf)} consumed={consumed}"),
+                ("player Playing or ended",
+                 h.player.get_state() in (
+                     vlc.State.Playing, vlc.State.Ended,
+                     vlc.State.Opening, vlc.State.Buffering),
+                 "Playing..Ended", h.player.get_state()),
+                ("media position advancing",
+                 h.player.get_time() >= 0, ">=0",
+                 h.player.get_time()),
+                ("ffmpeg not crashed",
+                 proc_rc in (None, 0), "None|running|0",
+                 proc_rc),
+                ("pcm holders <= 1", len(pcm_holders()) <= 1,
+                 "<=1", sorted(pcm_holders())),
+            ]
+            for name, cond, exp, act in checks:
+                tag = "OK" if cond else "FAIL"
+                print(f"  [{tag}] {name}: expect {exp} got {act}",
+                      flush=True)
+                if not cond:
+                    fails.append(name)
+            if s.dec_err:
+                fails.append(f"decoder error: {s.dec_err}")
+        except Exception:
+            traceback.print_exc()
+            fails.append("exception during smoketest")
+        finally:
+            h.teardown()
+        ok = not fails
+        print(f"RESULT smoketest: {'PASS' if ok else 'FAIL'}"
+              + ("" if ok else f"  ({'; '.join(map(str, fails))})"))
+        sys.exit(0 if ok else 1)
 
     print(f"PoC-B2 predecoded av: {os.path.basename(a.video)} "
           f"cycles={a.cycles} master={a.master} "
