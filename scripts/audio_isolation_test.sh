@@ -65,12 +65,25 @@ echo "env: WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-<none>} " \
 [ -n "$MEDIA" ] && [ -f "$MEDIA" ] || \
   { echo "ERROR: media file required: $0 <file> [seconds]" >&2; exit 2; }
 
-# MM_STREAMS=N runs N concurrent playback processes — the rc.7 dmix
-# validation: with 'plug:dmix:CARD=…' ALL streams must be audible /
+# Endpoint availability probe (mirrors runtime _probe_endpoint) —
+# 1s of raw silence; a bad spec fails HERE, not mid-play.
+if command -v aplay >/dev/null 2>&1 && [ -n "$DEV" ]; then
+  if aplay -D "$DEV" -t raw -f S16_LE -r 48000 -c 2 -d 1 \
+      /dev/zero >/dev/null 2>&1; then
+    echo "endpoint probe: opened $DEV"
+  else
+    echo "endpoint probe: FAILED to open $DEV:"
+    aplay -D "$DEV" -t raw -f S16_LE -r 48000 -c 2 -d 1 \
+      /dev/zero 2>&1 | tail -3
+  fi
+fi
+
+# MM_STREAMS=N runs N concurrent playback processes — the rc.8 dmix
+# validation: with 'dmix:CARD=…' ALL streams must be audible /
 # hold a PCM handle; with 'plughw:…' the second stream fails EBUSY.
-run_one() {   # $1 = stream label
+run_one() {   # $1 = stream label, $2 = media file
   MM_AUDIO_DEVICE="$DEV" MM_NO_VIDEO="${MM_NO_VIDEO:-}" \
-  "$VENV_PY" - "$MEDIA" "$DUR" "$1" <<'PY'
+  "$VENV_PY" - "$2" "$DUR" "$1" <<'PY'
 import sys, time, os
 import vlc
 
@@ -125,15 +138,25 @@ PY
 
 STREAMS="${MM_STREAMS:-1}"
 if [ "$STREAMS" -gt 1 ] 2>/dev/null; then
+  # Per-stream media files — DIFFERENT content proves distinguishable
+  # mixing (identical clips can't show the streams are independent).
+  M1="${MM_MEDIA1:-$MEDIA}"
+  M2="${MM_MEDIA2:-$MEDIA}"
+  M3="${MM_MEDIA3:-$MEDIA}"
+  M4="${MM_MEDIA4:-$MEDIA}"
   echo "== concurrent-streams validation: $STREAMS streams via " \
     "${DEV:-<default>} =="
-  echo "   plug:dmix:CARD=… must hold a PCM fd on EVERY stream;"
+  echo "   dmix:CARD=… must hold a PCM fd on EVERY stream;"
   echo "   plughw:… exclusive access fails EBUSY on stream 2+."
+  echo "   media: s1=$M1 s2=$M2"
   for i in $(seq 1 "$STREAMS"); do
-    run_one "s$i" &
+    case $i in
+      1) f="$M1";; 2) f="$M2";; 3) f="$M3";; *) f="$M4";;
+    esac
+    run_one "s$i" "$f" &
   done
   wait
   echo "== concurrent run complete =="
   exit 0
 fi
-run_one "main"
+run_one "main" "$MEDIA"

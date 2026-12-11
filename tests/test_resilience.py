@@ -737,7 +737,7 @@ class TestAudioProvider:
         # output_share defaults on → re-routed id is the shared
         # dmix endpoint, not the raw exclusive-access spec.
         assert rt.audio.backend._device == \
-            "plug:dmix:CARD=Device,DEV=0"
+            "dmix:CARD=Device,DEV=0"
 
     def test_simulated_backend(self, tmp_path):
         rt = _rt_audio(tmp_path, {**SNAP_OK, "simulated": True})
@@ -1116,12 +1116,30 @@ class TestAudioOutputResolution:
             lambda spec, kind, timeout_s:
                 ("plughw:CARD=Device_1,DEV=0",
                  {"reason": "resolved"}))
+        monkeypatch.setattr(audio_mod, "_probe_endpoint",
+                            lambda s: (True, "opened"))
         res = audio_mod.resolve_output_device(
             {"output_device": "hw:3,0", "device_wait_s": 5})
-        assert res["resolved"] == "plug:dmix:CARD=Device_1,DEV=0"
+        assert res["resolved"] == "dmix:CARD=Device_1,DEV=0"
         assert res["info"]["device"] == "plughw:CARD=Device_1,DEV=0"
         assert res["info"]["endpoint"] == \
-            "plug:dmix:CARD=Device_1,DEV=0"
+            "dmix:CARD=Device_1,DEV=0"
+        assert res["info"]["endpoint_probe"] == "opened"
+
+    def test_endpoint_probe_failure_falls_back(self, monkeypatch):
+        # a dmix endpoint that cannot be opened must not silently
+        # degrade every play — fall back to direct access + report.
+        monkeypatch.setattr(
+            "runtime.hw_ids.wait_for_device",
+            lambda spec, kind, timeout_s:
+                ("plughw:CARD=Device_1,DEV=0",
+                 {"reason": "resolved"}))
+        monkeypatch.setattr(audio_mod, "_probe_endpoint",
+                            lambda s: (False, "Unknown PCM"))
+        res = audio_mod.resolve_output_device(
+            {"output_device": "plughw:CARD=Device_1,DEV=0"})
+        assert res["resolved"] == "plughw:CARD=Device_1,DEV=0"
+        assert res["info"]["endpoint_probe"] == "Unknown PCM"
 
     def test_share_off_keeps_direct_spec(self, monkeypatch):
         monkeypatch.setattr(
@@ -1136,14 +1154,12 @@ class TestAudioOutputResolution:
     def test_shared_endpoint_promotion(self):
         f = audio_mod.to_shared_endpoint
         assert f("plughw:CARD=Device_1,DEV=0") == \
-            "plug:dmix:CARD=Device_1,DEV=0"
+            "dmix:CARD=Device_1,DEV=0"
         assert f("hw:CARD=Device_1,DEV=0") == \
-            "plug:dmix:CARD=Device_1,DEV=0"
+            "dmix:CARD=Device_1,DEV=0"
+        # already-shared / abstract specs pass through
         assert f("dmix:CARD=Device_1,DEV=0") == \
-            "plug:dmix:CARD=Device_1,DEV=0"
-        # already-wrapped / abstract specs pass through
-        assert f("plug:dmix:CARD=Device_1,DEV=0") == \
-            "plug:dmix:CARD=Device_1,DEV=0"
+            "dmix:CARD=Device_1,DEV=0"
         assert f("default") == "default"
         assert f(None) is None
         assert f("pulse") == "pulse"
@@ -1177,7 +1193,7 @@ class TestAudioOutputResolution:
 
 
 class TestMediaAudioPinning:
-    def _bare_backend(self, device="plug:dmix:CARD=Device_1,DEV=0"):
+    def _bare_backend(self, device="dmix:CARD=Device_1,DEV=0"):
         b = object.__new__(LibVlcBackend)
         b._audio_device = device
         b._aout = "alsa" if device else "auto"
@@ -1204,8 +1220,7 @@ class TestMediaAudioPinning:
         b = self._bare_backend()
         opts = LibVlcBackend._audio_media_options(b)
         assert opts == ["aout=alsa",
-                        "alsa-audio-device=plug:dmix:"
-                        "CARD=Device_1,DEV=0"]
+                        "alsa-audio-device=dmix:CARD=Device_1,DEV=0"]
 
     def test_media_options_empty_without_device(self):
         b = self._bare_backend(device=None)

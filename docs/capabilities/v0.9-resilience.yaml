@@ -296,7 +296,7 @@ audio_output_contract:
     shared via config.audio['resolved_output_device'] +
     ['output_resolution']"
   shared_endpoint: "output_share (default true) promotes the resolved
-    card spec to plug:dmix:CARD=...,DEV=... — software mixing so
+    card spec to dmix:CARD=...,DEV=... — software mixing so
     concurrent libVLC streams coexist instead of EBUSY on exclusive
     hw access; stock ALSA dmix def, NO asound.conf; info['device']
     keeps the raw hardware id"

@@ -791,33 +791,66 @@ class AudioEngine:
 
 
 # Direct-access ALSA plugin heads whose params can be handed to the
-# shared software mixer. `dmix:` itself is promoted so callers get the
-# `plug:` conversion wrapper too.
+# shared software mixer.
 _MIXABLE_HEADS = ("hw", "plughw", "dmix", "sysdefault", "front")
 
 
 def to_shared_endpoint(spec):
     """Promote a direct ALSA card spec to the shared software-mixing
-    endpoint ``plug:dmix:<params>``.
+    endpoint ``dmix:<params>``.
 
     Concurrent libVLC streams on a raw hw device collide with EBUSY —
     the first aout holds the hardware exclusively and every later
     stream fails 'Device or resource busy' (defect #005, rc.6:
-    experiences + AudioEngine + dual-player preloads all contend).
-    Stock ALSA ships the ``dmix`` pcm definition — ``plug:`` adds the
-    per-client rate/format conversion VLC needs — so this endpoint
-    works with NO asound.conf and no OS-level changes. All clients of
-    the same card/device share one IPC-keyed mixer.
+    experiences + AudioEngine + dual-player pool, preloads,
+    transitions). Stock ALSA ships the ``dmix`` pcm definition —
+    NO asound.conf, no OS-level changes. All clients of the same
+    card/device share one IPC-keyed mixer.
 
-    Abstract specs (``default``, anything already ``plug:``-wrapped or
-    non-card) pass through unchanged.
+    NOTE: the obvious ``plug:dmix:CARD=…`` form does NOT parse — ALSA
+    treats the nested 'dmix:CARD' segment as an unknown parameter
+    (validated on the Pi: 'Unknown PCM'). The native ``dmix:``
+    endpoint opens correctly; VLC negotiates the slave format/rate
+    itself. Caveats: dmix does not resample — concurrent streams must
+    agree on the established slave rate (first client fixes it); and
+    ``snd_pcm_pause`` is unsupported on dmix — benign, libvlc-level
+    pauses still hold the decode pipeline (frame hold unaffected).
+
+    Abstract specs (``default``, already-``dmix:``, non-card) pass
+    through unchanged.
     """
-    if not spec or spec == "default" or spec.startswith("plug:"):
+    if not spec or spec == "default" or spec.startswith("dmix:"):
         return spec
     head, sep, params = spec.partition(":")
     if sep and head in _MIXABLE_HEADS and "CARD=" in params:
-        return f"plug:dmix:{params}"
+        return f"dmix:{params}"
     return spec
+
+
+def _probe_endpoint(spec, timeout_s=6.0):
+    """Bounded, SILENT endpoint-availability check — opens the ALSA
+    pcm via aplay with ~1s of raw silence so a bad spec (syntax,
+    missing card, busy) is reported at RESOLUTION time with an
+    actionable error instead of silently degrading every play.
+    Returns (ok, note)."""
+    import shutil
+    import subprocess
+    if not spec or shutil.which("aplay") is None:
+        return True, "skipped"
+    try:
+        r = subprocess.run(
+            ["aplay", "-D", spec, "-t", "raw", "-f", "S16_LE",
+             "-r", "48000", "-c", "2", "-d", "1", "/dev/zero"],
+            capture_output=True, timeout=timeout_s)
+        if r.returncode == 0:
+            return True, "opened"
+        err = (r.stderr or r.stdout or b"").decode(
+            "utf8", "replace").strip()
+        return False, (err.splitlines() or ["aplay failed"])[-1]
+    except subprocess.TimeoutExpired:
+        return False, "probe timed out"
+    except OSError as e:
+        return False, f"probe unavailable: {e}"
 
 
 def resolve_output_device(acfg):
@@ -827,9 +860,11 @@ def resolve_output_device(acfg):
     audio went to PipeWire/HDMI while the mixer pinned the USB card).
 
     When ``output_share`` is on (default) the resolved hardware id is
-    promoted to the shared ``plug:dmix:`` endpoint so MediaEngine,
+    promoted to the shared ``dmix:`` endpoint so MediaEngine,
     AudioEngine and the dual-player pool can play concurrently
-    instead of contending for exclusive hardware access.
+    instead of contending for exclusive hardware access; the endpoint
+    is opened once (silent aplay probe) and falls back to direct
+    access with an actionable warning if it cannot be opened.
 
     Returns {"spec", "resolved", "info"}; `resolved` is the ALSA id
     to hand libvlc (the shared endpoint when sharing applies) or None
@@ -854,8 +889,18 @@ def resolve_output_device(acfg):
             endpoint = to_shared_endpoint(rid)
             if endpoint != rid:
                 info["endpoint"] = endpoint
-                log.info("audio: shared endpoint %r → %r", rid,
-                         endpoint)
+                ok, note = _probe_endpoint(endpoint)
+                info["endpoint_probe"] = note
+                if ok:
+                    log.info("audio: shared endpoint %r → %r (%s)",
+                             rid, endpoint, note)
+                else:
+                    log.warning(
+                        "audio: shared endpoint %r failed (%s) — "
+                        "falling back to direct access %r; concurrent "
+                        "streams may contend (EBUSY)", endpoint, note,
+                        rid)
+                    endpoint = rid
         return {"spec": spec, "resolved": endpoint, "info": info}
     log.warning("audio: commissioned output %r absent (%s) — using "
                 "'default'", spec, info.get("reason"))

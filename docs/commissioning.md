@@ -90,19 +90,24 @@ hardware**. Simulated paths are covered by `tests/test_audio.py`.
   name; `null` = system default). Restart runtime; `/audio/status`
   shows `backend: libvlc`.
 - `audio.output_share: true` (default) promotes the resolved spec to
-  the shared endpoint `plug:dmix:CARD=…,DEV=…` — concurrent libVLC
+  the shared endpoint `dmix:CARD=…,DEV=…` — concurrent libVLC
   streams mix in software; a raw `plughw:`/`hw:` device is EXCLUSIVE
   and later streams fail `Device or resource busy`. Set `false` only
-  for a dedicated single-stream output.
+  for a dedicated single-stream output. (ALSA caveat: `dmix` does
+  not resample — all streams must agree on the established slave
+  rate; and `snd_pcm_pause` is unsupported, which is benign —
+  libvlc pauses still hold video.)
 
 ### 2a. Shared-endpoint hardware validation (before runtime deploy)
 ```bash
 sudo systemctl stop magicmirror-runtime
 sudo -u rick env MM_STREAMS=2 \
-  MM_AUDIO_DEVICE='plug:dmix:CARD=Device_1,DEV=0' \
+  MM_AUDIO_DEVICE='dmix:CARD=Device_1,DEV=0' \
+  MM_MEDIA1=<dialogue-clip.mp4> MM_MEDIA2=<ambience-clip.mp4> \
   MM_NO_VIDEO=1 \
   bash scripts/audio_isolation_test.sh <media-file> 10
-# expect: BOTH streams report pcm_fds=[...] and audible output.
+# expect: BOTH streams report pcm_fds=[...] and audible output;
+# different files prove distinguishable mixing.
 # With plughw:… the second stream fails 'Device or resource busy' —
 # that contrast proves dmix is doing the mixing.
 sudo systemctl start magicmirror-runtime

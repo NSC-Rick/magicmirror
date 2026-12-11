@@ -291,6 +291,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     playback processes through the configured endpoint; with
     `plug:dmix:` every stream must hold a PCM fd (the hardware
     validation for the contention fix).
+- **Defect #005 — endpoint syntax correction (rc.8)**: Pi validation
+  proved `plug:dmix:CARD=…` does NOT parse ('Unknown parameter
+  dmix:CARD' → Unknown PCM) while native `dmix:CARD=…` opened
+  cleanly and mixed two concurrent streams audibly with zero EBUSY.
+  `to_shared_endpoint` now emits the native `dmix:` form; the
+  `plug:` wrapper is dropped (VLC negotiates format/rate itself).
+  - **Endpoint probe**: `_probe_endpoint` opens the promoted spec
+    via `aplay` with ~1s of raw silence at resolution time — a bad
+    endpoint reports an actionable error and falls back to direct
+    access instead of silently degrading every play.
+  - `dmix` caveats (Pi-validated): `snd_pcm_pause` unsupported —
+    benign, libvlc-level pause still holds the decode pipeline
+    (frame hold intact); no resampling — concurrent streams must
+    share the established slave rate.
+  - Isolation script: per-stream media files (`MM_MEDIA1..4`) so
+    mixing is audibly distinguishable + the same silent aplay
+    endpoint probe the runtime runs.
 
 ### Added — Production Reports (Experience Designer)
 
