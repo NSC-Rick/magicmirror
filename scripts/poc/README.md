@@ -143,6 +143,35 @@ sudo -u rick env MM_CYCLES=5 MM_MASTER=0.6 \
 sudo systemctl start magicmirror-runtime
 ```
 
+## PoC B2 — predecoded audio (preferred; `poc_71_av_predecode.sh`)
+
+Physical results killed approach A: VLC amem delivers PCM at decode
+speed — 29.4% of dialogue was lost to queue saturation and ±980 ms
+resyncs. **B2 removes the callback path entirely**: libVLC plays
+video-only (`--no-audio` — no aout, no callback thread, no deadlock
+surface) while ffmpeg predecodes the embedded audio through the
+VALIDATED PoC-A `Source` mechanism — same decoder thread, prebuffer,
+pacing, lifecycle.
+
+- `PredecodedSource` = `Source` + `armed` gate: `take()` yields
+  silence until the player reports `State.Playing` — measured
+  `arm offset` is the co-start error (constant, not drift).
+- `ffprobe` reads the audio stream `start_time`; nonzero offsets get
+  silence frames prepended — original media timing preserved.
+- Sync truth: per-second `media_time` vs `audio_delivered` Δ (should
+  be a stable constant, not growing) + pcm-holder scan.
+- Gates: `preflight → mixer selftest → preselftest (arm/offset/EOF)
+  → smoketest (real ffmpeg+vlc init) → AV run`.
+
+```bash
+sudo -u rick bash scripts/poc/poc_71_av_predecode.sh   # 1 cycle @ 40%
+sudo -u rick env MM_CYCLES=5 MM_MASTER=0.6 \
+  bash scripts/poc/poc_71_av_predecode.sh            # endurance
+```
+
+`av_poc.py` is preserved for comparison — if B2 passes, the
+callback adapter is retired.
+
 **Defects fixed after the first physical run**:
 - `run()` now exits when the scenario completes (`mx.finish()` →
   ~200 ms drain tail → close) — the previous "external timeout" was
