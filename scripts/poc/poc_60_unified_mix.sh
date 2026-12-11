@@ -17,7 +17,13 @@
 
 set -u
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-PY="$REPO/runtime/venv/bin/python"
+# Interpreter selection: MM_POC_PY override → isolated .venv-poc →
+# runtime venv. PoC deps (numpy/audioop-lts) live in .venv-poc only —
+# production dependencies are never touched.
+PY="${MM_POC_PY:-}"
+[ -z "$PY" ] && [ -x "$REPO/.venv-poc/bin/python" ] && \
+  PY="$REPO/.venv-poc/bin/python"
+[ -z "$PY" ] && PY="$REPO/runtime/venv/bin/python"
 MEDIA="${MEDIA:-$HOME/magicmirror-data/media}"
 V1="${MM_VIDEO:-$MEDIA/SANTA-ASK-001-v01.mp4}"
 V2="${MM_VIDEO2:-$MEDIA/SANTA-LAUGH-001-v01.mp4}"
@@ -34,6 +40,10 @@ WHICH="${1:-both}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 echo "== PoC A — unified real-time mixer =="
+echo "   python: $PY ($("$PY" -V 2>&1))"
+echo "   deterministic regression (fake sink, no hardware):"
+"$PY" "$REPO/scripts/poc/mixer_poc.py" --selftest || {
+  echo "selftest FAILED — fix before hardware run"; exit 1; }
 echo "   v1=$V1"
 echo "   v2=$V2"
 echo "   sfx=$SFX  dev=$DEV  cycles=$CYCLES master=$MASTER"

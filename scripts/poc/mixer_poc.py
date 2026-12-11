@@ -49,7 +49,7 @@ def mix_engine():
 BUSES = ("master", "character_voice", "character_media",
          "ambience", "sfx", "music")
 DUCK_SOURCES = {"character_media", "character_voice"}  # duck owners
-DUCK_PCT = 0.70                            # non-dialogue bus cut
+DUCK_PCT = 0.55            # non-dialogue bus cut — bells stay audible
 
 stats = {"output_opens": 0, "writes": 0, "late_writes": 0,
          "aplay_underruns": 0, "src_underruns": 0,
@@ -131,10 +131,18 @@ class Source:
         self.buf = collections.deque()
         self.cap = 10                     # ~200 ms of decoded audio
         self.done = threading.Event()
+        self.eof = False                  # decoder reached end-of-file
         self.dec_err = None
         self.proc = None                  # ffmpeg child (for cleanup)
         self.thread = threading.Thread(
             target=self._decode, daemon=True)
+        # per-source contribution diagnostics
+        self.frames = 0                   # PCM frames consumed
+        self.nz = 0                       # frames containing audio
+        self.peak_in = 0                  # peak before gain
+        self.peak_out = 0                 # peak after gain+duck
+        self.rss = 0.0                    # sum of squares (RMS)
+        self.underruns = 0
 
     def start(self):
         self.state = "playing"
@@ -204,14 +212,17 @@ class Source:
         except Exception as e:
             self.dec_err = str(e)
             note(f"decoder src#{self.id}: {e}")
+        finally:
+            self.eof = True    # decoder exited — EOF, error or cancel
 
     def take(self):
-        """Pull one 20 ms frame or None (underrun/finished)."""
+        """Pull one 20 ms frame, None when finished, "empty" when the
+        playing source is genuinely starved (decoder alive, not EOF)."""
         if self.buf:
             return self.buf.popleft()
-        if self.dec_err or (not self.thread.is_alive() and
-                            not self.buf):
-            return None     # finished — caller transitions state
+        if self.eof or self.dec_err or self.done.is_set() or \
+                not self.thread.is_alive():
+            return None     # finished/cancelled — caller transitions
         return "empty"      # playing but starved → underrun
 
     def gain(self, now):
@@ -230,8 +241,27 @@ class Source:
                 self.fade_out_ms / 1000.0
 
 # ---------------------------------------------------------------- output
-def open_output(backend, device):
+class FakeSink:
+    """Deterministic output for --selftest: counts writes, never
+    blocks, no device needed."""
+    def __init__(self):
+        import io
+        self.stdin = io.BytesIO()
+        self.stderr = io.BytesIO()
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        pass
+
+
+def open_output(backend, device, fake=False):
     """Single physical stream owner. Returns Popen or raises."""
+    if fake:
+        stats["output_opens"] += 1
+        print("  output OPEN [fake]", flush=True)
+        return FakeSink()
     if backend == "alsa":
         cmd = ["aplay", "-q", "-t", "raw", "-f", "S16_LE",
                "-r", str(RATE), "-c", str(CH)]
@@ -266,10 +296,18 @@ class Mixer:
         self.backend, self.device = backend, device
         self.master = master
         self.sources = {}
+        self.history = []                 # sources that completed
         self.duck_override = {}           # bus -> pct (manual duck)
         self.running = False
+        self.quit_when_idle = False       # set by scenario end
+        self.tail_frames = 0
         self.out = None
         self.cycle_marks = []
+
+    def finish(self):
+        """Scenario complete — drain sources, write a short tail,
+        exit. Bounded termination, not timeout-driven."""
+        self.quit_when_idle = True
 
     def play(self, path, bus, vol, **kw):
         s = Source(path, bus, vol, **kw)
@@ -309,8 +347,8 @@ class Mixer:
             g *= 1.0 - DUCK_PCT             # auto duck on dialogue
         return g
 
-    def run(self, max_s):
-        self.out = open_output(self.backend, self.device)
+    def run(self, max_s, fake=False):
+        self.out = open_output(self.backend, self.device, fake=fake)
         threading.Thread(target=stderr_watch, args=(self.out,),
                          daemon=True).start()
         self.running = True
@@ -327,15 +365,33 @@ class Mixer:
                     if frag is None:
                         s.state = "finished"
                         s.done.set()
-                        print(f"  src#{sid} END {s.bus}", flush=True)
+                        self.history.append(s)
+                        print(f"  src#{sid} END {s.bus} "
+                              f"frames={s.frames} nz={s.nz} "
+                              f"underruns={s.underruns} "
+                              f"peak_in={s.peak_in} "
+                              f"peak_out={s.peak_out}", flush=True)
                         continue
                     if frag == "empty":
+                        s.underruns += 1
                         stats["src_underruns"] += 1
                         continue
                     g = self._eff_gain(s, now)
-                    if g <= 0.0:
-                        continue
-                    weighted.append((frag, g))
+                    s.frames += 1
+                    pi = peak(frag)
+                    s.peak_in = max(s.peak_in, pi)
+                    if pi:
+                        s.nz += 1
+                    if np is not None:
+                        a = np.frombuffer(frag, dtype="<i2")
+                        s.rss += float(
+                            np.square(a.astype(np.float64)).sum())
+                    elif audioop:
+                        s.rss += audioop.rms(frag, SW) ** 2
+                    if g > 0.0:
+                        s.peak_out = max(
+                            s.peak_out, int(pi * g))
+                        weighted.append((frag, g))
                     if s.state == "stopping" and \
                             now >= s.stop_at:
                         s.state = "finished"; s.done.set()
@@ -352,10 +408,16 @@ class Mixer:
                 if dt > 0.06:
                     stats["late_writes"] += 1
                 last_w = time.monotonic()
-                if not self.sources or all(
-                        s.state == "finished"
-                        for s in self.sources.values()):
-                    time.sleep(0.01)        # idle tick, stream stays open
+                idle = not self.sources or all(
+                    s.state == "finished"
+                    for s in self.sources.values())
+                if self.quit_when_idle and idle:
+                    self.tail_frames += 1
+                    if self.tail_frames >= 10:   # ~200 ms drain tail
+                        break
+                    continue
+                if idle:
+                    time.sleep(0.01)   # stream stays open during gaps
         finally:
             self.shutdown()
 
@@ -382,35 +444,86 @@ class Mixer:
         print("  output CLOSED", flush=True)
 
 # ---------------------------------------------------------------- scenario
+def wait_end(mx, sid, timeout_s):
+    """Block until source reaches 'finished' (or is gone). Returns
+    True on natural completion, False on timeout — deterministic
+    lifecycle verification, no fixed-duration assumptions."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        s = mx.sources.get(sid)
+        if s is None or s.state == "finished":
+            return True
+        time.sleep(0.05)
+    return False
+
 def scenario(mx, v1, v2, sfx, cycles):
-    """The PoC A acceptance script, repeated `cycles` times on ONE
-    open stream: dialogue + bells-in + vol adjust + duck + bells-out
-    + next clip — all without reopening the output."""
+    """The PoC A acceptance script on ONE open stream. Timing is
+    driven by ACTUAL source completion (wait_end), not fixed sleeps —
+    works for any asset length. Bells run at clearly-audible gain."""
     for c in range(cycles):
         print(f"\n=== cycle {c + 1}/{cycles} ===", flush=True)
         s1 = mx.play(v1, "character_media", 0.50)
-        time.sleep(1.2)
-        b = mx.play(sfx, "sfx", 0.30)
-        time.sleep(1.5)
-        mx.set_vol(b, 0.15)                 # independent gain
-        time.sleep(0.8)
-        mx.set_vol(b, 0.50)
-        time.sleep(0.8)
-        mx.duck("sfx", 0.85, hold_s=1.5)    # audible duck step
-        time.sleep(2.0)
-        mx.stop(b)                          # bells out, santa continues
         time.sleep(1.0)
-        s2 = mx.play(v2, "character_media", 0.50)  # seamless next
-        time.sleep(max(0, DURATION_HINT - 6.0))
+        b = mx.play(sfx, "sfx", 0.65)       # bells clearly audible
+        time.sleep(0.8)
+        mx.set_vol(b, 0.90)                 # independent gain, louder
+        time.sleep(0.8)
+        mx.duck("sfx", 0.80, hold_s=1.2)    # audible duck + release
+        time.sleep(1.6)
+        if not wait_end(mx, b, 8):          # bells may END naturally
+            mx.stop(b)                      # else remove mid-dialogue
+            wait_end(mx, b, 2)
+        wait_end(mx, s1, 15)                # dialogue completes fully
+        s2 = mx.play(v2, "character_media", 0.50)
+        wait_end(mx, s2, 15)                # full END before mark
         mx.mark(f"cycle-{c + 1}")
-        for sid in (s1, s2, b):
-            s = mx.sources.get(sid)
-            if s and s.state != "finished":
-                s.done.set()
-        mx.sources.clear()
-        time.sleep(0.3)
+        mx.sources = {k: v for k, v in mx.sources.items()
+                      if v.state != "finished"}
+    mx.finish()                             # bounded drain+exit
+
 
 DURATION_HINT = 9.0
+
+def _mk_wav(path, hz, dur_s=1.0):
+    import math
+    import struct
+    w = wave.open(path, "wb")
+    w.setframerate(RATE); w.setsampwidth(SW); w.setnchannels(CH)
+    w.writeframes(b"".join(
+        struct.pack("<hh", int(6000 * math.sin(
+            2 * math.pi * hz * i / RATE)),
+                    int(6000 * math.sin(
+            2 * math.pi * hz * i / RATE)))
+        for i in range(int(RATE * dur_s))))
+    w.close()
+
+def selftest():
+    """Deterministic regression: 3 synthetic WAVs + FakeSink.
+    Verifies COMPLETE source lifecycles and bounded termination —
+    run before any physical ALSA commissioning."""
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="mm-poc-")
+    v1, v2, sfx = (os.path.join(tmp, f"{n}.wav")
+                   for n in ("v1", "v2", "sfx"))
+    _mk_wav(v1, 330); _mk_wav(v2, 550); _mk_wav(sfx, 880)
+    mx = Mixer("fake", None, master=0.8)
+    scn = threading.Thread(target=scenario,
+                           args=(mx, v1, v2, sfx, 1), daemon=True)
+    t0 = time.monotonic()
+    scn.start()
+    mx.run(max_s=60, fake=True)
+    elapsed = time.monotonic() - t0
+    done = {s.id: s.state for s in mx.history}
+    alive = [s.id for s in mx.sources.values()
+             if s.state != "finished"]
+    print(f"\n==== SELFTEST ==== elapsed={elapsed:.1f}s "
+          f"writes={stats['writes']} opens={stats['output_opens']}")
+    print(f"completed sources: {sorted(done)} unfinished: {alive}")
+    ok = (elapsed < 60 and stats["output_opens"] == 1
+          and len(done) == 3 and not alive
+          and stats["writes"] > 0 and not stats["errors"])
+    print(f"RESULT selftest: {'PASS' if ok else 'FAIL'}")
+    sys.exit(0 if ok else 1)
 
 def preflight(args):
     """Dependency check with actionable errors — runs before ANY
@@ -423,6 +536,10 @@ def preflight(args):
             "`pip install audioop-lts` (Py3.13 audioop shim); "
             "falling back to pure-python mixing (slow)")
     for f in (args.video1, args.video2, args.sfx):
+        if not f:
+            errs.append("required: --video1/--video2/--sfx "
+                        "(or --selftest)")
+            break
         if not os.path.isfile(f):
             errs.append(f"missing media: {f}")
         elif not f.lower().endswith(".wav") and \
@@ -449,13 +566,17 @@ def main():
                     default="alsa")
     ap.add_argument("--device",
                     default="plughw:CARD=Device_1,DEV=0")
-    ap.add_argument("--video1", required=True)
-    ap.add_argument("--video2", required=True)
-    ap.add_argument("--sfx", required=True)
+    ap.add_argument("--video1")
+    ap.add_argument("--video2")
+    ap.add_argument("--sfx")
     ap.add_argument("--cycles", type=int, default=5)
     ap.add_argument("--max-s", type=float, default=240)
     ap.add_argument("--master", type=float, default=0.6)
+    ap.add_argument("--selftest", action="store_true",
+                    help="fake-sink regression, no hardware needed")
     a = ap.parse_args()
+    if a.selftest:
+        selftest()
     preflight(a)
 
     mx = Mixer(a.backend, a.device, master=a.master)
@@ -485,6 +606,14 @@ def main():
           f"src={stats['src_underruns']} late={stats['late_writes']}")
     print(f"limiter      : {stats['limiter_events']} frames")
     print(f"errors       : {stats['errors'] or 'none'}")
+    print("---- source contribution table ----")
+    print(f"{'id':>3} {'bus':<16} {'state':<9} {'frames':>6} "
+          f"{'nz':>6} {'undr':>4} {'pk_in':>6} {'pk_out':>6} {'rms':>7}")
+    for s in mx.history + list(mx.sources.values()):
+        rms = int((s.rss / max(1, s.frames * SAMPLES)) ** 0.5)
+        print(f"{s.id:>3} {s.bus:<16} {s.state:<9} {s.frames:>6} "
+              f"{s.nz:>6} {s.underruns:>4} {s.peak_in:>6} "
+              f"{s.peak_out:>6} {rms:>7}")
     print(f"RESULT mixer[{a.backend}]: "
           f"{'PASS' if ok else 'FAIL'}")
     sys.exit(0 if ok else 1)

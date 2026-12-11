@@ -110,5 +110,25 @@ The wrapper enforces `timeout -s TERM -k 10 $MM_MAX_S` (default 120s)
 around every backend run; the mixer additionally self-terminates at
 `--max-s` and kills all decoder/output children on shutdown.
 
+**Interpreter selection**: `MM_POC_PY=/path/to/python` overrides;
+else `./.venv-poc/bin/python` is used when present (the isolated PoC
+venv holding numpy); else the runtime venv. The runtime is never
+modified. The wrapper runs `mixer_poc.py --selftest` first — a
+deterministic fake-sink regression (3 synthetic WAVs, complete
+START→END lifecycles, bounded exit) — and aborts if it fails.
+
+**Defects fixed after the first physical run**:
+- `run()` now exits when the scenario completes (`mx.finish()` →
+  ~200 ms drain tail → close) — the previous "external timeout" was
+  the mixer writing silence forever, not a device wedge.
+- Scenario timing is driven by `wait_end()` on ACTUAL source
+  completion — the fixed ~10 s mark/clear was killing src#3 mid-play
+  (its END could never log). Sources now complete fully per cycle.
+- Tail-drain "empty" takes were mislabeled underruns — a real `eof`
+  flag now separates EOF from genuine decoder starvation.
+- Bells audibility: sfx vol 0.65→0.90, DUCK_PCT 70%→55%, plus a
+  per-source contribution table (frames/nz/underruns/peak_in/
+  peak_out/RMS) proving each cue's presence in the mix.
+
 Prefers `/tmp/mm-audio-test.wav` + `/tmp/mm-bells-test.wav` (reduced
 amplitude) when present; override with `MM_VIDEO`/`MM_SFX`.
