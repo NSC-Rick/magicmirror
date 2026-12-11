@@ -89,6 +89,24 @@ hardware**. Simulated paths are covered by `tests/test_audio.py`.
 - Set `audio.output_device` in `runtime/config.yaml` (ALSA/VLC device
   name; `null` = system default). Restart runtime; `/audio/status`
   shows `backend: libvlc`.
+- `audio.output_share: true` (default) promotes the resolved spec to
+  the shared endpoint `plug:dmix:CARD=…,DEV=…` — concurrent libVLC
+  streams mix in software; a raw `plughw:`/`hw:` device is EXCLUSIVE
+  and later streams fail `Device or resource busy`. Set `false` only
+  for a dedicated single-stream output.
+
+### 2a. Shared-endpoint hardware validation (before runtime deploy)
+```bash
+sudo systemctl stop magicmirror-runtime
+sudo -u rick env MM_STREAMS=2 \
+  MM_AUDIO_DEVICE='plug:dmix:CARD=Device_1,DEV=0' \
+  MM_NO_VIDEO=1 \
+  bash scripts/audio_isolation_test.sh <media-file> 10
+# expect: BOTH streams report pcm_fds=[...] and audible output.
+# With plughw:… the second stream fails 'Device or resource busy' —
+# that contrast proves dmix is doing the mixing.
+sudo systemctl start magicmirror-runtime
+```
 
 ### 3. Individual bus playback
 - Audio Lab → Sound Designer → pick asset + bus → **Test on Runtime**

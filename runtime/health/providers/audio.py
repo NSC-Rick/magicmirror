@@ -43,6 +43,12 @@ class AudioHealthProvider(DiagnosticProvider):
             try:
                 from ...hw_ids import resolve_playback
                 rid, _ = resolve_playback(res["spec"])
+                if rid:
+                    from ...audio_engine import to_shared_endpoint
+                    share = (self.engine.config or {}).get(
+                        "output_share", True) if getattr(
+                            self.engine, "config", None) else True
+                    rid = to_shared_endpoint(rid) if share else rid
             except Exception:
                 rid = None
             if rid != self._last_resolved:
@@ -141,10 +147,16 @@ class AudioHealthProvider(DiagnosticProvider):
                     "system default routing")
         if tracker is not None and \
                 getattr(tracker, "status", None) in ("active",
-                                                     "paused") and \
-                audio_tracks == 0:
-            warnings.append("playing clip reports 0 audio tracks — "
-                            "file has no audio stream")
+                                                     "paused"):
+            if audio_tracks == 0:
+                warnings.append("playing clip reports 0 audio tracks "
+                                "— file has no audio stream")
+            probe = (media_apply or {}).get("probe") or {}
+            if probe.get("tracks") and \
+                    probe.get("playback_open") is False:
+                warnings.append(
+                    "clip playing with no PCM playback handle — "
+                    "audio output failed to open (contention?)")
 
         return {
             "info": {"backend": snap.get("backend"),

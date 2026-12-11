@@ -56,7 +56,7 @@ detect_env() {
 }
 detect_env || true
 
-echo "== audio isolation test (rc.6 — instance-flag pin) =="
+echo "== audio isolation test (rc.7 — instance-flag + dmix) =="
 echo "user: $(id -un)   media: $MEDIA   dur: ${DUR}s"
 echo "device: ${DEV:-<unset — system default>}"
 echo "env: WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-<none>} " \
@@ -65,15 +65,30 @@ echo "env: WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-<none>} " \
 [ -n "$MEDIA" ] && [ -f "$MEDIA" ] || \
   { echo "ERROR: media file required: $0 <file> [seconds]" >&2; exit 2; }
 
-MM_AUDIO_DEVICE="$DEV" MM_NO_VIDEO="${MM_NO_VIDEO:-}" \
-"$VENV_PY" - "$MEDIA" "$DUR" <<'PY'
+# MM_STREAMS=N runs N concurrent playback processes — the rc.7 dmix
+# validation: with 'plug:dmix:CARD=…' ALL streams must be audible /
+# hold a PCM handle; with 'plughw:…' the second stream fails EBUSY.
+run_one() {   # $1 = stream label
+  MM_AUDIO_DEVICE="$DEV" MM_NO_VIDEO="${MM_NO_VIDEO:-}" \
+  "$VENV_PY" - "$MEDIA" "$DUR" "$1" <<'PY'
 import sys, time, os
 import vlc
 
-path, dur = sys.argv[1], float(sys.argv[2])
+path, dur, label = sys.argv[1], float(sys.argv[2]), sys.argv[3]
 dev = os.environ.get("MM_AUDIO_DEVICE") or None
 
-print("libvlc:", vlc.libvlc_get_version().decode())
+def pcm_fds():
+    try:
+        return [os.readlink(f"/proc/self/fd/{f}")
+                for f in os.listdir("/proc/self/fd")
+                if os.path.exists(f"/proc/self/fd/{f}") and
+                os.readlink(f"/proc/self/fd/{f}").startswith(
+                    "/dev/snd/pcmC") and
+                os.readlink(f"/proc/self/fd/{f}").endswith("p")]
+    except OSError:
+        return []
+
+print(f"[{label}] libvlc:", vlc.libvlc_get_version().decode())
 
 # THE PROVEN CLI, in Python: aout + device AT INSTANCE CONSTRUCTION.
 args = ["--no-video-title-show", "--verbose=1"]
@@ -81,26 +96,44 @@ if dev:
     args += ["--aout=alsa", f"--alsa-audio-device={dev}"]
 if os.environ.get("MM_NO_VIDEO"):
     args.append("--no-video")
-print("instance args:", " ".join(args))
+print(f"[{label}] instance args:", " ".join(args))
 inst = vlc.Instance(*args)
 
 p = inst.media_player_new()
 p.audio_set_volume(82)
 media = inst.media_new(path)
 p.set_media(media)
-print("play()…")
+print(f"[{label}] play()…")
 p.play()
 time.sleep(1.5)
-print(f"mid-play: state={p.get_state()} "
+print(f"[{label}] mid-play: state={p.get_state()} "
       f"tracks={p.audio_get_track_count()} "
       f"selected={p.audio_get_track()} "
-      f"mute={p.audio_get_mute()} vol={p.audio_get_volume()}")
+      f"mute={p.audio_get_mute()} vol={p.audio_get_volume()} "
+      f"pcm_fds={pcm_fds()}")
 time.sleep(max(0.0, dur - 1.5))
-print(f"end: state={p.get_state()} "
+print(f"[{label}] end: state={p.get_state()} "
       f"tracks={p.audio_get_track_count()} "
       f"selected={p.audio_get_track()} "
-      f"mute={p.audio_get_mute()} vol={p.audio_get_volume()}")
+      f"mute={p.audio_get_mute()} vol={p.audio_get_volume()} "
+      f"pcm_fds={pcm_fds()}")
 p.set_pause(0)
 p.stop()
-print("done — was audio audible?")
+print(f"[{label}] done — was audio audible?")
 PY
+}
+
+STREAMS="${MM_STREAMS:-1}"
+if [ "$STREAMS" -gt 1 ] 2>/dev/null; then
+  echo "== concurrent-streams validation: $STREAMS streams via " \
+    "${DEV:-<default>} =="
+  echo "   plug:dmix:CARD=… must hold a PCM fd on EVERY stream;"
+  echo "   plughw:… exclusive access fails EBUSY on stream 2+."
+  for i in $(seq 1 "$STREAMS"); do
+    run_one "s$i" &
+  done
+  wait
+  echo "== concurrent run complete =="
+  exit 0
+fi
+run_one "main"

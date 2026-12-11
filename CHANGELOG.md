@@ -263,6 +263,34 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - `audio_isolation_test.sh` is now a faithful Python port of the
     proven cvlc command (device at instance construction;
     `MM_NO_VIDEO=1` for audio-only runs).
+- **Defect #005 — experience audio contention (rc.7)**: the rc.6
+  pin was proven but `plughw:` opens the hardware EXCLUSIVELY — the
+  first aout to acquire it wins; every later stream (Experience
+  ambience/music/SFX, the dual-player pool, preloads, transitions)
+  failed `Device or resource busy`, and a wedged player stayed
+  broken until Runtime restart.
+  - **Shared ALSA dmix endpoint**: `audio.output_share` (default
+    true) promotes the resolved card spec `plughw:CARD=…` →
+    `plug:dmix:CARD=…` at `resolve_output_device` — software mixing
+    + per-client rate/format conversion with NO asound.conf and no
+    OS-level change (stock ALSA ships the `dmix` def). MediaEngine
+    and AudioEngine keep the rc.6 instance-flag mechanism — it now
+    targets the shared endpoint. `info["device"]` preserves the raw
+    hardware id for diagnostics; hot-plug re-resolution wraps to
+    the endpoint form too.
+  - **PCM-fd ground truth**: `_probe_audio_tracks` now also scans
+    `/proc/self/fd` for open `pcmC*D*p` handles — `playing` with
+    audio tracks but zero PCM fds = aout failed to open (tracks/
+    selected/volume lie — rc.5 proved it). Two consecutive zero
+    readings mark the slot broken; `_exec_play` rebuilds the player
+    ONCE on the next play (bounded recovery, no retry storm) and
+    `audio_output.failures` counts occurrences. Health surfaces a
+    "no PCM playback handle" warning — 'video playing' is no longer
+    audio health evidence.
+  - `audio_isolation_test.sh` gains `MM_STREAMS=N` — N concurrent
+    playback processes through the configured endpoint; with
+    `plug:dmix:` every stream must hold a PCM fd (the hardware
+    validation for the contention fix).
 
 ### Added — Production Reports (Experience Designer)
 

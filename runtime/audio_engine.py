@@ -790,14 +790,51 @@ class AudioEngine:
         self.backend.shutdown()
 
 
+# Direct-access ALSA plugin heads whose params can be handed to the
+# shared software mixer. `dmix:` itself is promoted so callers get the
+# `plug:` conversion wrapper too.
+_MIXABLE_HEADS = ("hw", "plughw", "dmix", "sysdefault", "front")
+
+
+def to_shared_endpoint(spec):
+    """Promote a direct ALSA card spec to the shared software-mixing
+    endpoint ``plug:dmix:<params>``.
+
+    Concurrent libVLC streams on a raw hw device collide with EBUSY —
+    the first aout holds the hardware exclusively and every later
+    stream fails 'Device or resource busy' (defect #005, rc.6:
+    experiences + AudioEngine + dual-player preloads all contend).
+    Stock ALSA ships the ``dmix`` pcm definition — ``plug:`` adds the
+    per-client rate/format conversion VLC needs — so this endpoint
+    works with NO asound.conf and no OS-level changes. All clients of
+    the same card/device share one IPC-keyed mixer.
+
+    Abstract specs (``default``, anything already ``plug:``-wrapped or
+    non-card) pass through unchanged.
+    """
+    if not spec or spec == "default" or spec.startswith("plug:"):
+        return spec
+    head, sep, params = spec.partition(":")
+    if sep and head in _MIXABLE_HEADS and "CARD=" in params:
+        return f"plug:dmix:{params}"
+    return spec
+
+
 def resolve_output_device(acfg):
     """Resolve the commissioned output spec ONCE — the mixer backend
     and the media playback path MUST pin the same device or one of
     them silently follows the system default (defect #005: video
     audio went to PipeWire/HDMI while the mixer pinned the USB card).
 
-    Returns {"spec", "resolved", "info"}; `resolved` is the concrete
-    ALSA id or None (route via system default).
+    When ``output_share`` is on (default) the resolved hardware id is
+    promoted to the shared ``plug:dmix:`` endpoint so MediaEngine,
+    AudioEngine and the dual-player pool can play concurrently
+    instead of contending for exclusive hardware access.
+
+    Returns {"spec", "resolved", "info"}; `resolved` is the ALSA id
+    to hand libvlc (the shared endpoint when sharing applies) or None
+    (route via system default); `info["device"]` keeps the raw
+    hardware id for diagnostics.
     """
     spec = acfg.get("output_device")
     if not spec:
@@ -811,7 +848,15 @@ def resolve_output_device(acfg):
         if rid != spec:
             log.info("audio: output %r → %r (%s)",
                      spec, rid, info.get("reason"))
-        return {"spec": spec, "resolved": rid, "info": info}
+        info["device"] = rid
+        endpoint = rid
+        if acfg.get("output_share", True):
+            endpoint = to_shared_endpoint(rid)
+            if endpoint != rid:
+                info["endpoint"] = endpoint
+                log.info("audio: shared endpoint %r → %r", rid,
+                         endpoint)
+        return {"spec": spec, "resolved": endpoint, "info": info}
     log.warning("audio: commissioned output %r absent (%s) — using "
                 "'default'", spec, info.get("reason"))
     return {"spec": spec, "resolved": None, "info": info}

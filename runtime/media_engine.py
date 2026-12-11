@@ -409,7 +409,13 @@ class LibVlcBackend(PlayerBackend):
             "aout": self._aout,
             "applied": None,          # True/False after first pin
             "error": None,
-            "method": "instance-flag"}
+            "method": "instance-flag",
+            "failures": 0}            # aout-open failures observed
+        # slots whose aout failed to open (playback 'active' with no
+        # PCM handle) — rebuilt once on their next play.
+        self._audio_broken = set()
+        self._zero_pcm = {}           # slot → consecutive zero-fd
+                                      # readings
         tracker.audio_output = self._audio_apply  # shared — mutations
                                                   # reach the snapshot
         # --verbose=1 (not --quiet): warnings/errors — incl. ALSA aout
@@ -568,6 +574,26 @@ class LibVlcBackend(PlayerBackend):
             return
         self._probe_audio_tracks(idx)
 
+    @staticmethod
+    def _pcm_playback_fds():
+        """PCM *playback* fds this process holds — real evidence that
+        an aout acquired the hardware. Defect #005 showed track
+        count/selection/volume all report 'fine' while the aout failed
+        (EBUSY on exclusive access) — the fd is the ground truth.
+        Returns list[str] or None on non-/proc systems."""
+        try:
+            out = []
+            for fd in os.listdir("/proc/self/fd"):
+                try:
+                    t = os.readlink(f"/proc/self/fd/{fd}")
+                except OSError:
+                    continue
+                if t.startswith("/dev/snd/pcmC") and t.endswith("p"):
+                    out.append(t)
+            return out
+        except OSError:
+            return None
+
     def _probe_audio_tracks(self, idx):
         """Executor-side audio truth for the playing clip — real track
         count, selected track, mute and volume. 'Device pinned' is not
@@ -596,6 +622,27 @@ class LibVlcBackend(PlayerBackend):
         except Exception:
             det["volume"] = None
         self._audio_apply["probe"] = det
+        # PCM-fd ground truth — 'playing' with an audio stream but no
+        # playback handle means the aout failed to open (contention
+        # under exclusive hw access was the rc.6 EBUSY). Two
+        # consecutive zero readings mark the slot broken; the next
+        # play on it rebuilds the player once — bounded, not a storm.
+        fds = self._pcm_playback_fds()
+        det["pcm_fds"] = None if fds is None else len(fds)
+        det["playback_open"] = None if fds is None else bool(fds)
+        if fds is not None and not fds and n:
+            cnt = self._zero_pcm[idx] = self._zero_pcm.get(idx, 0) + 1
+            if cnt >= 2 and idx not in self._audio_broken:
+                self._audio_broken.add(idx)
+                self._audio_apply["failures"] = \
+                    self._audio_apply.get("failures", 0) + 1
+                log.warning(
+                    "media audio: slot %d playing %d track(s) with NO "
+                    "PCM playback handle — aout failed to open; "
+                    "player rebuilt on next play", idx, n)
+        else:
+            self._zero_pcm[idx] = 0
+            self._audio_broken.discard(idx)
         if n is not None and n <= 0:
             log.warning("media audio: clip reports %d audio track(s)",
                         n)
@@ -607,10 +654,10 @@ class LibVlcBackend(PlayerBackend):
         else:
             log.info(
                 "media audio: tracks=%s selected=%s muted=%s "
-                "vol=%s dev=%r aout=%s",
+                "vol=%s dev=%r aout=%s pcm_fds=%s",
                 det.get("tracks"), det.get("selected"),
                 det.get("muted"), det.get("volume"),
-                self._audio_device, self._aout)
+                self._audio_device, self._aout, det["pcm_fds"])
 
     # -- libvlc event wiring -------------------------------------------------
 
@@ -1264,7 +1311,22 @@ class LibVlcBackend(PlayerBackend):
         t0 = time.monotonic()
         self._used_slots.add(slot)
         self._warm_slots.discard(slot)
+        self._zero_pcm[slot] = 0
         p = self._ensure_player(slot)
+        if slot in self._audio_broken:
+            # Bounded aout-failure recovery — the last clip on this
+            # slot 'played' with no PCM handle. A fresh player gets a
+            # fresh aout; one rebuild per failure, never a storm.
+            self._audio_broken.discard(slot)
+            try:
+                p.stop()
+                p.release()
+            except Exception:
+                pass
+            self._players.pop(slot, None)
+            p = self._ensure_player(slot)
+            log.info("media audio: rebuilt player slot %d after "
+                     "aout-open failure", slot)
         media = self._inst.media_new(spec["path"])
         for opt in spec["options"]:
             media.add_option(opt)

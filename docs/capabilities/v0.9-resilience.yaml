@@ -295,13 +295,24 @@ audio_output_contract:
     MediaEngine init; merged .audio.json overrides included; result
     shared via config.audio['resolved_output_device'] +
     ['output_resolution']"
-  media_backend: "--aout=alsa forced for concrete plughw:CARD= specs;
-    every player pinned at creation; hot-plug recovery re-pins live
-    players via executor (audio_repin)"
+  shared_endpoint: "output_share (default true) promotes the resolved
+    card spec to plug:dmix:CARD=...,DEV=... — software mixing so
+    concurrent libVLC streams coexist instead of EBUSY on exclusive
+    hw access; stock ALSA dmix def, NO asound.conf; info['device']
+    keeps the raw hardware id"
+  media_backend: "--aout=alsa + --alsa-audio-device=<endpoint> at
+    vlc.Instance construction (the cvlc-proven path); per-media
+    aout/alsa-audio-device options as second binding point; no
+    audio_output_device_set API (resets ALSA to default on 3.0)"
   diagnostics:
     playback_snapshot: "audio_output {requested, resolved, aout,
-      applied, error} + audio_tracks (real count probed on vout)"
-    health: "media_audio detail + pin-failure / 0-track warnings"
+      applied, error, method, failures, probe{tracks, selected,
+      muted, volume, pcm_fds, playback_open}} + audio_tracks"
+    pcm_truth: "playing with tracks but zero /dev/snd/pcmC*D*p fds =
+      aout failed; two consecutive zero readings mark the slot —
+      next play rebuilds the player once (bounded)"
+    health: "media_audio detail + pin-failure / 0-track /
+      no-PCM-handle warnings"
     readiness: "audio_output component (ok/degraded), not config-parse"
     appliance_diag: "fuser /dev/snd/pcm*, /proc/asound status"
 black_guard_state:

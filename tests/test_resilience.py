@@ -734,8 +734,10 @@ class TestAudioProvider:
         rec2 = p.collect()
         assert any(e["event_type"] == "device_recovered"
                    for e in rec2["events"])
+        # output_share defaults on → re-routed id is the shared
+        # dmix endpoint, not the raw exclusive-access spec.
         assert rt.audio.backend._device == \
-            "plughw:CARD=Device,DEV=0"
+            "plug:dmix:CARD=Device,DEV=0"
 
     def test_simulated_backend(self, tmp_path):
         rt = _rt_audio(tmp_path, {**SNAP_OK, "simulated": True})
@@ -1107,6 +1109,8 @@ class TestAudioOutputResolution:
         assert res["resolved"] is None and res["spec"] is None
 
     def test_concrete_spec_resolves(self, monkeypatch):
+        # output_share defaults on: resolved is the SHARED dmix
+        # endpoint; info keeps the raw hardware id.
         monkeypatch.setattr(
             "runtime.hw_ids.wait_for_device",
             lambda spec, kind, timeout_s:
@@ -1114,7 +1118,36 @@ class TestAudioOutputResolution:
                  {"reason": "resolved"}))
         res = audio_mod.resolve_output_device(
             {"output_device": "hw:3,0", "device_wait_s": 5})
+        assert res["resolved"] == "plug:dmix:CARD=Device_1,DEV=0"
+        assert res["info"]["device"] == "plughw:CARD=Device_1,DEV=0"
+        assert res["info"]["endpoint"] == \
+            "plug:dmix:CARD=Device_1,DEV=0"
+
+    def test_share_off_keeps_direct_spec(self, monkeypatch):
+        monkeypatch.setattr(
+            "runtime.hw_ids.wait_for_device",
+            lambda spec, kind, timeout_s:
+                ("plughw:CARD=Device_1,DEV=0",
+                 {"reason": "resolved"}))
+        res = audio_mod.resolve_output_device(
+            {"output_device": "hw:3,0", "output_share": False})
         assert res["resolved"] == "plughw:CARD=Device_1,DEV=0"
+
+    def test_shared_endpoint_promotion(self):
+        f = audio_mod.to_shared_endpoint
+        assert f("plughw:CARD=Device_1,DEV=0") == \
+            "plug:dmix:CARD=Device_1,DEV=0"
+        assert f("hw:CARD=Device_1,DEV=0") == \
+            "plug:dmix:CARD=Device_1,DEV=0"
+        assert f("dmix:CARD=Device_1,DEV=0") == \
+            "plug:dmix:CARD=Device_1,DEV=0"
+        # already-wrapped / abstract specs pass through
+        assert f("plug:dmix:CARD=Device_1,DEV=0") == \
+            "plug:dmix:CARD=Device_1,DEV=0"
+        assert f("default") == "default"
+        assert f(None) is None
+        assert f("pulse") == "pulse"
+        assert f("hw:3,0") == "hw:3,0"        # numeric — no CARD=
 
     def test_absent_device_falls_back_none(self, monkeypatch):
         monkeypatch.setattr(
@@ -1144,7 +1177,7 @@ class TestAudioOutputResolution:
 
 
 class TestMediaAudioPinning:
-    def _bare_backend(self, device="plughw:CARD=Device_1,DEV=0"):
+    def _bare_backend(self, device="plug:dmix:CARD=Device_1,DEV=0"):
         b = object.__new__(LibVlcBackend)
         b._audio_device = device
         b._aout = "alsa" if device else "auto"
@@ -1153,7 +1186,10 @@ class TestMediaAudioPinning:
                           "applied": bool(device and
                                           device != "default"),
                           "error": None,
-                          "method": "instance-flag"}
+                          "method": "instance-flag",
+                          "failures": 0}
+        b._audio_broken = set()
+        b._zero_pcm = {}
         b._tracker = PlaybackTracker("libvlc")
         b._players = {}
         return b
@@ -1168,7 +1204,8 @@ class TestMediaAudioPinning:
         b = self._bare_backend()
         opts = LibVlcBackend._audio_media_options(b)
         assert opts == ["aout=alsa",
-                        "alsa-audio-device=plughw:CARD=Device_1,DEV=0"]
+                        "alsa-audio-device=plug:dmix:"
+                        "CARD=Device_1,DEV=0"]
 
     def test_media_options_empty_without_device(self):
         b = self._bare_backend(device=None)
@@ -1185,8 +1222,10 @@ class TestMediaAudioPinning:
         LibVlcBackend._repin_audio_outputs(b)
         assert submitted == ["audio_repin"]
 
-    def test_live_probe_reports_audio_truth(self):
+    def test_live_probe_reports_audio_truth(self, monkeypatch):
         b = self._bare_backend()
+        monkeypatch.setattr(LibVlcBackend, "_pcm_playback_fds",
+                            staticmethod(lambda: ["/dev/snd/pcmC3D0p"]))
         p = type("P", (), {
             "audio_get_track_count": lambda s: 1,
             "audio_get_track": lambda s: 1,
@@ -1197,12 +1236,83 @@ class TestMediaAudioPinning:
         pr = b._audio_apply["probe"]
         assert pr["tracks"] == 1 and pr["selected"] == 1
         assert pr["muted"] is False and pr["volume"] == 82
+        assert pr["pcm_fds"] == 1 and pr["playback_open"] is True
         assert b._tracker.audio_tracks == 1
+        assert 0 not in b._audio_broken
+
+    def test_zero_pcm_marks_slot_broken(self, monkeypatch):
+        # 'playing' with tracks but no PCM handle = aout failed —
+        # two consecutive zero readings mark the slot for rebuild.
+        monkeypatch.setattr(LibVlcBackend, "_pcm_playback_fds",
+                            staticmethod(lambda: []))
+        b = self._bare_backend()
+        p = type("P", (), {
+            "audio_get_track_count": lambda s: 2,
+            "audio_get_track": lambda s: 1,
+            "audio_get_mute": lambda s: 0,
+            "audio_get_volume": lambda s: 82})()
+        b._players[0] = p
+        LibVlcBackend._probe_audio_tracks(b, 0)
+        assert 0 not in b._audio_broken          # one reading — not yet
+        LibVlcBackend._probe_audio_tracks(b, 0)
+        assert 0 in b._audio_broken
+        assert b._audio_apply["failures"] == 1
+        assert b._audio_apply["probe"]["playback_open"] is False
+
+    def test_zero_pcm_recovers_on_open(self, monkeypatch):
+        fds = iter([[], ["/dev/snd/pcmC3D0p"]])
+        monkeypatch.setattr(LibVlcBackend, "_pcm_playback_fds",
+                            staticmethod(lambda: next(fds)))
+        b = self._bare_backend()
+        p = type("P", (), {
+            "audio_get_track_count": lambda s: 2,
+            "audio_get_track": lambda s: 1,
+            "audio_get_mute": lambda s: 0,
+            "audio_get_volume": lambda s: 82})()
+        b._players[0] = p
+        LibVlcBackend._probe_audio_tracks(b, 0)
+        LibVlcBackend._probe_audio_tracks(b, 0)   # fd appears
+        assert b._zero_pcm[0] == 0
+        assert 0 not in b._audio_broken
 
     def test_track_probe_missing_player_safe(self):
         b = self._bare_backend()
         LibVlcBackend._probe_audio_tracks(b, 9)   # no slot — no crash
         assert b._tracker.audio_tracks is None
+
+    def test_exec_play_rebuilds_broken_slot(self):
+        # a slot flagged for aout failure is rebuilt exactly once on
+        # its next play — bounded recovery, not a retry storm.
+        b = self._bare_backend()
+        b._audio_broken.add(0)
+        b._zero_pcm = {0: 2}
+        b._used_slots = set()
+        b._warm_slots = set()
+        b._display_cfg = {"fullscreen": False}
+        b._active = 0
+        b._player = None
+        b.volume = 82
+        b._attach_events = lambda p, idx: None
+        released = []
+        old_p = type("P", (), {
+            "stop": lambda s: None,
+            "release": lambda s: released.append(1)})()
+        new_p = type("P", (), {
+            "audio_set_volume": lambda s, v: None,
+            "set_media": lambda s, m: None,
+            "play": lambda s: None})()
+        created = []
+        media = type("M", (), {"add_option": lambda s, o: None})()
+        b._inst = type("I", (), {
+            "media_new": lambda s, p: media,
+            "media_player_new":
+                lambda s: (created.append(1), new_p)[1]})()
+        b._players[0] = old_p
+        LibVlcBackend._exec_play(b, 0, {"path": "x.mp4",
+                                        "options": []})
+        assert released == [1] and created == [1]
+        assert b._players[0] is new_p
+        assert 0 not in b._audio_broken
 
 
 class TestPlaybackAudioDiagnostics:

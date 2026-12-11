@@ -45,6 +45,12 @@ display:
 audio:
   backend: auto            # auto | vlc | simulated
   # output_device: "plughw:CARD=Device,DEV=0"
+  # shared endpoint (default on): the resolved card spec is promoted
+  # to plug:dmix:CARD=...,DEV=... so concurrent libVLC streams
+  # (media players, transitions, ambience/music/sfx) MIX in software
+  # instead of failing EBUSY on exclusive hardware access. Set false
+  # for a dedicated single-stream output.
+  output_share: true
   device_wait_s: 10        # bounded USB-enumeration grace at boot
 
 # Guest interaction / mic capture (v0.9)
