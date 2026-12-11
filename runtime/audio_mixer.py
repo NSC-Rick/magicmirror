@@ -1,0 +1,703 @@
+"""Runtime unified PCM mixer — production port of the commissioned
+PoC A/B2 architecture (tag poc-c-accepted, commit 80cee2e).
+
+Architecture (physically validated on the Pi 5 + USB speaker):
+
+- ONE aplay child owns the single physical PCM stream for the entire
+  process lifetime. Every multi-client route to the hardware fails on
+  this platform — mixing happens in-process, never in dmix/pulse.
+- Independent MixSource decoders (ffmpeg → s16le/48k/stereo, wave
+  fast-path for native files) feed a 20 ms frame loop.
+- NumPy int32 accumulation + a soft-clip limiter protect the summed
+  signal; the limiter is the FINAL stage, not a gain policy.
+- Gain policy lives in AudioEngine (single volume authority): the
+  mixer applies the per-source effective gain it is given — no
+  independent duck/master policy here (PoC-internal duck() was a
+  commissioning convenience and is deliberately not ported).
+- `armed` + `start_offset_s` are the PoC-B2 predecode primitives:
+  a media-embedded source yields silence until armed (video 'playing'
+  event), and nonzero audio start_times become prepended silence so
+  original media timing is preserved.
+- Pause/resume preserves the logical position: a paused source
+  contributes silence WITHOUT consuming its buffer — buffered audio
+  and the sync relationship survive the pause.
+
+Every child process: stdin=DEVNULL (never the tty), stderr drained on
+a daemon thread (undrained stderr blocks ffmpeg at ~64 KB), bounded
+termination, reaped on completion and shutdown.
+"""
+
+import collections
+import io
+import logging
+import os
+import re
+import shutil
+import struct
+import subprocess
+import threading
+import time
+import wave
+
+log = logging.getLogger(__name__)
+
+RATE = 48000
+CH = 2
+SW = 2
+FRAME_MS = 20
+SAMPLES = RATE * CH * FRAME_MS // 1000
+FRAME_BYTES = SAMPLES * SW
+FRAME_PERIOD = FRAME_MS / 1000.0
+SILENCE = bytes(FRAME_BYTES)
+
+try:
+    import numpy as np
+except ImportError:                       # pragma: no cover
+    np = None
+try:
+    import audioop                        # removed in Python 3.13
+except ImportError:
+    audioop = None
+
+
+def mix_engine():
+    """Which frame-mix implementation is active — snapshot truth."""
+    return "numpy" if np is not None else \
+        ("audioop" if audioop else "pure-python")
+
+
+def peak(frag):
+    if np is not None:
+        a = np.frombuffer(frag, dtype="<i2")
+        return int(np.abs(a.astype(np.int32)).max(initial=0)) or 1
+    if audioop:
+        return audioop.max(frag, SW)
+    return max((abs(s) for s in memoryview(frag).cast("h")),
+               default=1) or 1
+
+
+def _mul(frag, g):
+    a = memoryview(frag).cast("h")
+    return b"".join(
+        struct.pack("<h", int(max(-32768, min(32767, int(s * g)))))
+        for s in a)
+
+
+def _sadd(a, b):
+    x = memoryview(a).cast("h"); y = memoryview(b).cast("h")
+    return b"".join(
+        struct.pack("<h", int(max(-32768, min(32767, x[i] + y[i]))))
+        for i in range(len(x)))
+
+
+def mix_frame(weighted):
+    """Sum pre-gained source fragments into one s16le frame.
+    Returns (frame_bytes, limiter_active). numpy: int32 accumulator,
+    soft-limit to full-scale then clip. Fallback: pairwise saturating
+    add + peak-estimate soft limit."""
+    if not weighted:
+        return SILENCE, False
+    if np is not None:
+        acc = np.zeros(SAMPLES, dtype=np.int32)
+        for frag, g in weighted:
+            acc += np.rint(
+                np.frombuffer(frag, dtype="<i2").astype(
+                    np.int32) * g).astype(np.int32)
+        peak_v = int(np.abs(acc).max())
+        limited = peak_v > 32767
+        if limited:
+            acc = np.rint(acc * (32767.0 / peak_v)).astype(np.int32)
+        return np.clip(acc, -32768, 32767).astype("<i2").tobytes(), \
+            limited
+    frame = bytearray(SILENCE)
+    peak_est = 0
+    for frag, g in weighted:
+        f = _mul(frag, g)
+        peak_est = min(65535, peak_est + peak(f))
+        frame[:] = _sadd(bytes(frame), f)
+    limited = peak_est > 32767
+    if limited:
+        frame = bytearray(_mul(bytes(frame), 32767.0 / peak_est))
+    return bytes(frame), limited
+
+
+# ------------------------------------------------------------------ probes
+def audio_stream_present(path):
+    """True when the media file carries an audio stream — decides
+    whether a predecoded source is attached at all."""
+    if shutil.which("ffprobe") is None:
+        return None                      # unknown — do not claim either
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=codec_type",
+             "-of", "csv=p=0", str(path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=5)
+        return "audio" in (r.stdout or "")
+    except Exception:
+        return None
+
+
+def audio_start_offset(path):
+    """Embedded audio stream start_time (s). Offset > 0 means silence
+    must precede the PCM so original media timing is preserved."""
+    if shutil.which("ffprobe") is None:
+        return 0.0
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=start_time",
+             "-of", "csv=p=0", str(path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=5)
+        v = (r.stdout or "").strip().split("\n")[0]
+        return max(0.0, float(v)) if v and v != "N/A" else 0.0
+    except Exception:
+        return 0.0
+
+
+def audio_duration_frames(path):
+    """Expected delivered PCM frames (duration * 50/s) for the
+    frames-delivered-vs-expected sync metric, or None."""
+    if shutil.which("ffprobe") is None:
+        return None
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=duration",
+             "-of", "csv=p=0", str(path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=5)
+        v = (r.stdout or "").strip().split("\n")[0]
+        dur = float(v) if v and v != "N/A" else 0.0
+        return int(dur * 50) if dur else None
+    except Exception:
+        return None
+
+
+def pcm_holders():
+    """PIDs holding any /dev/snd/pcm* handle — cross-process truth for
+    the single-owner invariant (the PCM fd lives in the aplay CHILD,
+    not this process)."""
+    holders = set()
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                for fd in os.listdir(f"/proc/{pid}/fd"):
+                    try:
+                        if os.readlink(
+                                f"/proc/{pid}/fd/{fd}").startswith(
+                                    "/dev/snd/pcm"):
+                            holders.add(int(pid))
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return holders
+
+
+# ------------------------------------------------------------------ source
+class MixSource:
+    """One logical cue: decoder thread → bounded ring of s16 frames.
+
+    armed=False (media-embedded audio) gates take() to silence until
+    the video player reports Playing — the PoC-B2 co-start primitive.
+    paused=True contributes silence without consuming the buffer —
+    position and buffered audio are preserved across resume.
+    """
+
+    _id = 0
+
+    def __init__(self, path, bus, vol=1.0, loop=False,
+                 armed=True, start_offset_s=0.0,
+                 frame_bytes=FRAME_BYTES):
+        MixSource._id += 1
+        self.id = MixSource._id
+        self.path, self.bus = str(path), bus
+        self.vol = float(vol)
+        self.loop = bool(loop)
+        self.armed = bool(armed)
+        self.state = "queued"        # queued|playing|paused|stopping|finished
+        self.t0 = time.monotonic()
+        self.armed_at = None
+        self.buf = collections.deque()
+        self.cap = 10                # ~200 ms decoded-ahead bound
+        self.min_fill = 5            # ~100 ms prebuffer gate
+        self.primed = False
+        self.done = threading.Event()
+        self.eof = False
+        self.dec_err = None
+        self.proc = None             # ffmpeg child (reaped on exit)
+        self.expected_frames = None  # ffprobe duration → accounting
+        # start_offset: prepend whole silence frames (PoC-B2 behavior)
+        self._offset_frames = int(round(start_offset_s * 50))
+        self._frame_bytes = frame_bytes
+        self.thread = threading.Thread(
+            target=self._decode, daemon=True,
+            name=f"mix-src-{self.id}")
+        # contribution diagnostics
+        self.frames = 0
+        self.nz = 0
+        self.peak_in = 0
+        self.peak_out = 0
+        self.rss = 0.0
+        self.underruns = 0
+        self.fills = 0
+        self.held = 0                # paused-frame count
+
+    def start(self):
+        self.state = "playing"
+        self.thread.start()
+
+    def arm(self):
+        """Release the armed gate — video player reached Playing."""
+        if not self.armed:
+            self.armed = True
+            self.armed_at = time.monotonic()
+            log.debug("src#%d armed (%s)", self.id,
+                      os.path.basename(self.path))
+
+    def cancel(self):
+        self.done.set()
+
+    def _iter_chunks(self):
+        """Yield raw s16le/48k/stereo byte chunks for the source."""
+        path = self.path
+        if path.lower().endswith(".wav"):
+            while True:
+                try:
+                    w = wave.open(path, "rb")
+                except wave.Error:
+                    break
+                try:
+                    if (w.getframerate(), w.getsampwidth(),
+                            w.getnchannels()) != (RATE, SW, CH):
+                        break           # non-native wav → ffmpeg
+                    while True:
+                        d = w.readframes(RATE // 2)
+                        if not d:
+                            break
+                        yield d
+                finally:
+                    w.close()
+                if not self.loop or self.done.is_set():
+                    return
+                continue                # wav loop: cheap re-open
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            raise RuntimeError("no ffmpeg and not a 48k s16 wav")
+        cmd = [ffmpeg, "-nostdin", "-v", "error"]
+        if self.loop:
+            cmd += ["-stream_loop", "-1"]   # gapless, ONE process
+        cmd += ["-i", path, "-f", "s16le", "-acodec", "pcm_s16le",
+                "-ar", str(RATE), "-ac", str(CH), "-"]
+        self.proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p = self.proc
+        # stderr MUST drain continuously — an undrained pipe fills at
+        # ~64 KB and blocks ffmpeg on write (physical finding).
+        self._err_tail = bytearray()
+
+        def _drain_err():
+            try:
+                for line in iter(p.stderr.readline, b""):
+                    self._err_tail += line
+                    del self._err_tail[:-8192]
+            except Exception:
+                pass
+        threading.Thread(target=_drain_err, daemon=True,
+                         name=f"mix-src-err-{self.id}").start()
+        try:
+            while True:
+                if self.done.is_set():
+                    return
+                d = p.stdout.read(RATE * CH * SW // 2)
+                if not d:
+                    break
+                yield d
+            rc = p.wait(timeout=5)
+            if rc != 0:
+                err = bytes(self._err_tail).decode(
+                    "utf8", "replace")[:200]
+                raise RuntimeError(f"ffmpeg rc={rc}: {err}")
+        finally:
+            self.proc = None
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    def _decode(self):
+        gen = self._iter_chunks()
+        try:
+            for chunk in gen:
+                if self.done.is_set():
+                    return
+                for i in range(0, len(chunk) - self._frame_bytes + 1,
+                               self._frame_bytes):
+                    self.buf.append(chunk[i:i + self._frame_bytes])
+                    while len(self.buf) > self.cap and \
+                            not self.done.is_set():
+                        time.sleep(0.005)   # backpressure bound
+                if self.done.is_set():
+                    return
+        except Exception as e:
+            self.dec_err = str(e)
+            log.warning("decoder src#%d failed: %s", self.id, e)
+        finally:
+            # Closing the generator runs its inner finally — a paused
+            # ffmpeg child (e.g. cancelled mid-stream) is reaped now,
+            # not at GC time.
+            gen.close()
+            self.eof = True
+
+    def take(self):
+        """Pull one 20 ms frame. Outcomes:
+          bytes   — a real frame
+          "fill"  — priming/unarmed/paused: contributes silence
+          None    — finished/cancelled (caller transitions state)
+          "empty" — genuine mid-stream starvation → underrun"""
+        if self.done.is_set():
+            # Cancelled/stopped — drain whatever was decoded, then
+            # report finished (PoC semantics: buffered frames are not
+            # discarded; a stopped cue ends with a ≤200 ms tail).
+            if self.buf:
+                return self.buf.popleft()
+            return None
+        if not self.armed:
+            return "fill"                # video not playing yet
+        if self.state == "paused":
+            self.held += 1
+            return "fill"                # silence; buffer preserved
+        if self._offset_frames > 0:
+            self._offset_frames -= 1
+            return SILENCE
+        if not self.primed:
+            if len(self.buf) >= self.min_fill or self.eof:
+                self.primed = True
+            else:
+                return "fill"            # still prebuffering
+        if self.buf:
+            return self.buf.popleft()
+        if self.eof or self.dec_err or not self.thread.is_alive():
+            return None
+        return "empty"
+
+    def position_frames(self):
+        """Frames the consumer has actually pulled — the logical PCM
+        position (pause/resume safe)."""
+        return self.frames
+
+
+class NullOutput:
+    """Deterministic output for tests — counts writes, never blocks,
+    no device. Interface-compatible with OutputStream."""
+    name = "null"
+
+    def __init__(self):
+        self.stdin = io.BytesIO()
+        self.stderr = io.BytesIO()
+        self.closed = False
+        self.writes = 0
+
+    def write(self, frame):
+        self.writes += 1
+        self.stdin.write(frame)
+
+    def alive(self):
+        return not self.closed
+
+    def close(self, grace_s=None):
+        self.closed = True
+
+
+class OutputStream:
+    """Single-owner ALSA output — ONE aplay child for the process
+    lifetime (the physically proven route; every multi-client path is
+    silent on the commissioned hardware)."""
+
+    name = "alsa"
+
+    def __init__(self, device, rate=RATE, channels=CH,
+                 on_underrun=None):
+        self.device = device
+        self.rate = rate
+        self.channels = channels
+        self.proc = None
+        self.on_underrun = on_underrun
+        self.open_count = 0
+        self.open()
+
+    def open(self):
+        aplay = shutil.which("aplay")
+        if not aplay:
+            raise RuntimeError("aplay not on PATH (alsa-utils)")
+        cmd = [aplay, "-q", "-t", "raw", "-f", "S16_LE",
+               "-r", str(self.rate), "-c", str(self.channels)]
+        if self.device:
+            cmd += ["-D", self.device]
+        p = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE)
+        threading.Thread(target=self._watch_stderr, args=(p,),
+                         daemon=True, name="alsa-out-err").start()
+        self.proc = p
+        self.open_count += 1
+        log.info("audio output OPEN (%s)", " ".join(cmd))
+
+    def _watch_stderr(self, p):
+        try:
+            for line in iter(p.stderr.readline, b""):
+                s = line.decode("utf8", "replace")
+                if re.search(r"underrun|xrun|broken", s, I):
+                    log.warning("alsa sink: %s", s.strip())
+                    if self.on_underrun:
+                        self.on_underrun(s.strip())
+                else:
+                    log.debug("aplay: %s", s.strip())
+        except Exception:
+            pass
+
+    @property
+    def stdin(self):
+        return self.proc.stdin
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def close(self, grace_s=3.0):
+        p, self.proc = self.proc, None
+        if p is None:
+            return
+        try:
+            p.stdin.close()
+            p.wait(timeout=grace_s)
+        except Exception:
+            try:
+                p.kill()
+                p.wait(timeout=2)
+            except Exception:
+                pass
+        log.info("audio output CLOSED")
+
+
+# ------------------------------------------------------------------ mixer
+class Mixer:
+    """20 ms frame loop: take each source, apply engine-provided gain,
+    sum, limit, write to the single output stream.
+
+    output_factory(device) -> output object with .stdin.write +
+    .alive() + .close() — injectable for tests (NullOutput).
+    The output stays OPEN for the process lifetime (idle ticks write
+    silence) — one ALSA connection throughout, per acceptance.
+    """
+
+    def __init__(self, device=None, output_factory=None,
+                 reopen_cooldown_s=5.0, now=None):
+        self.device = device
+        self._output_factory = output_factory or (
+            lambda dev: OutputStream(dev))
+        self._now = now or time.monotonic
+        self.sources = {}
+        self.history = []
+        self.out = None
+        self.running = False
+        self._stop = threading.Event()
+        self._thread = None
+        self._lock = threading.RLock()
+        # output supervision — throttled reopen, honest counters
+        self.reopen_cooldown_s = float(reopen_cooldown_s)
+        self._reopen_at = 0.0
+        self.reopens = 0
+        self.last_output_error = None
+        # instrumentation (names mirror the PoC acceptance matrix)
+        self.stats = {"output_opens": 0, "writes": 0, "late_writes": 0,
+                      "sink_underruns": 0, "src_underruns": 0,
+                      "limiter_events": 0, "errors": [],
+                      "out_peak": 0, "bytes": 0}
+        self.engine = mix_engine()
+
+    # ------------------------------------------------------------- output
+    def open_output(self):
+        self.out = self._output_factory(self.device)
+        self.stats["output_opens"] += 1
+
+    def _maybe_reopen(self):
+        """Bounded reopen — at most one attempt per cooldown. The PCM
+        holder set is the truth that an aout actually acquired
+        hardware."""
+        now = self._now()
+        if now < self._reopen_at:
+            return
+        self._reopen_at = now + self.reopen_cooldown_s
+        try:
+            self.open_output()
+            self.reopens += 1
+            self.last_output_error = None
+            log.warning("audio output reopened (attempt %d)",
+                        self.reopens)
+        except Exception as e:
+            self.last_output_error = str(e)
+            log.error("audio output reopen failed: %s", e)
+
+    # ------------------------------------------------------------- sources
+    def add(self, source):
+        with self._lock:
+            self.sources[source.id] = source
+        source.start()
+        return source.id
+
+    def remove(self, sid):
+        s = self.sources.pop(sid, None)
+        if s:
+            s.cancel()
+        return s
+
+    def set_gain(self, sid, vol):
+        s = self.sources.get(sid)
+        if s is not None:
+            s.vol = float(vol)
+
+    def get(self, sid):
+        return self.sources.get(sid)
+
+    # ------------------------------------------------------------- loop
+    def start(self):
+        if self.out is None:
+            self.open_output()
+        if self._thread and self._thread.is_alive():
+            return
+        self.running = True
+        self._thread = threading.Thread(
+            target=self._loop, daemon=True, name="pcm-mixer")
+        self._thread.start()
+
+    def _loop(self):
+        next_w = self._now()
+        last_w = next_w
+        while not self._stop.is_set():
+            now = self._now()
+            weighted = []
+            with self._lock:
+                items = list(self.sources.items())
+            for sid, s in items:
+                if s.state not in ("playing", "paused", "stopping"):
+                    continue
+                frag = s.take()
+                if frag is None:
+                    s.state = "finished"
+                    s.done.set()
+                    with self._lock:
+                        self.sources.pop(sid, None)
+                        self.history.append(s)
+                    if s.dec_err:
+                        self.stats["errors"].append(
+                            f"src#{sid}: {s.dec_err}")
+                    log.info("src#%d END %s frames=%d underruns=%d",
+                             sid, s.bus, s.frames, s.underruns)
+                    continue
+                if frag == "fill":
+                    s.fills += 1
+                    continue
+                if frag == "empty":
+                    s.underruns += 1
+                    self.stats["src_underruns"] += 1
+                    continue
+                g = s.vol
+                s.frames += 1
+                pi = peak(frag)
+                s.peak_in = max(s.peak_in, pi)
+                if pi:
+                    s.nz += 1
+                    s.peak_out = max(s.peak_out, int(pi * g))
+                if g > 0.0:
+                    weighted.append((frag, g))
+            frame, limited = mix_frame(weighted)
+            if limited:
+                self.stats["limiter_events"] += 1
+            fp = peak(frame)
+            self.stats["out_peak"] = max(self.stats["out_peak"], fp)
+            out = self.out
+            if out is not None and out.alive():
+                try:
+                    out.stdin.write(frame)
+                    out.stdin.flush()
+                    self.stats["writes"] += 1
+                    self.stats["bytes"] += len(frame)
+                except (BrokenPipeError, OSError) as e:
+                    self.last_output_error = str(e)
+                    self.stats["errors"].append(
+                        f"output write: {e}")
+                    log.error("audio output write failed: %s", e)
+            else:
+                self._maybe_reopen()
+            # 20 ms frame clock — explicit pacing (the sink's stdin
+            # buffer is not a reliable clock on its own).
+            dt = self._now() - last_w
+            if dt > 0.06:
+                self.stats["late_writes"] += 1
+            next_w += FRAME_PERIOD
+            delay = next_w - self._now()
+            if delay > 0:
+                self._stop.wait(delay)
+            elif delay < -FRAME_PERIOD:
+                next_w = self._now()       # resync after a stall
+            last_w = self._now()
+        self.running = False
+
+    # ------------------------------------------------------------- lifecycle
+    def stop_all(self):
+        with self._lock:
+            sources = list(self.sources.values())
+        for s in sources:
+            s.cancel()
+
+    def finish(self, drain_s=0.2):
+        """Bounded teardown: cancel sources, drain a short tail,
+        close the output, reap children. Total bound ~3s."""
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2.0)
+        self.stop_all()
+        if self.out is not None:
+            self.out.close(grace_s=3.0)
+            self.out = None
+        # join decoder threads — bounded; children were killed above
+        for s in self.history + list(self.sources.values()):
+            if s.thread.is_alive():
+                s.thread.join(timeout=1.0)
+        self.running = False
+
+    # ------------------------------------------------------------- info
+    def snapshot(self):
+        with self._lock:
+            sources = [self._src_row(s) for s in self.sources.values()]
+            hist = self.history[-20:]
+        return {
+            "engine": self.engine,
+            "device": self.device,
+            "output_open": bool(self.out and self.out.alive()),
+            "output_opens": self.stats["output_opens"],
+            "reopens": self.reopens,
+            "last_output_error": self.last_output_error,
+            "running": self.running,
+            "sources": sources,
+            "history": [self._src_row(s) for s in hist],
+            "stats": {k: (list(v) if isinstance(v, list) else v)
+                      for k, v in self.stats.items()},
+        }
+
+    @staticmethod
+    def _src_row(s):
+        return {"id": s.id, "bus": s.bus, "path": s.path,
+                "state": s.state, "armed": s.armed, "loop": s.loop,
+                "frames": s.frames, "expected": s.expected_frames,
+                "nz": s.nz, "underruns": s.underruns,
+                "fills": s.fills, "held": s.held,
+                "peak_in": s.peak_in, "peak_out": s.peak_out,
+                "vol": round(s.vol, 3), "error": s.dec_err}
