@@ -240,9 +240,14 @@ class MixSource:
         self.thread = threading.Thread(
             target=self._decode, daemon=True,
             name=f"mix-src-{self.id}")
-        # contribution diagnostics
+        # contribution diagnostics — Gate-B1 accounting: decoded is the
+        # producer total, frames the delivered total, discarded the
+        # post-cancel drained subset, end_reason why take() finished.
         self.frames = 0
         self.nz = 0
+        self.decoded = 0
+        self.discarded = 0
+        self.end_reason = None
         self.peak_in = 0
         self.peak_out = 0
         self.rss = 0.0
@@ -341,6 +346,7 @@ class MixSource:
                 for i in range(0, len(chunk) - self._frame_bytes + 1,
                                self._frame_bytes):
                     self.buf.append(chunk[i:i + self._frame_bytes])
+                    self.decoded += 1
                     while len(self.buf) > self.cap and \
                             not self.done.is_set():
                         time.sleep(0.005)   # backpressure bound
@@ -367,7 +373,14 @@ class MixSource:
             # report finished (PoC semantics: buffered frames are not
             # discarded; a stopped cue ends with a ≤200 ms tail).
             if self.buf:
+                self.discarded += 1
                 return self.buf.popleft()
+            if self.end_reason is None:
+                # eof/dec_err still win over the cancel that reaped the
+                # source — a clean EOF finished by pump-initiated
+                # shutdown must not masquerade as a stop.
+                self.end_reason = ("dec_err" if self.dec_err else
+                                   "eof" if self.eof else "cancelled")
             return None
         if not self.armed:
             return "fill"                # video not playing yet
@@ -385,6 +398,10 @@ class MixSource:
         if self.buf:
             return self.buf.popleft()
         if self.eof or self.dec_err or not self.thread.is_alive():
+            if self.end_reason is None:
+                self.end_reason = ("dec_err" if self.dec_err else
+                                   "eof" if self.eof else
+                                   "decoder-dead")
             return None
         return "empty"
 
@@ -598,8 +615,12 @@ class Mixer:
                     if s.dec_err:
                         self.stats["errors"].append(
                             f"src#{sid}: {s.dec_err}")
-                    log.info("src#%d END %s frames=%d underruns=%d",
-                             sid, s.bus, s.frames, s.underruns)
+                    log.info("src#%d END %s frames=%d underruns=%d "
+                             "decoded=%d nz=%d armed=%s fills=%d "
+                             "held=%d discarded=%d reason=%s",
+                             sid, s.bus, s.frames, s.underruns,
+                             s.decoded, s.nz, s.armed, s.fills,
+                             s.held, s.discarded, s.end_reason)
                     continue
                 if frag == "fill":
                     s.fills += 1
@@ -697,6 +718,9 @@ class Mixer:
         return {"id": s.id, "bus": s.bus, "path": s.path,
                 "state": s.state, "armed": s.armed, "loop": s.loop,
                 "frames": s.frames, "expected": s.expected_frames,
+                "decoded": s.decoded, "discarded": s.discarded,
+                "end_reason": s.end_reason,
+                "buffered": len(s.buf), "primed": s.primed,
                 "nz": s.nz, "underruns": s.underruns,
                 "fills": s.fills, "held": s.held,
                 "peak_in": s.peak_in, "peak_out": s.peak_out,

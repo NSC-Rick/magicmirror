@@ -437,3 +437,65 @@ def test_seq_deadline_arms_anyway(tmp_path, monkeypatch):
     assert rec["armed"] is False
     link.release(reason="test")
     eng.shutdown()
+
+
+# ------------------------------------------------ Gate B1: live-advance bug
+def test_next_item_without_queue_keeps_active_attach(tmp_path, monkeypatch):
+    """Gate B1 regression: an ordinary play() advances inside the one
+    vout via mlp.next() — libVLC fires MediaListPlayerNextItemSet with
+    NO queued attach. promote_next must NOT demote the live inst —
+    demoting it orphaned the armed source: silent playback then a
+    premature END when a later release killed the orphan."""
+    p = _wav(tmp_path / "clip.wav", dur_s=1.0)
+    eng = _engine()
+    link = _link(eng)
+    monkeypatch.setattr(link._am, "audio_stream_present", lambda p: True)
+    inst = link.attach(p, gen=1, media_type="video")
+    link.on_playing()                        # 'playing' arms the source
+    assert link.armed is True
+    link.promote_next()                      # spurious NextItemSet
+    assert link.inst is inst                 # still the active attach
+    assert link.src is not None and link.src.armed is True
+    assert link.armed is True
+    assert link._outgoing is None
+    link.release(reason="test")
+    eng.shutdown()
+
+
+def test_full_delivery_through_live_advance(tmp_path, monkeypatch):
+    """Gate B1 regression — delivery accounting on the real mix path:
+    a >1-chunk source (75 frames, past the 25-frame signature) must
+    deliver ALL expected frames after the in-vout advance events —
+    nonzero output for an audible fixture, natural 'eof' end reason,
+    zero discarded/cancelled frames."""
+    p = _wav(tmp_path / "clip.wav", dur_s=1.5)   # 75 frames > 25
+    eng = _engine()
+    link = _link(eng)
+    monkeypatch.setattr(link._am, "audio_stream_present", lambda p: True)
+    monkeypatch.setattr(link._am, "audio_duration_frames",
+                        lambda p: 75)
+    inst = link.attach(p, gen=5, media_type="video")
+    src = link.src
+    link.on_playing()                          # arm on 'playing'
+    link.promote_next()                        # the live-path NextItemSet
+    assert link.inst is inst and link.armed is True
+    # let the mixer consume the whole clip at real cadence
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        eng.pump()
+        if src.state == "finished":          # the loop's None-take —
+            break                            # end_reason is set there
+        time.sleep(0.05)
+    eng.pump()
+    assert src.state == "finished"
+    assert eng.backend.is_done(inst) is True
+    row = next((s for s in eng.backend.mixer.history
+                if s.id == src.id), src)
+    assert row.end_reason == "eof"
+    assert row.discarded == 0
+    # full delivery within rounding tolerance — zero underruns is NOT
+    # the success criterion; the expected audio must actually arrive.
+    assert abs(row.frames - 75) <= 2
+    assert row.nz > 0                          # audible fixture
+    assert abs(row.decoded - 75) <= 2
+    eng.shutdown()

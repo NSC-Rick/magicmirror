@@ -298,24 +298,30 @@ class AvLink:
         queued attach becomes the active one. The OUTGOING inst is kept
         alive — its PCM tail finishes naturally through the mixer
         (no discarded dialogue) until release()/the next attach."""
-        if self.inst is not None:
-            self._outgoing = {"inst": self.inst, "src": self.src}
-            self.inst = self.src = None
         nxt = self._next
+        if nxt is None:
+            return
         self._next = None
-        if nxt is not None:
-            self.inst = nxt["inst"]
-            self.src = nxt["src"]
-            self.armed = nxt["armed"]
-            self.comp_ms = 0
-            self._seq_pending = not nxt["armed"]
-            if nxt.get("t_arm") is not None:
-                self.b_arm_advance_ms = (time.monotonic()
-                                         - nxt["t_arm"]) * 1e3
-            self.last_tracks = None
-        else:
-            self.armed = False
-            self._seq_pending = False
+        if self.inst is not None:
+            prev_out = self._outgoing
+            if prev_out is not None:
+                # Chained promotes (3+ item list): the displaced
+                # outgoing tail is fully released — it would otherwise
+                # linger until natural EOF pops it.
+                try:
+                    self.engine.stop(inst_id=prev_out["inst"].id)
+                except Exception:
+                    pass
+            self._outgoing = {"inst": self.inst, "src": self.src}
+        self.inst = nxt["inst"]
+        self.src = nxt["src"]
+        self.armed = nxt["armed"]
+        self.comp_ms = 0
+        self._seq_pending = not nxt["armed"]
+        if nxt.get("t_arm") is not None:
+            self.b_arm_advance_ms = (time.monotonic()
+                                     - nxt["t_arm"]) * 1e3
+        self.last_tracks = None
 
     def set_av_sync_ms(self, ms):
         """Live calibration (Audio Lab): updates the compensation used
@@ -409,7 +415,8 @@ class AvLink:
             self.engine.stop(inst_id=inst.id)
         except Exception:
             pass
-        log.debug("av release gen=%s (%s)", self.gen, reason)
+        log.info("av release gen=%s inst=%s (%s)",
+                 self.gen, inst.id, reason)
 
     # ------------------------------------------------------------- info
     def snapshot(self):

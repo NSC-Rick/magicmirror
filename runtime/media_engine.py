@@ -513,6 +513,12 @@ class LibVlcBackend(PlayerBackend):
         self._mrls = []              # mrl per item — position ↔ TransSeq
         self._item_pos = 0           # NextItemSet counter → index
         self._next_queued = False    # a follow item exists → auto-advance
+        # Terminal events emitted by a superseded item (mlp.next() or a
+        # replaced list) can lag the new item's 'playing' — each
+        # initiated termination contributes one consumable stale event
+        # inside a bounded window.
+        self._superseded_stops = 0
+        self._superseded_until = 0.0
         self._holding = False        # end-of-clip frame held for next play
         self._geom_pending_timer = False  # single-flight geometry apply
         self._underlay_wanted = False
@@ -662,6 +668,25 @@ class LibVlcBackend(PlayerBackend):
             # vout. _item_pos drives TransSeq/rem bookkeeping without any
             # native call on this callback thread.
             self._item_pos += 1
+            # Every advance supersedes an item whose terminal event may
+            # lag — ours (mlp.next()) AND libvlc's auto-advances at
+            # queued seams. The window lets one stale 'stopped' pass
+            # harmlessly if libvlc simply never emits it.
+            self._superseded_stops = getattr(
+                self, "_superseded_stops", 0) + 1
+            self._superseded_until = time.monotonic() + 3.0
+        if name == "stopped" and \
+                getattr(self, "_superseded_stops", 0) and \
+                time.monotonic() < getattr(
+                    self, "_superseded_until", 0.0):
+            # Terminal event of an item we just replaced — it does not
+            # describe the live attach. Dropping it cannot lose a real
+            # stop: stop()/black()/release() apply lifecycle state
+            # synchronously and never rely on this event.
+            self._superseded_stops -= 1
+            log.info("dropping superseded-item stopped "
+                     "(%d pending)", self._superseded_stops)
+            return
         t = self._tracker
         if t.internal:
             # internal frames (black surface, test pattern): keep the
@@ -717,6 +742,16 @@ class LibVlcBackend(PlayerBackend):
                     # the event must not reach _on_event as "ended".
                     log.debug("item %d/%d ended — advancing in-list",
                               self._item_pos + 1, len(self._mrls))
+                    return
+                if t.duration_ms and t.position_ms is not None and \
+                        t.position_ms < t.duration_ms \
+                        - C.MEDIA_END_HOLD_EARLY_MS:
+                    # The live item is far from its end — this 'ended'
+                    # belongs to a superseded item (position/duration
+                    # are event-fed for the CURRENT item only).
+                    log.info("dropping superseded-item ended "
+                             "(pos=%sms dur=%sms)",
+                             t.position_ms, t.duration_ms)
                     return
                 t.status = C.PB_COMPLETED
                 self._finish()
@@ -1235,6 +1270,12 @@ class LibVlcBackend(PlayerBackend):
                 except Exception:           # next() on a paused player
                     pass                    # may not advance
                 advanced = self._mlp.next() >= 0
+                if advanced:
+                    # The superseded item's terminal event can lag the
+                    # new item's 'playing' — it is stale the moment it
+                    # arrives and must never reach the fresh AV attach.
+                    self._superseded_stops += 1
+                    self._superseded_until = time.monotonic() + 3.0
         if not advanced:
             self._fresh_list(media)
         if self._display_cfg.get("fullscreen", True):
@@ -1250,6 +1291,11 @@ class LibVlcBackend(PlayerBackend):
     def _fresh_list(self, media):
         """EXECUTOR-SIDE: replace the live list with a one-item list —
         the cold-start and queue-abandon path."""
+        if self._list is not None:
+            # Replacing a live list kills the old item — its terminal
+            # event may lag the replacement's 'playing'.
+            self._superseded_stops += 1
+            self._superseded_until = time.monotonic() + 3.0
         ml = self._inst.media_list_new()
         ml.add_media(media)
         self._list = ml
@@ -1274,6 +1320,9 @@ class LibVlcBackend(PlayerBackend):
                 media.add_option(opt)
             ml.add_media(media)
             self._mrls.append(media.get_mrl())
+        if self._list is not None:
+            self._superseded_stops += 1
+            self._superseded_until = time.monotonic() + 3.0
         self._list = ml
         self._item_pos = 0
         self._next_queued = len(specs) > 1

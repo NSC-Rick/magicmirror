@@ -2015,3 +2015,122 @@ def test_mid_list_item_end_is_not_completion(monkeypatch, tmp_path):
     _fire(backend, EVT.PLAYING)            # item B playing
     _fire(backend, EVT.ENDED)              # LAST item → completion
     assert tracker.status == "completed"
+
+
+# --------------------------------------------------------------------------
+# Gate B1 regression — the production silence (commit c6319c7 on Pi 5):
+# every play() after the dormant surface advances inside the ONE vout via
+# mlp.next(); libVLC emits MediaListPlayerNextItemSet for it AND the
+# superseded item's 'stopped' can lag the new item's 'playing'. The
+# production journal showed `src#N END frames=25 underruns=0` — the armed
+# source cancelled ~300 ms in. Root causes fixed: promote_next demoted
+# the live inst on any next_item (even with no queued attach), and a
+# superseded item's late terminal event reached _av_release once the
+# tracker left the STARTING window.
+# --------------------------------------------------------------------------
+
+def _gate_b1_stack(monkeypatch, tmp_path):
+    """MediaEngine (real LibVlcBackend on the stub vlc) + real
+    AudioEngine/MixerAudioBackend (NullOutput) + real AvLink wired via
+    attach_audio — the production playback path minus native VLC/ALSA."""
+    from runtime.media_engine import MediaEngine
+    from runtime.config import Config as RuntimeConfig
+    from runtime.audio_engine import AudioEngine, MixerAudioBackend
+    from runtime import audio_mixer as M
+
+    monkeypatch.setitem(sys.modules, "vlc", _fake_vlc_module())
+    cfg = RuntimeConfig({
+        "device_id": "t", "api_token": "t",
+        "media_dir": str(tmp_path / "m"),
+        "log_file": str(tmp_path / "l" / "r.log"),
+        "player": "libvlc", "state_timeouts": {},
+        "display": {"resolution": "600x1024",
+                    "persistent_underlay": False},
+        "audio": {"av_sync_ms": 0},
+    })
+    eng = MediaEngine(cfg)
+    aeng = AudioEngine(MixerAudioBackend(
+        output_factory=lambda d: M.NullOutput()), auto_thread=False)
+    eng.attach_audio(aeng)
+    # ffprobe is absent on this box — the attach probes are stubbed to
+    # what the Pi reports for an audible asset.
+    monkeypatch.setattr(M, "audio_stream_present", lambda p: True)
+    monkeypatch.setattr(M, "audio_start_offset", lambda p: 0.0)
+    monkeypatch.setattr(M, "audio_duration_frames", lambda p: 75)
+    return eng, aeng
+
+
+def _gate_b1_wav(path, dur_s=1.5, hz=330):
+    """Real 48k stereo s16 WAV — MixSource decodes it natively."""
+    import wave
+    import struct
+    import math
+    from runtime import audio_mixer as M
+    w = wave.open(str(path), "wb")
+    w.setframerate(M.RATE)
+    w.setsampwidth(M.SW)
+    w.setnchannels(M.CH)
+    w.writeframes(b"".join(
+        struct.pack("<hh",
+                    int(4000 * math.sin(2 * math.pi * hz * i / M.RATE)),
+                    int(4000 * math.sin(2 * math.pi * hz * i / M.RATE)))
+        for i in range(int(M.RATE * dur_s))))
+    w.close()
+    return str(path)
+
+
+def _wait(pred, timeout=5.0, tick=0.05):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if pred():
+            return True
+        time.sleep(tick)
+    return False
+
+
+def test_live_advance_does_not_orphan_or_kill_attach(
+        monkeypatch, tmp_path):
+    """B plays after A inside the one vout: NextItemSet must not demote
+    B's attach, A's delayed 'stopped' must not release it, and the full
+    expected PCM must be delivered — nonzero output for an audible
+    fixture, 'eof' end reason, nothing discarded."""
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    pa = _gate_b1_wav(tmp_path / "a.wav", dur_s=0.5)
+    pb = _gate_b1_wav(tmp_path / "b.wav", dur_s=1.5)
+    mp = eng.backend._inst.player.em          # fake player event mgr
+
+    # Clip A attaches + arms normally.
+    eng.play(pa, media_type="video")
+    eng.backend._exec.wait_idle()
+    mp.fire(1)                                 # MediaPlayerPlaying
+    assert _wait(lambda: eng._av.armed)
+
+    # Clip B supersedes: live advance via mlp.next() — the fake emits
+    # NextItemSet inside next(), then we deliver 'playing' and A's
+    # lagging 'stopped' exactly as libVLC did on the Pi.
+    eng.play(pb, media_type="video")
+    eng.backend._exec.wait_idle()
+    assert eng.backend._item_pos == 1          # advanced in-list
+    b_src = eng._av.src
+    b_inst = eng._av.inst
+    mp.fire(1)                                 # B 'playing'
+    assert _wait(lambda: eng._av.armed)
+    mp.fire(3)                                 # A's delayed 'stopped'
+    time.sleep(0.3)
+    assert eng._av.inst is b_inst              # not released
+    assert eng._av.src is b_src and b_src.armed is True
+    assert b_inst.id in aeng._instances
+    assert eng.tracker.status == "active"
+
+    # Deliver the whole clip at real cadence — wait for the mixer
+    # loop's own pop so end_reason is settled.
+    assert _wait(lambda: b_src.state == "finished", timeout=8)
+    aeng.pump()
+    assert aeng.backend.is_done(b_inst) is True
+    row = next((s for s in aeng.backend.mixer.history
+                if s.id == b_src.id), b_src)
+    assert row.end_reason == "eof"
+    assert row.discarded == 0
+    assert abs(row.frames - 75) <= 2
+    assert row.nz > 0
+    aeng.shutdown()
