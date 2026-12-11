@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# poc_60_unified_mix.sh — PoC A commissioning runner.
+#
+# Runs the SAME real-time mixing scenario through each candidate
+# single-stream output backend, 5 cycles each:
+#   1. direct ALSA   (plughw:CARD=Device_1,DEV=0 — proven audible)
+#   2. native pipewire (pw-cat/pacat — proven audible)
+#
+# Scenario per cycle (one open output stream throughout):
+#   Santa dialogue → bells cue in → bells gain adjust → duck step →
+#   bells out → second dialogue clip — output never reopens.
+#
+# Requires: aplay + (pw-cat|pacat) + ffmpeg; run as service user with
+# the runtime STOPPED so the mixer is the only client.
+#
+# Usage: sudo -u rick bash scripts/poc/poc_60_unified_mix.sh [alsa|pipewire|both]
+
+set -u
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+PY="$REPO/runtime/venv/bin/python"
+MEDIA="${MEDIA:-$HOME/magicmirror-data/media}"
+V1="${MM_VIDEO:-$MEDIA/SANTA-ASK-001-v01.mp4}"
+V2="${MM_VIDEO2:-$MEDIA/SANTA-LAUGH-001-v01.mp4}"
+SFX="${MM_SFX:-$MEDIA/BELLMisc-Cinematic_Santa_slei-Elevenlabs.mp3}"
+# Reduced-amplitude alternates if present (safer for repeated runs):
+[ -f /tmp/mm-audio-test.wav ] && V1="${MM_VIDEO:-/tmp/mm-audio-test.wav}"
+[ -f /tmp/mm-bells-test.wav ] && SFX="${MM_SFX:-/tmp/mm-bells-test.wav}"
+DEV="${MM_AUDIO_DEVICE:-plughw:CARD=Device_1,DEV=0}"
+CYCLES="${MM_CYCLES:-5}"
+WHICH="${1:-both}"
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+echo "== PoC A — unified real-time mixer =="
+echo "   v1=$V1"
+echo "   v2=$V2"
+echo "   sfx=$SFX  dev=$DEV  cycles=$CYCLES"
+echo "   LISTEN: bells must be AUDIBLE over Santa, ducked, removable;"
+echo "   second clip must start with no gap/reopen."
+
+rc_all=0
+run() {
+  echo; echo "----- backend: $1 -----"
+  "$PY" "$REPO/scripts/poc/mixer_poc.py" \
+    --backend "$1" --device "$DEV" \
+    --video1 "$V1" --video2 "$V2" --sfx "$SFX" \
+    --cycles "$CYCLES" --master "${MM_MASTER:-0.6}"
+  rc=$?
+  [ "$rc" -ne 0 ] && rc_all=$rc
+}
+
+case "$WHICH" in
+  alsa) run alsa ;;
+  pipewire) run pipewire ;;
+  both) run alsa; run pipewire ;;
+  *) echo "usage: $0 [alsa|pipewire|both]"; exit 2 ;;
+esac
+
+echo; echo "== PoC A complete (rc=$rc_all) =="
+exit "$rc_all"

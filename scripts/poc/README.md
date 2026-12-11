@@ -55,3 +55,41 @@ The runtime unit already sets `XDG_RUNTIME_DIR=/run/user/1000` and
 (`id -u rick`) and the socket actually exists after `poc_00_env.sh`.
 If the server exists but isn't reachable from the service context, the
 rc.4→rc.10 direct-ALSA detour may have been chasing a missing env var.
+
+## PoC A — unified real-time mixer (`poc_60_unified_mix.sh`)
+
+Physical commissioning settled the architecture question: EVERY
+multi-client route fails on this hardware (dmix, pulse aout, even two
+concurrent native pw-play streams — all silent) while EVERY
+single-stream route is audible (plughw, front:3, pw-play, premixed
+files). `mixer_poc.py` therefore moves the mixing in-process:
+
+- ONE process owns ONE physical PCM stream (`aplay` for `alsa`,
+  `pw-cat`/`pacat` for `pipewire` — both proven single-stream audible).
+- Independent sources decode to s16le/48k/stereo (`wave` for
+  normalized wavs, `ffmpeg` pipe for mp3/mp4) → per-source gain,
+  auto-duck on dialogue buses, manual `duck()`, fade in/out,
+  peak-limiter clipping protection.
+- Instrumented: `output_opens` (must stay 1 across all cycles),
+  sink underruns (aplay stderr xrun), source underruns, late writes,
+  limiter events, errors, per-source lifecycle timestamps.
+
+Acceptance scenario per cycle (~9s): Santa dialogue → bells cue at
++1.2s → independent bells gain changes → audible duck step → bells
+faded out while dialogue continues → second clip enqueued with NO
+output reopen. Repeated 5× per backend — deterministic PASS requires
+opens==1, ≤2 underruns, zero errors.
+
+```bash
+sudo systemctl stop magicmirror-runtime
+sudo -u rick bash scripts/poc/poc_60_unified_mix.sh both
+# or a single backend / explicit assets:
+sudo -u rick bash scripts/poc/poc_60_unified_mix.sh alsa
+sudo -u rick env MM_VIDEO=~/.../SANTA-ASK-001-v01.mp4 \
+  MM_SFX=~/.../BELLMisc-...mp3 MM_CYCLES=5 \
+  bash scripts/poc/poc_60_unified_mix.sh pipewire
+sudo systemctl start magicmirror-runtime
+```
+
+Prefers `/tmp/mm-audio-test.wav` + `/tmp/mm-bells-test.wav` (reduced
+amplitude) when present; override with `MM_VIDEO`/`MM_SFX`.
