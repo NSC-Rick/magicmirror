@@ -570,6 +570,19 @@ class RuntimeContext:
 
     # -- media ops ----------------------------------------------------------
 
+    def set_av_sync_ms(self, ms):
+        """Live lip-sync calibration — updates the AvLink compensation
+        and persists via .audio.json (commissioned per hardware)."""
+        ms = self.audio.set_av_sync_ms(ms)
+        av = getattr(self.media, "_av", None)
+        if av is not None:
+            av.set_av_sync_ms(ms)
+        self.config.audio["av_sync_ms"] = ms
+        self.events.log("av_sync_calibrated", f"av_sync_ms={ms}",
+                        device_id=self.config.device_id,
+                        data={"av_sync_ms": ms})
+        return ms
+
     def play_media(self, path, loop=False, media_type=None, label=None,
                    asset_id=None, meta=None, corr=None, internal=False):
         """Playback — suspends the animation engine so commands and

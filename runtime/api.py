@@ -572,6 +572,17 @@ def create_api(runtime):
         runtime.audio.set_ducking(p)
         return respond({"ducking": runtime.audio.duck_policy})
 
+    @bp.route("/audio/av_sync", methods=["POST"])
+    def audio_av_sync():
+        """Lip-sync calibration — video leads embedded audio by this
+        many ms (compensation applied at arm time). Persisted."""
+        p = request.get_json(force=True, silent=True) or {}
+        try:
+            ms = runtime.set_av_sync_ms(int(p.get("ms", 0)))
+        except Exception as e:
+            return fail(C.ERR_VALIDATION, str(e))
+        return respond({"av_sync_ms": ms})
+
     @bp.route("/audio/test", methods=["POST"])
     def audio_test():
         """Short test tone/clip on a chosen bus — explicit user action."""

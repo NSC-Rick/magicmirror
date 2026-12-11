@@ -362,6 +362,21 @@ def test_runtime_audio_play_stop(runtime_client):
     assert r.get_json()["data"]["stopped"] == 1
 
 
+def test_runtime_audio_av_sync(runtime_client):
+    """Calibration endpoint — updates the engine, persists via
+    .audio.json payload (av_sync_ms rides the mixer-state dict)."""
+    r = runtime_client.post("/api/v1/audio/av_sync",
+                            json={"ms": 250}, headers=AUTH)
+    assert r.status_code == 200
+    assert r.get_json()["data"]["av_sync_ms"] == 250
+    r = runtime_client.post("/api/v1/audio/av_sync",
+                            json={"ms": -5}, headers=AUTH)
+    assert r.get_json()["data"]["av_sync_ms"] == 0      # clamped
+    r = runtime_client.post("/api/v1/audio/av_sync",
+                            json={"ms": "bogus"}, headers=AUTH)
+    assert r.status_code != 200
+
+
 def test_runtime_audio_requires_auth(runtime_client):
     assert runtime_client.get("/api/v1/audio/status").status_code == 401
 

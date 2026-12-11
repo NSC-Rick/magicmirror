@@ -972,10 +972,11 @@ class LibVlcBackend(PlayerBackend):
     def _seamless(self):
         """End-of-clip hold window — whether the final frame is held
         (MEDIA_END_HOLD_S) for a follow-up play to advance over with
-        zero black exposure. The transition mechanism itself (single-
-        vout list advance) is unconditional — this flag only controls
-        the held-frame grace, kept as the operator escape hatch."""
-        return bool(self._display_cfg.get("seamless_transitions", False))
+        zero black exposure. Default ON — the held frame is part of the
+        commissioned transition mechanism (director response window);
+        the flag remains as the operator escape hatch. The single-vout
+        list advance itself is unconditional."""
+        return bool(self._display_cfg.get("seamless_transitions", True))
 
     def reapply_geometry(self):
         """Called by MediaEngine when display config changes."""
@@ -1785,8 +1786,11 @@ class MediaEngine:
         for every subsequent play (armed at video Playing, released
         with the clip)."""
         from .av_link import AvLink
-        self._av = AvLink(audio_engine, self.backend,
-                          getattr(self.config, "audio", {}) or {})
+        acfg = dict(getattr(self.config, "audio", {}) or {})
+        mcfg = getattr(self.config, "media", {}) or {}
+        acfg.setdefault("transition_lead_ms",
+                        mcfg.get("transition_lead_ms"))
+        self._av = AvLink(audio_engine, self.backend, acfg)
         log.info("av link attached — embedded clip audio predecoded "
                  "into the unified mixer (av_sync=%dms)",
                  self._av.av_sync_ms)

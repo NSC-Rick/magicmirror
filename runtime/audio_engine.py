@@ -338,6 +338,10 @@ class AudioEngine:
                                             C.AUDIO_DEFAULT_MASTER)),
                        "muted": bool(cfg.get("master_muted", False))}
         self.ceiling = int(cfg.get("max_output", C.AUDIO_MAX_OUTPUT))
+        # Lip-sync compensation for predecoded embedded-media audio
+        # (video leads audio by this many ms). Commissioned per
+        # hardware — persisted in .audio.json with the mixer state.
+        self.av_sync_ms = int(cfg.get("av_sync_ms") or 0)
         # Bus seed may come from config.yaml or a persisted mixer file;
         # invalid values clamp to deterministic defaults.
         saved_buses = cfg.get("buses") or {}
@@ -732,6 +736,14 @@ class AudioEngine:
         if persist:
             self._persist()
 
+    def set_av_sync_ms(self, ms):
+        """Lip-sync calibration (Audio Lab): persist the compensation
+        so it survives restarts. The AvLink reads the live value via
+        ctx.set_av_sync_ms which updates both sides atomically."""
+        self.av_sync_ms = max(0, int(ms))
+        self._persist()
+        return self.av_sync_ms
+
     def _persist(self):
         """Snapshot mixer state via the runtime's save hook. Fire-and-
         forget — persistence failure must never break playback."""
@@ -742,7 +754,8 @@ class AudioEngine:
                 "master_volume": self.master["volume"],
                 "master_muted": self.master["muted"],
                 "buses": {b: dict(v) for b, v in self.buses.items()},
-                "ducking": dict(self.duck_policy)})
+                "ducking": dict(self.duck_policy),
+                "av_sync_ms": self.av_sync_ms})
         except Exception:
             log.exception("audio mixer persist failed")
 

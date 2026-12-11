@@ -118,6 +118,11 @@ DEFAULTS = {
     # Runtime self-terminates for a supervised restart. recovery_max
     # stalls inside recovery_window_s → recovery hold (no crash-loop).
     "media": {
+        # transition_lead_ms: early-arm window at a queued item
+        # boundary — the following clip's predecoded audio arms this
+        # long before the outgoing item's video ends. None = inherit
+        # audio.av_sync_ms (same calibrated pipeline latency).
+        "transition_lead_ms": None,
         "executor_fatal_s": 25.0,
         # hard cap: unconditional os._exit this long after a fatal
         # stall is declared — recovery bookkeeping runs inside this

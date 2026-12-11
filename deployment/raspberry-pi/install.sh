@@ -112,10 +112,16 @@ display:
 esp32:
   transport: simulated    # simulated | none  (mqtt when firmware lands)
 audio:
-  backend: auto           # auto | vlc | simulated
+  backend: auto           # auto (unified mixer) | simulated (dev only)
   # output_device: "plughw:CARD=Device,DEV=0"   # stable id — commission
     # via scripts/audio_commission.sh; NEVER a bare hw:N (transient)
   device_wait_s: 10       # USB enumeration grace at boot
+  av_sync_ms: 250         # lip-sync compensation — video leads audio;
+    # 250 ms was physically commissioned on this Pi (PoC B2/C). Per-
+    # hardware: recalibrate via POST /audio/av_sync or Audio Lab.
+media:
+  # transition_lead_ms: 250  # queued-transition early-arm; unset =
+    # inherits av_sync_ms (the commissioned value).
 interaction:
   provider: auto          # auto | arecord | simulated
   # device: "plughw:CARD=mic,DEV=0"  # stable id — survives USB reorder

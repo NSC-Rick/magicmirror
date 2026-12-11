@@ -117,8 +117,10 @@ class AvLink:
         # Queued-next attach (PoC C): the FOLLOWING list item's source
         # predecodes ahead of the seam; TransSeq early-arms it inside
         # the outgoing item's lead window.
-        self.lead_ms = int(acfg.get("transition_lead_ms",
-                                    self.av_sync_ms) or 0)
+        # Early-arm window at a queued item boundary; defaults to the
+        # same calibrated compensation as clip starts.
+        self._lead_explicit = acfg.get("transition_lead_ms")
+        self.lead_ms = int(self._lead_explicit or self.av_sync_ms or 0)
         self._next = None             # {"inst","src","path","armed","t_arm"}
         self._outgoing = None         # {"inst","src"} — advanced-from
                                       # item, kept until natural finish
@@ -314,6 +316,13 @@ class AvLink:
         else:
             self.armed = False
             self._seq_pending = False
+
+    def set_av_sync_ms(self, ms):
+        """Live calibration (Audio Lab): updates the compensation used
+        by every subsequent arm — persists via config.audio on save."""
+        self.av_sync_ms = max(0, int(ms))
+        self.lead_ms = int(self._lead_explicit or self.av_sync_ms)
+        return self.av_sync_ms
 
     # ------------------------------------------------------------- events
     def on_playing(self):
