@@ -66,10 +66,12 @@ done
 echo "Installing OS dependencies…"
 sudo apt-get update
 sudo apt-get install -y python3 python3-venv python3-pip vlc libvlc-dev \
-  fonts-dejavu-core unclutter grim imagemagick ffmpeg || \
+  fonts-dejavu-core unclutter grim imagemagick ffmpeg alsa-utils || \
   sudo apt-get install -y python3 python3-venv python3-pip vlc libvlc-dev \
-  fonts-dejavu-core unclutter grim || true
+  fonts-dejavu-core unclutter grim alsa-utils || true
 # grim = Wayland screenshot capture; imagemagick/ffmpeg = X11 fallbacks
+# ffmpeg/ffprobe + aplay (alsa-utils) = unified-mixer decoder + the
+# single-owner ALSA output stream — mandatory production audio deps.
 
 # -- Python environment --------------------------------------------------------
 echo "Creating virtual environment…"

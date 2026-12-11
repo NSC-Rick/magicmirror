@@ -734,10 +734,10 @@ class TestAudioProvider:
         rec2 = p.collect()
         assert any(e["event_type"] == "device_recovered"
                    for e in rec2["events"])
-        # output_share defaults on → re-routed id is the shared
-        # dmix endpoint, not the raw exclusive-access spec.
+        # Single-owner mixer — the re-routed id is the direct ALSA
+        # spec handed to the aplay child on next reopen.
         assert rt.audio.backend._device == \
-            "dmix:CARD=Device,DEV=0,RATE=48000"
+            "plughw:CARD=Device,DEV=0"
 
     def test_simulated_backend(self, tmp_path):
         rt = _rt_audio(tmp_path, {**SNAP_OK, "simulated": True})
@@ -1208,9 +1208,9 @@ class TestAudioOutputResolution:
         res = audio_mod.resolve_output_device({})
         assert res["resolved"] is None and res["spec"] is None
 
-    def test_concrete_spec_resolves(self, monkeypatch):
-        # output_share defaults on: resolved is the SHARED dmix
-        # endpoint; info keeps the raw hardware id.
+    def test_concrete_spec_resolves_direct(self, monkeypatch):
+        # Single-owner mixer — resolved is the DIRECT stable ALSA id
+        # for the aplay child; no shared-endpoint promotion.
         monkeypatch.setattr(
             "runtime.hw_ids.wait_for_device",
             lambda spec, kind, timeout_s:
@@ -1220,56 +1220,53 @@ class TestAudioOutputResolution:
                             lambda s: (True, "opened"))
         res = audio_mod.resolve_output_device(
             {"output_device": "hw:3,0", "device_wait_s": 5})
-        assert res["resolved"] == \
-            "dmix:CARD=Device_1,DEV=0,RATE=48000"
+        assert res["resolved"] == "plughw:CARD=Device_1,DEV=0"
         assert res["info"]["device"] == "plughw:CARD=Device_1,DEV=0"
-        assert res["info"]["endpoint"] == \
-            "dmix:CARD=Device_1,DEV=0,RATE=48000"
         assert res["info"]["endpoint_probe"] == "opened"
-        assert res["info"]["rate"] == 48000
 
-    def test_endpoint_probe_failure_falls_back(self, monkeypatch):
-        # a dmix endpoint that cannot be opened must not silently
-        # degrade every play — fall back to direct access + report.
+    def test_probe_failure_reported_not_masked(self, monkeypatch):
+        # A spec that cannot be opened still resolves (bounded retry
+        # happens in the mixer supervisor) — but the failure is
+        # reported in info, not silently degraded.
         monkeypatch.setattr(
             "runtime.hw_ids.wait_for_device",
             lambda spec, kind, timeout_s:
                 ("plughw:CARD=Device_1,DEV=0",
                  {"reason": "resolved"}))
         monkeypatch.setattr(audio_mod, "_probe_endpoint",
-                            lambda s: (False, "Unknown PCM"))
+                            lambda s: (False, "Device or resource busy"))
         res = audio_mod.resolve_output_device(
             {"output_device": "plughw:CARD=Device_1,DEV=0"})
         assert res["resolved"] == "plughw:CARD=Device_1,DEV=0"
-        assert res["info"]["endpoint_probe"] == "Unknown PCM"
+        assert res["info"]["endpoint_probe"] == \
+            "Device or resource busy"
 
-    def test_share_off_keeps_direct_spec(self, monkeypatch):
+    def test_retired_share_keys_warn_and_ignore(self, monkeypatch,
+                                                caplog):
+        # output_share/output_rate are retired (single-owner mixer) —
+        # accepted but ignored with a deprecation warning; no dmix.
         monkeypatch.setattr(
             "runtime.hw_ids.wait_for_device",
             lambda spec, kind, timeout_s:
                 ("plughw:CARD=Device_1,DEV=0",
                  {"reason": "resolved"}))
-        res = audio_mod.resolve_output_device(
-            {"output_device": "hw:3,0", "output_share": False})
+        monkeypatch.setattr(audio_mod, "_probe_endpoint",
+                            lambda s: (True, "opened"))
+        import logging
+        with caplog.at_level(logging.WARNING,
+                             logger="runtime.audio_engine"):
+            res = audio_mod.resolve_output_device(
+                {"output_device": "hw:3,0", "output_share": True,
+                 "output_rate": 44100})
         assert res["resolved"] == "plughw:CARD=Device_1,DEV=0"
+        assert not str(res["resolved"]).startswith("dmix")
+        assert "retired" in caplog.text
 
-    def test_shared_endpoint_promotion(self):
-        f = audio_mod.to_shared_endpoint
-        assert f("plughw:CARD=Device_1,DEV=0", rate=48000) == \
-            "dmix:CARD=Device_1,DEV=0,RATE=48000"
-        assert f("hw:CARD=Device_1,DEV=0", rate=44100) == \
-            "dmix:CARD=Device_1,DEV=0,RATE=44100"
-        assert f("plughw:CARD=Device_1,DEV=0") == \
-            "dmix:CARD=Device_1,DEV=0"          # no rate → unpinned
-        # already-shared specs: RATE pinned only when absent
-        assert f("dmix:CARD=Device_1,DEV=0", rate=48000) == \
-            "dmix:CARD=Device_1,DEV=0,RATE=48000"
-        assert f("dmix:CARD=Device_1,DEV=0,RATE=44100",
-                 rate=48000) == "dmix:CARD=Device_1,DEV=0,RATE=44100"
-        assert f("default") == "default"
-        assert f(None) is None
-        assert f("pulse") == "pulse"
-        assert f("hw:3,0") == "hw:3,0"        # numeric — no CARD=
+    def test_no_shared_endpoint_helper(self):
+        # to_shared_endpoint is removed — the dmix route is proven
+        # silent on the commissioned hardware and must not return.
+        assert not hasattr(audio_mod, "to_shared_endpoint")
+        assert not hasattr(audio_mod, "DEFAULT_SHARED_RATE")
 
     def test_absent_device_falls_back_none(self, monkeypatch):
         monkeypatch.setattr(

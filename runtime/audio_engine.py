@@ -1,11 +1,14 @@
 """Runtime AudioEngine — first-class layered audio for Magic Mirror.
-
 Logical buses (independent of physical outputs):
     master | character_voice | character_media | ambience |
     sound_effects | music
 
 Pluggable backends:
-    VlcAudioBackend  — real playback via libVLC MediaPlayer instances
+    MixerAudioBackend — real playback via the unified PCM mixer
+                        (runtime/audio_mixer.py — the commissioned
+                        PoC A/B2 architecture: ONE aplay child owns
+                        the single ALSA stream; every concurrent
+                        libVLC/dmix route is silent on this hardware)
                        (one per concurrent instance; WAV/MP3/OGG/etc.
                        — same engine the video pipeline already uses).
     SimAudioBackend  — deterministic simulated backend: records
@@ -27,7 +30,9 @@ Experience Director.
 
 import itertools
 import logging
+import os
 import random
+import shutil
 import threading
 import time
 
@@ -72,6 +77,13 @@ class AudioInstance:
         self.dialogue = bool(kw.get("dialogue"))    # duck trigger marker
         self.duration_s = kw.get("duration_s")      # for sim completion
         self.fade_in_ms = int(kw.get("fade_in_ms") or 0)
+        # Media-embedded audio (PoC B2): armed=False gates PCM to
+        # silence until the video player reports Playing; a positive
+        # embedded start_time becomes prepended silence frames so
+        # original media timing is preserved.
+        self.armed = bool(kw.get("armed", True))
+        self.start_offset_s = float(kw.get("start_offset_s") or 0.0)
+        self.expected_frames = kw.get("expected_frames")
         self.state = "starting"
         self.handle = None
         self.started_at = 0.0
@@ -177,117 +189,128 @@ class SimAudioBackend(AudioBackend):
         self.commands.append(("shutdown", None, None))
 
 
-class VlcAudioBackend(AudioBackend):
-    """Real playback via libVLC — a MediaPlayer per concurrent instance.
-    Same runtime dependency as the video pipeline; supports WAV, MP3,
-    OGG and every format libVLC demuxes. Works on Pi 3 and Pi 5; the
-    output device is chosen through ALSA/VLC device selection."""
+class MixerAudioBackend(AudioBackend):
+    """Real playback via the unified PCM mixer — the physically
+    commissioned architecture (poc-c-accepted). A single aplay child
+    owns the one ALSA stream for the process lifetime; every cue is an
+    ffmpeg/wave-decoded MixSource summed in the NumPy frame loop.
 
-    name = "libvlc"
+    The concurrent-libVLC/dmix backend this replaces was proven silent
+    on the commissioned hardware (every multi-client route fails);
+    mixing in-process is the ONLY working multi-source route.
+
+    inst.handle holds the MixSource. armed/start_offset_s come from the
+    AV link (PoC B2): media-embedded sources start gated and
+    offset-compensated; regular cues are armed at construction.
+    """
+
+    name = "mixer"
     simulated = False
+    _aout = "alsa"                       # snapshot compat key
 
-    def __init__(self, output_device=None):
-        import vlc  # noqa: F401 — raises ImportError when unavailable
-        self._vlc = vlc
-        # Device pinning via INSTANCE config — the cvlc-proven path
-        # (defect #005): --alsa-audio-device injects the raw spec into
-        # the aout config at construction. The audio_output_device_set
-        # API is NOT used — on libvlc 3.0 it could silently reset the
-        # ALSA device to 'default'.
-        force_alsa = bool(output_device) and output_device != "default"
-        if force_alsa:
-            self._inst = vlc.Instance(
-                "--aout=alsa",
-                f"--alsa-audio-device={output_device}")
-        else:
-            self._inst = vlc.Instance()
-        self._players = {}                  # inst.id -> MediaPlayer
+    def __init__(self, output_device=None, output_factory=None):
+        from . import audio_mixer
+        self._am = audio_mixer
+        missing = self.deps_missing()
+        if output_factory is None and missing:
+            raise AudioError(
+                "unified mixer dependencies missing: "
+                + ", ".join(missing))
+        self.mixer = audio_mixer.Mixer(
+            device=output_device, output_factory=output_factory)
         self._device = output_device
-        self._aout = "alsa" if force_alsa else "auto"
-        self._ended = set()                 # inst ids that reached EndReached
+        # Open the output at init: the mixer owns the stream for the
+        # process lifetime, and a dead device surfaces at readiness
+        # time — not at first play.
+        self.mixer.start()
+
+    @staticmethod
+    def deps_missing():
+        """Mandatory production deps for the real backend. Missing
+        entries must produce an explicit failed/degraded readiness —
+        never a silent simulated fallback."""
+        from . import audio_mixer
+        out = []
+        if shutil.which("aplay") is None:
+            out.append("aplay (alsa-utils)")
+        if shutil.which("ffmpeg") is None:
+            out.append("ffmpeg")
+        if audio_mixer.np is None:
+            out.append("numpy")
+        return out
+
+    def available(self):
+        out = self.mixer.out
+        return out is not None and out.alive()
 
     def output_devices(self):
-        try:
-            e = self._vlc.libvlc_audio_output_device_list_get(
-                self._inst, None)
-            devs = []
-            while e:
-                devs.append(e.contents.description.decode()
-                            if e.contents.description else "?")
-                e = e.contents.next
-            return devs or ["default"]
-        except Exception:
-            return ["default"]
+        return [self._device or "default"]
 
-    def _player(self, inst):
-        mp = self._inst.media_player_new()
-        mgr = mp.event_manager()
-        em = self._vlc.EventType
-        mgr.event_attach(em.MediaPlayerEndReached,
-                         lambda *_: self._ended.add(inst.id))
-        mgr.event_attach(em.MediaPlayerEncounteredError,
-                         lambda *_: self._ended.add(inst.id))
-        self._players[inst.id] = mp
-        return mp
+    def pcm_holders(self):
+        """PIDs holding /dev/snd/pcm* — expected {aplay child}: the
+        single-owner invariant made observable."""
+        return self._am.pcm_holders()
+
+    def mixer_snapshot(self):
+        return self.mixer.snapshot()
 
     def start(self, inst, volume_pct):
-        mp = self._player(inst)
-        media = self._inst.media_new(inst.source)
-        if inst.loop:
-            media.add_option("input-repeat=-1")
-        mp.set_media(media)
-        mp.audio_set_volume(int(volume_pct))
-        mp.play()
-        return mp
+        src = inst.source
+        if isinstance(src, str) and "://" not in src and \
+                not os.path.exists(src):
+            raise AudioError(f"missing source {src}")
+        source = self._am.MixSource(
+            src, inst.bus, vol=max(0.0, float(volume_pct)) / 100.0,
+            loop=inst.loop, armed=inst.armed,
+            start_offset_s=inst.start_offset_s)
+        if inst.expected_frames:
+            source.expected_frames = int(inst.expected_frames)
+        self.mixer.add(source)
+        return source
 
     def stop(self, inst):
-        mp = self._players.pop(inst.id, None)
-        self._ended.discard(inst.id)
-        if mp:
-            try:
-                mp.stop()
-                mp.release()
-            except Exception:
-                pass
+        src = inst.handle
+        if src is None:
+            return
+        # Cancel → the loop drains the bounded buffered tail (≤200 ms)
+        # and transitions the source to finished — no output click.
+        src.cancel()
 
     def pause(self, inst):
-        mp = self._players.get(inst.id)
-        if mp:
-            mp.set_pause(1)
+        src = inst.handle
+        if src is not None:
+            # Silence without consuming the buffer — logical position,
+            # decoded-ahead audio and the AV relationship are preserved
+            # for resume (no discarded dialogue, no drift).
+            src.state = "paused"
 
     def resume(self, inst):
-        mp = self._players.get(inst.id)
-        if mp:
-            mp.set_pause(0)
+        src = inst.handle
+        if src is not None and src.state == "paused":
+            src.state = "playing"
 
     def set_volume(self, inst, pct):
-        mp = self._players.get(inst.id)
-        if mp:
-            try:
-                mp.audio_set_volume(int(pct))
-            except Exception:
-                pass
+        src = inst.handle
+        if src is not None:
+            self.mixer.set_gain(src.id, max(0.0, float(pct)) / 100.0)
 
     def is_done(self, inst):
-        if inst.id in self._ended:
-            self._ended.discard(inst.id)
+        src = inst.handle
+        if src is None:
+            return None
+        if src.state == "finished":
             return True
-        mp = self._players.get(inst.id)
-        if mp is None:
-            return None
-        try:
-            return mp.get_state() == self._vlc.State.Ended or None
-        except Exception:
-            return None
+        # Finished sources are moved out of the active map; a source
+        # that just EOF'd is caught by eof+drained before the loop pops.
+        if self.mixer.get(src.id) is None:
+            return True
+        return bool(src.eof and not src.buf) or None
 
     def shutdown(self):
-        for iid in list(self._players):
-            try:
-                self._players[iid].stop()
-                self._players[iid].release()
-            except Exception:
-                pass
-        self._players.clear()
+        try:
+            self.mixer.finish()
+        except Exception:
+            pass
 
 
 # ------------------------------------------------------------------ engine
@@ -549,8 +572,11 @@ class AudioEngine:
     def play(self, source=None, bus=C.AUDIO_BUS_SFX, asset_id=None,
              loop=False, gain=100, duration_s=None, fade_in_ms=0,
              dialogue=False, priority=0, exec_id=None, owner=None,
-             group=None, on_missing="fail"):
-        """Start an instance. Returns the instance (or raises AudioError)."""
+             group=None, on_missing="fail", armed=True,
+             start_offset_s=0.0, expected_frames=None):
+        """Start an instance. Returns the instance (or raises AudioError).
+        armed/start_offset_s/expected_frames are the media-embedded
+        (PoC B2) controls — ignored by backends that do not gate."""
         with self._lock:
             if not self.backend.available():
                 raise AudioError("audio backend unavailable")
@@ -571,7 +597,8 @@ class AudioEngine:
                 bus, source, asset_id=asset_id, loop=loop, gain=gain,
                 duration_s=duration_s, fade_in_ms=fade_in_ms,
                 dialogue=dialogue, priority=priority, exec_id=exec_id,
-                owner=owner)
+                owner=owner, armed=armed, start_offset_s=start_offset_s,
+                expected_frames=expected_frames)
             self._enforce_concurrency(inst)
             start_vol = 0 if inst.fade_in_ms else \
                 self.effective_volume(inst)
@@ -753,13 +780,22 @@ class AudioEngine:
             return None
 
     def snapshot(self):
-        fds = self._pcm_playback_fds()
-        return {
+        # Single-owner truth: with the mixer the PCM handle lives in
+        # the aplay CHILD — count holders cross-process. Expected 1;
+        # 0 while cues are 'playing' means the output stream died.
+        holders = (self.backend.pcm_holders()
+                   if hasattr(self.backend, "pcm_holders")
+                   else self._pcm_playback_fds())
+        snap = {
             "backend": self.backend.name,
             "simulated": self.simulated,
+            # Why auto fell back to simulation — None when the real
+            # backend is running; the honesty signal for readiness.
+            "fallback_reason": getattr(
+                self.backend, "fallback_reason", None),
             "available": self.backend.available(),
             "aout": getattr(self.backend, "_aout", "auto"),
-            "pcm_fds": None if fds is None else len(fds),
+            "pcm_fds": None if holders is None else len(holders),
             "output_devices": self.backend.output_devices(),
             "master": dict(self.master),
             "ceiling": self.ceiling,
@@ -787,6 +823,13 @@ class AudioEngine:
                 for i in self._instances.values()],
             "groups": {k: len(v) for k, v in self._groups.items()},
         }
+        mix = getattr(self.backend, "mixer_snapshot", None)
+        if mix:
+            try:
+                snap["mixer"] = mix()
+            except Exception:
+                snap["mixer"] = {"error": "snapshot failed"}
+        return snap
 
     def is_done(self, inst_id):
         inst = self._instances.get(inst_id)
@@ -807,59 +850,6 @@ class AudioEngine:
         self._stop.set()
         self.safe_state()
         self.backend.shutdown()
-
-
-# Direct-access ALSA plugin heads whose params can be handed to the
-# shared software mixer.
-_MIXABLE_HEADS = ("hw", "plughw", "dmix", "sysdefault", "front")
-
-# Fixed slave rate for the shared dmix endpoint — every client must
-# present the SAME rate or the contested shm drifts clocks into
-# 'playing silence' (rc.9 defect #005). Config-overridable.
-DEFAULT_SHARED_RATE = 48000
-
-
-def to_shared_endpoint(spec, rate=None):
-    """Promote a direct ALSA card spec to the shared software-mixing
-    endpoint ``dmix:<params>``.
-
-    Concurrent libVLC streams on a raw hw device collide with EBUSY —
-    the first aout holds the hardware exclusively and every later
-    stream fails 'Device or resource busy' (defect #005, rc.6:
-    experiences + AudioEngine + dual-player pool, preloads,
-    transitions). Stock ALSA ships the ``dmix`` pcm definition —
-    NO asound.conf, no OS-level changes. All clients of the same
-    card/device share one IPC-keyed mixer.
-
-    The slave RATE is pinned in the spec (``RATE=<rate>``, default
-    48000): bare ``dmix:`` negotiates params at FIRST open, so a
-    second stream at a different rate (a 44.1k MP3 cue into a 48k
-    video session) contested the shm — VLC resampled but the clock
-    drifted into 'playing silence', and every LATER aout inherited
-    the poisoned session until process restart (rc.9 defect #005).
-    A pinned rate makes every client negotiate identically — VLC
-    resamples internally (the 'down-sampling' log is that resampler).
-
-    Caveats (Pi-validated): the obvious ``plug:dmix:CARD=…`` form does
-    NOT parse ('Unknown PCM'); ``snd_pcm_pause`` is unsupported on
-    dmix — benign, libvlc-level pauses still hold the decode pipeline.
-
-    Abstract specs (``default``, already-``dmix:``, non-card) pass
-    through unchanged; a ``dmix:`` spec without RATE gets one pinned.
-    """
-    if not spec or spec == "default":
-        return spec
-    head, sep, params = spec.partition(":")
-    if not sep:
-        return spec
-    if head == "dmix":
-        if "RATE=" not in params and rate:
-            return f"{spec},RATE={rate}"
-        return spec
-    if head in _MIXABLE_HEADS and "CARD=" in params:
-        return (f"dmix:{params},RATE={rate}" if rate
-                else f"dmix:{params}")
-    return spec
 
 
 def _probe_endpoint(spec, timeout_s=6.0):
@@ -893,27 +883,31 @@ def _probe_endpoint(spec, timeout_s=6.0):
 
 
 def resolve_output_device(acfg):
-    """Resolve the commissioned output spec ONCE — the mixer backend
-    and the media playback path MUST pin the same device or one of
-    them silently follows the system default (defect #005: video
-    audio went to PipeWire/HDMI while the mixer pinned the USB card).
+    """Resolve the commissioned output spec ONCE — the unified mixer
+    is the single owner of that stream for the process lifetime; the
+    media pipeline produces NO audio of its own (predecoded PCM flows
+    through the same mixer — defect #005's device disagreement is
+    impossible by construction).
 
-    When ``output_share`` is on (default) the resolved hardware id is
-    promoted to the shared ``dmix:`` endpoint so MediaEngine,
-    AudioEngine and the dual-player pool can play concurrently
-    instead of contending for exclusive hardware access; the endpoint
-    is opened once (silent aplay probe) and falls back to direct
-    access with an actionable warning if it cannot be opened.
+    The multi-client ``dmix:`` promotion (``output_share``/
+    ``output_rate``) is retired: every shared-endpoint route was
+    proven silent on the commissioned hardware. A leftover config
+    logs a deprecation warning and is ignored — no destructive
+    migration.
 
-    Returns {"spec", "resolved", "info"}; `resolved` is the ALSA id
-    to hand libvlc (the shared endpoint when sharing applies) or None
-    (route via system default); `info["device"]` keeps the raw
-    hardware id for diagnostics.
+    Returns {"spec", "resolved", "info"}; `resolved` is the stable
+    ALSA id to hand the mixer's aplay child (or None → system
+    default); `info["device"]` keeps the raw hardware id.
     """
     spec = acfg.get("output_device")
     if not spec:
         return {"spec": None, "resolved": None,
                 "info": {"reason": "uncommissioned"}}
+    if acfg.get("output_share") is not None or \
+            acfg.get("output_rate") is not None:
+        log.warning("audio: output_share/output_rate are retired "
+                    "(single-owner mixer) — ignoring; remove them "
+                    "from config.yaml")
     from .hw_ids import wait_for_device
     wait_s = float(acfg.get("device_wait_s", 10.0))
     rid, info = wait_for_device(spec, kind="playback",
@@ -923,64 +917,81 @@ def resolve_output_device(acfg):
             log.info("audio: output %r → %r (%s)",
                      spec, rid, info.get("reason"))
         info["device"] = rid
-        endpoint = rid
-        if acfg.get("output_share", True):
-            rate = int(acfg.get("output_rate") or DEFAULT_SHARED_RATE)
-            info["rate"] = rate
-            endpoint = to_shared_endpoint(rid, rate=rate)
-            if endpoint != rid:
-                info["endpoint"] = endpoint
-                ok, note = _probe_endpoint(endpoint)
-                info["endpoint_probe"] = note
-                if ok:
-                    log.info("audio: shared endpoint %r → %r (%s)",
-                             rid, endpoint, note)
-                else:
-                    log.warning(
-                        "audio: shared endpoint %r failed (%s) — "
-                        "falling back to direct access %r; concurrent "
-                        "streams may contend (EBUSY)", endpoint, note,
-                        rid)
-                    endpoint = rid
-        return {"spec": spec, "resolved": endpoint, "info": info}
+        # Bounded silent probe on the EXACT endpoint the mixer will
+        # own — a bad spec is reported at resolution time, not as
+        # silence at first play.
+        ok, note = _probe_endpoint(rid)
+        info["endpoint_probe"] = note
+        if not ok:
+            log.warning("audio: output %r probe failed (%s)",
+                        rid, note)
+        return {"spec": spec, "resolved": rid, "info": info}
     log.warning("audio: commissioned output %r absent (%s) — using "
                 "'default'", spec, info.get("reason"))
     return {"spec": spec, "resolved": None, "info": info}
 
 
 def create_audio_engine(config, events, now=None, auto_thread=True,
-                        media_volume_cb=None, persist_cb=None):
-    """Factory honoring config['audio'] — backend: auto|vlc|simulated."""
+                        media_volume_cb=None, persist_cb=None,
+                        output_factory=None):
+    """Factory honoring config['audio'] — backend: auto|mixer|simulated.
+
+    'vlc'/'libvlc' are retired names — the concurrent-libVLC backend
+    was proven silent on the commissioned hardware and no longer
+    exists; they map to 'auto' with a deprecation warning.
+
+    Honest fallback contract (no simulated audio masquerading as
+    production):
+      auto   → MixerAudioBackend when its mandatory deps and the
+               output stream are available; otherwise SimAudioBackend
+               marked with `fallback_reason` — the health provider
+               reports DEGRADED (simulated), never HEALTHY.
+      mixer  → hard requirement: raises AudioError listing the missing
+               deps — the runtime records audio_output FAILED.
+      simulated → explicit dev/test mode only.
+    """
     acfg = dict((config or {}).get("audio") or {})
     kind = acfg.get("backend", "auto")
+    if kind in ("vlc", "libvlc"):
+        log.warning("audio: backend '%s' is retired — the concurrent "
+                    "libVLC output is silent on commissioned hardware; "
+                    "using 'auto' (unified mixer)", kind)
+        kind = "auto"
     backend = None
+    fallback_reason = None
     # main.py resolves once and shares the result via
     # 'output_resolution'/'resolved_output_device' so the mixer and the
     # media players cannot disagree. Standalone callers still resolve
     # here.
     output_resolution = acfg.get("output_resolution")
     resolved = acfg.get("resolved_output_device")
-    if kind in ("auto", "vlc", "libvlc") and output_resolution is None:
+    if kind in ("auto", "mixer") and output_resolution is None:
         # Resolve the commissioned output to a stable, present ALSA id.
         # Numeric hw:N specs resolve through the card name; a missing
         # USB speaker waits briefly for enumeration then falls back to
         # 'default' so silence is graceful, not a crash.
         output_resolution = resolve_output_device(acfg)
         resolved = output_resolution["resolved"]
-    if kind in ("auto", "vlc", "libvlc"):
+    if kind in ("auto", "mixer"):
         try:
-            backend = VlcAudioBackend(resolved)
+            backend = MixerAudioBackend(resolved,
+                                        output_factory=output_factory)
             backend.output_resolution = output_resolution
         except Exception as e:
-            if kind == "auto":
-                log.warning("audio: libvlc unavailable (%s) — simulated",
-                            e)
-            else:
-                raise
+            if kind == "mixer":
+                raise AudioError(
+                    f"mixer backend requested but unavailable: {e}")
+            # auto → simulated, but explicitly: the reason is recorded
+            # on the backend and surfaced through snapshot + health
+            # (DEGRADED/simulated) — never masqueraded as real audio.
+            fallback_reason = str(e)
+            log.warning("audio: unified mixer unavailable (%s) — "
+                        "simulated backend (degraded)", e)
     if backend is None:
         backend = SimAudioBackend(now=now,
                                   available=acfg.get("available", True))
         backend.output_resolution = output_resolution
+        backend.fallback_reason = fallback_reason
     engine = AudioEngine(backend, now=now, config=acfg,
                          media_volume_cb=media_volume_cb,
                          persist_cb=persist_cb,

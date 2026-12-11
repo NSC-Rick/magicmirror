@@ -157,6 +157,24 @@ class RuntimeContext:
                 self.events,
                 media_volume_cb=lambda pct: self.media.set_volume(pct),
                 persist_cb=lambda s: self._save_json(self._audio_file, s)))
+        # Readiness honesty: a simulated fallback is NEVER reported as
+        # operational production audio — missing mixer deps → degraded
+        # with the actionable reason (safeguard: no silent simulation).
+        fb = getattr(self.audio.backend, "fallback_reason", None)
+        if self.audio.backend.simulated:
+            self.readiness.record(
+                "audio_output", critical=False, status="degraded",
+                detail=("simulated backend"
+                        + (f" — {fb}" if fb else " (explicit config)")))
+        elif self.audio.backend.name == "mixer":
+            res = self.audio_output_resolution
+            self.readiness.record(
+                "audio_output", critical=False,
+                status=("ok" if (res["resolved"] or not res["spec"])
+                        else "degraded"),
+                detail=(f"mixer → {res['resolved'] or 'default'}"
+                        f" ({getattr(self.audio.backend, '_aout', 'alsa')}"
+                        f" single-owner)"))
         self.audio.on_event = self._on_audio_event
         self.sequences.audio = self.audio
         self.audio_presets = {}

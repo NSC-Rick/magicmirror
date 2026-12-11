@@ -37,22 +37,14 @@ class AudioHealthProvider(DiagnosticProvider):
 
         events = []
         # Hot-plug recovery: re-resolve the commissioned spec every
-        # cycle — a re-plugged USB speaker routes future players back
-        # to commissioned hardware without a restart.
+        # cycle — a re-plugged USB speaker routes the mixer's next
+        # output reopen back to commissioned hardware without a
+        # restart. Single-owner architecture: the resolved id goes
+        # straight to the aplay child — no shared endpoint.
         if res and res.get("spec") and not simulated:
             try:
                 from ...hw_ids import resolve_playback
                 rid, _ = resolve_playback(res["spec"])
-                if rid:
-                    from ...audio_engine import (to_shared_endpoint,
-                                                 DEFAULT_SHARED_RATE)
-                    share = (self.engine.config or {}).get(
-                        "output_share", True) if getattr(
-                            self.engine, "config", None) else True
-                    rate = int((res.get("info") or {}).get("rate")
-                               or DEFAULT_SHARED_RATE)
-                    rid = to_shared_endpoint(rid, rate=rate) \
-                        if share else rid
             except Exception:
                 rid = None
             if rid != self._last_resolved:
@@ -62,21 +54,8 @@ class AudioHealthProvider(DiagnosticProvider):
                 if rid:
                     if getattr(backend, "_device", None) != rid:
                         backend._device = rid
-                    # Media path follows the same card (defect #005):
-                    # future players pin the new id; live players get
-                    # an executor-side re-pin (bounded native call).
-                    mb = getattr(getattr(self.runtime, "media", None),
-                                 "backend", None)
-                    if mb is not None and \
-                            getattr(mb, "_audio_device", None) != rid:
-                        mb._audio_device = rid
-                        repin = getattr(mb, "_repin_audio_outputs",
-                                        None)
-                        if repin:
-                            try:
-                                repin()
-                            except Exception:
-                                pass
+                    if getattr(backend, "mixer", None) is not None:
+                        backend.mixer.device = rid
                     res["resolved"] = rid
                     # "unset" = first observation (fine from boot —
                     # no event); None = was absent → recovery

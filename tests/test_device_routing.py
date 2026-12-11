@@ -170,8 +170,12 @@ def test_third_party_imports_declared():
     declared = _declared() | {"python-vlc", "vosk"}  # optional backends
     import_to_dist = {"flask": "flask", "yaml": "pyyaml",
                       "psutil": "psutil", "requests": "requests",
-                      "vlc": "python-vlc", "vosk": "vosk"}
+                      "vlc": "python-vlc", "vosk": "vosk",
+                      "numpy": "numpy"}
     stdlib = set(getattr(sys, "stdlib_module_names", set()))
+    # stdlib names removed in 3.13 (audioop) stay import-guarded in
+    # code — they are optional fallbacks, never a hard requirement.
+    stdlib |= {"audioop"}
     missing = set()
     for py in (ROOT / "runtime").rglob("*.py"):
         tree = ast.parse(py.read_text(encoding="utf8"))
