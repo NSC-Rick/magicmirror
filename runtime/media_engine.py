@@ -241,6 +241,18 @@ class PlayerBackend(ABC):
     def play(self, path, loop=False, media_type=None, meta=None) -> PlaybackHandle: ...
     @abstractmethod
     def stop(self): ...
+    def play_list(self, specs):
+        """Queued in-vout sequential advance — only the LibVlc backend
+        implements the mechanism; other backends honestly degrade to a
+        single play of the first item."""
+        if not specs:
+            return None
+        return self.play(specs[0]["path"],
+                         media_type=specs[0].get("media_type"))
+    def item_index(self):
+        return -1
+    def set_paused(self, paused):
+        """Queued-transition video hold — LibVlc backend only."""
     def release(self):
         """Drop the display surface entirely (maintenance mode)."""
         self.stop()
@@ -487,31 +499,31 @@ class LibVlcBackend(PlayerBackend):
             target=self._drain_events, daemon=True,
             name="media-engine-events")
         self._evt_thread.start()
-        # Dual-player seamless transitions (v0.6.8): play() swaps between
-        # two player slots. The outgoing player keeps its vout (paused on
-        # the final frame via the end-hold, or mid-play on a manual cut)
-        # until the incoming player's first frame maps ON TOP — window
-        # stacking on the compositor puts the newer fullscreen window above
-        # (the same property the underlay relies on) — so no black/underlay
-        # exposure ever appears between clips.
-        self._players = {}             # slot -> media_player
-        self._active = 0               # slot receiving the next play's events
-        self._player = None            # ACTIVE player (compat: all single-
-                                       # player call sites use it)
-        self._swap_pending = None      # outgoing player awaiting handoff
-        self._swap_timer = None
-        self._vout_grace = None        # 'playing'-before-'vout' commit hold
-        self._holding = False          # end-of-clip frame held for next play
+        # Unified-media-list transitions (PoC C architecture): ALL content
+        # plays through ONE media_list_player wrapping ONE internal
+        # media_player — a single vout for the process lifetime. A media
+        # change is an item advance inside the list, so the video window
+        # is never torn down between clips: no black/underlay exposure
+        # at the seam (the proven mechanism), for BOTH queued sequential
+        # advances and dynamic cuts (play() = append + next()).
+        self._mlp = None             # media_list_player (executor-owned)
+        self._mp = None              # its internal media_player
+        self._player = None          # compat alias (= _mp)
+        self._list = None            # live media_list
+        self._mrls = []              # mrl per item — position ↔ TransSeq
+        self._item_pos = 0           # NextItemSet counter → index
+        self._next_queued = False    # a follow item exists → auto-advance
+        self._holding = False        # end-of-clip frame held for next play
         self._geom_pending_timer = False  # single-flight geometry apply
         self._underlay_wanted = False
-        self._warm_src = None          # boot warm-up media (black frame)
-        self._warm_slots = set()       # slots mid warm-up; events filtered
-        self._warm_logged = set()      # slots already timing-reported
-        self._warm_t0 = None           # monotonic — cold/warm trace metric
-        self._used_slots = set()       # slots that have armed real media
-        self._exec_fatal = False       # unrecoverable executor deadlock
-        self._warm_disabled = False    # set when warm-up is the stall
-                                       # trigger (recovery bookkeeping)
+        self._warm_src = None        # boot warm-up media (black frame)
+        self._warming = False        # warm-up in flight; events filtered
+        self._warm_logged = False    # timing report emitted
+        self._warm_t0 = None         # monotonic — cold/warm trace metric
+        self._armed_media = False    # the live list has real content
+        self._exec_fatal = False     # unrecoverable executor deadlock
+        self._warm_disabled = False  # set when warm-up is the stall
+                                     # trigger (recovery bookkeeping)
         # THE executor — the only thread allowed to touch content players.
         for k, v in (config.display_env or {}).items():
             os.environ.setdefault(k, str(v))
@@ -522,11 +534,7 @@ class LibVlcBackend(PlayerBackend):
                 mcfg.get("executor_term_grace_s", 10.0)),
             on_stall=self._on_executor_stall,
             on_fatal=self._on_executor_fatal)
-        # create BOTH slots up front — lazily creating the swap slot
-        # inside a transition was part of the cold-start latency behind
-        # the first-run black flash.
-        self._exec.submit("init_players", lambda: (self._ensure_player(0),
-                                                   self._ensure_player(1)))
+        self._exec.submit("init_players", self._ensure_mlp)
 
     def _on_executor_stall(self, cmd):
         self._on_event("executor_stall",
@@ -546,24 +554,27 @@ class LibVlcBackend(PlayerBackend):
 
     # -- player lifecycle ------------------------------------------------------
 
-    def _ensure_player(self, idx=None):
-        """EXECUTOR-SIDE: create the media_player on demand. After
-        release() (maintenance) the player is gone and must be rebuilt —
-        this also rebuilds its video window on the display session."""
-        if idx is None:
-            idx = self._active if self._active is not None else 0
-        p = self._players.get(idx)
-        if p is not None:
-            return p
-        p = self._inst.media_player_new()
+    def _ensure_mlp(self):
+        """EXECUTOR-SIDE: create the media_list_player on demand. After
+        release() (maintenance) it is gone and must be rebuilt — this
+        also rebuilds its video window on the display session."""
+        if self._mlp is not None:
+            return self._mlp
+        self._mlp = self._inst.media_list_player_new()
+        self._mp = self._mlp.get_media_player()
         # --no-audio instance: no aout exists to pin or set volume on —
         # clip loudness lives on the mixer's predecoded source.
-        self._players[idx] = p
-        if idx == self._active:
-            self._player = p
-        self._attach_events(p, idx)
-        log.info("libvlc media_player created (slot %d)", idx)
-        return p
+        self._player = self._mp
+        self._attach_events(self._mp)
+        try:
+            em = self._mlp.event_manager()
+            em.event_attach(
+                self._vlc.EventType.MediaListPlayerNextItemSet,
+                lambda e: self._evt("next_item"))
+        except Exception:
+            pass
+        log.info("libvlc media_list_player created (single vout)")
+        return self._mlp
 
     def hold_start(self, ms):
         """PoC-B2 video-ahead AV compensation — freeze the just-started
@@ -574,23 +585,20 @@ class LibVlcBackend(PlayerBackend):
         ms = int(ms)
         if ms <= 0 or self._tracker.internal or self._exec_fatal:
             return
-        slot = self._active
         self._comp_holding = True
 
         def _pause():
-            p = self._players.get(slot)
             try:
-                if p is not None:
-                    p.set_pause(1)
+                if self._mp is not None:
+                    self._mp.set_pause(1)
             except Exception:
                 pass
 
         def _resume():
             self._comp_holding = False
-            p = self._players.get(slot)
             try:
-                if p is not None:
-                    p.set_pause(0)
+                if self._mp is not None:
+                    self._mp.set_pause(0)
             except Exception:
                 pass
 
@@ -601,7 +609,7 @@ class LibVlcBackend(PlayerBackend):
                                       _VlcExecutor.PRIO_CONTROL))
         self._comp_timer.daemon = True
         self._comp_timer.start()
-        log.info("av-sync hold armed: %dms (slot %d)", ms, slot)
+        log.info("av-sync hold armed: %dms", ms)
 
     def _cancel_comp_hold(self):
         if self._comp_timer:
@@ -611,71 +619,50 @@ class LibVlcBackend(PlayerBackend):
 
     # -- libvlc event wiring -------------------------------------------------
 
-    def _attach_events(self, player, idx):
+    def _attach_events(self, player):
         em = player.event_manager()
         vlc = self._vlc
         em.event_attach(vlc.EventType.MediaPlayerPlaying,
-                        lambda e, _i=idx: self._evt_for(_i, "playing"))
+                        lambda e: self._evt("playing"))
         em.event_attach(vlc.EventType.MediaPlayerPaused,
-                        lambda e, _i=idx: self._evt_for(_i, "paused"))
+                        lambda e: self._evt("paused"))
         em.event_attach(vlc.EventType.MediaPlayerStopped,
-                        lambda e, _i=idx: self._evt_for(_i, "stopped"))
+                        lambda e: self._evt("stopped"))
         em.event_attach(vlc.EventType.MediaPlayerEndReached,
-                        lambda e, _i=idx: self._evt_for(_i, "ended"))
+                        lambda e: self._evt("ended"))
         em.event_attach(vlc.EventType.MediaPlayerEncounteredError,
-                        lambda e, _i=idx: self._evt_for(_i, "error"))
+                        lambda e: self._evt("error"))
         em.event_attach(vlc.EventType.MediaPlayerLengthChanged,
-                        lambda e, _i=idx: self._evt_for(
-                            _i, "length", e.u.new_length))
+                        lambda e: self._evt("length", e.u.new_length))
         em.event_attach(vlc.EventType.MediaPlayerTimeChanged,
-                        lambda e, _i=idx: self._evt_for(
-                            _i, "time", e.u.new_time))
+                        lambda e: self._evt("time", e.u.new_time))
         em.event_attach(vlc.EventType.MediaPlayerVout,
-                        lambda e, _i=idx: self._evt_for(_i, "vout"))
-
-    def _evt_for(self, idx, name, value=None):
-        """Per-player callback entry — events from the OUTGOING player of a
-        swap (or any stale slot) are dropped so a dying player can't
-        corrupt the incoming clip's tracker state."""
-        if idx in self._warm_slots:
-            # boot warm-up cycle — warm events never touch the tracker or
-            # the downstream event queue; the slot stops on first proof it
-            # can map a frame.
-            if name in ("playing", "vout", "error"):
-                self._exec.submit(
-                    "warm_stop", lambda _i=idx: self._warm_stop(_i),
-                    _VlcExecutor.PRIO_CONTROL)
-            if name in ("stopped", "ended", "error"):
-                self._warm_slots.discard(idx)
-            return
-        if idx != self._active:
-            return
-        self._evt(name, value)
+                        lambda e: self._evt("vout"))
 
     def _evt(self, name, value=None):
         """libvlc event callback — runs on libvlc's own threads and must
         NEVER block. Cheap tracker updates happen inline; the _on_event
         fan-out (handle_event -> director._lock, end-black, logging) is
-        queued for the dispatcher thread."""
+        queued for the dispatcher thread. One player exists, so no slot
+        filtering is needed — but an item advance emits the outgoing
+        item's Stopped/EndReached, which the STARTING-status drop still
+        catches."""
+        if self._warming:
+            # boot warm-up cycle — warm events never touch the tracker or
+            # the downstream event queue; the player stops on first proof
+            # it can map a frame.
+            if name in ("playing", "vout", "error"):
+                self._exec.submit("warm_stop", self._warm_stop,
+                                  _VlcExecutor.PRIO_CONTROL)
+            if name in ("stopped", "ended", "error"):
+                self._warming = False
+            return
+        if name == "next_item":
+            # MediaListPlayerNextItemSet — item advance inside the one
+            # vout. _item_pos drives TransSeq/rem bookkeeping without any
+            # native call on this callback thread.
+            self._item_pos += 1
         t = self._tracker
-        if name in ("vout", "playing") and \
-                self._swap_pending is not None:
-            # The handoff completes only once the incoming frame is UP —
-            # 'playing' fires at media start, potentially seconds ahead
-            # of the first mapped frame on a cold decode, so it arms a
-            # bounded grace instead of committing directly; 'vout' (or
-            # grace expiry on platforms that never emit it) does the
-            # commit. old.stop() is a native call that can wedge (the
-            # v0.6.9 executor stall) — it goes to the executor queue;
-            # nothing native runs on this callback thread.
-            if name == "vout":
-                self._cancel_vout_grace()
-                self._queue_swap_commit("vout mapped")
-            elif self._vout_grace is None:
-                self._vout_grace = threading.Timer(
-                    C.MEDIA_SWAP_VOUT_GRACE_S, self._vout_grace_expired)
-                self._vout_grace.daemon = True
-                self._vout_grace.start()
         if t.internal:
             # internal frames (black surface, test pattern): keep the
             # lifecycle clean AND reset view state so stale calibration
@@ -708,7 +695,7 @@ class LibVlcBackend(PlayerBackend):
                 # clip's status, which adapter-tracked cue completion
                 # reads as "done" — the scene then advances and recovery
                 # blacks the launch (the ONP farewell skip). Same-slot
-                # dying events get the wrong-slot treatment in _evt_for:
+                # dying events are dropped before they reach _on_event:
                 # no tracker write, no downstream event.
                 log.debug("dropping stale %s (tracker=%s)",
                           name, t.status)
@@ -723,6 +710,14 @@ class LibVlcBackend(PlayerBackend):
                     t.status = C.PB_STOPPED
                 self._finish()
             elif name == "ended":
+                if self._item_pos < len(self._mrls) - 1:
+                    # Mid-list item end — the MLP is advancing to a queued
+                    # item inside the same vout, not completing the play;
+                    # the director's lifecycle must not see COMPLETED and
+                    # the event must not reach _on_event as "ended".
+                    log.debug("item %d/%d ended — advancing in-list",
+                              self._item_pos + 1, len(self._mrls))
+                    return
                 t.status = C.PB_COMPLETED
                 self._finish()
             elif name == "error":
@@ -765,16 +760,16 @@ class LibVlcBackend(PlayerBackend):
         t = self._tracker
         if (self._holding or t.internal or t.loop
                 or not self._seamless()
+                or self._item_pos < len(self._mrls) - 1
                 or t.status != C.PB_ACTIVE
                 or not t.duration_ms or t.position_ms is None):
             return
         remaining = t.duration_ms - t.position_ms
         if not (0 < remaining <= C.MEDIA_END_HOLD_EARLY_MS):
             return
-        slot = self._active
         self._holding = True          # set BEFORE submission — the async
         def _do():                    # 'paused' event must see the flag
-            p = self._players.get(slot)
+            p = self._mp
             if p is None:
                 self._holding = False
                 return
@@ -796,40 +791,6 @@ class LibVlcBackend(PlayerBackend):
             except Exception:
                 pass
         self._exec.submit("hold", _do)
-
-    def _queue_swap_commit(self, reason="vout mapped"):
-        """Incoming vout is up — queue the outgoing player's release on
-        the executor (old.stop() is a native call, and stopping a paused
-        input is exactly the wedge this executor contains)."""
-        old = self._swap_pending
-        self._swap_pending = None
-        if self._swap_timer:
-            self._swap_timer.cancel()
-            self._swap_timer = None
-        if old is not None:
-            self._exec.submit(
-                "swap_commit", lambda p=old: self._stop_player(p),
-                _VlcExecutor.PRIO_CONTROL)
-            log.info("seamless swap commit queued (%s)", reason)
-
-    def _vout_grace_expired(self):
-        """'playing' arrived but no 'vout' within the grace window — this
-        platform doesn't emit vout events; commit rather than hold the
-        outgoing frame past the swap timeout."""
-        self._vout_grace = None
-        self._queue_swap_commit("vout grace expired")
-
-    def _cancel_vout_grace(self):
-        if self._vout_grace:
-            self._vout_grace.cancel()
-            self._vout_grace = None
-
-    def _swap_timeout(self):
-        if self._swap_pending is not None:
-            log.warning("incoming vout never mapped within %.1fs — "
-                        "releasing outgoing player",
-                        C.MEDIA_SWAP_TIMEOUT_S)
-        self._queue_swap_commit("swap timeout")
 
     # -- boot player warm-up --------------------------------------------------
     #
@@ -853,54 +814,53 @@ class LibVlcBackend(PlayerBackend):
         self._exec.submit("warm_players", self._warm_players_now)
 
     def _warm_players_now(self):
-        """EXECUTOR-SIDE warm cycle — plays the black frame on each
-        unused slot; stops on first mapped frame (or sweep failsafe)."""
+        """EXECUTOR-SIDE warm cycle — plays the black frame on the
+        content player; stops on first mapped frame (or sweep)."""
         self._warm_t0 = time.monotonic()
-        for idx in (0, 1):
-            if idx in self._used_slots or idx in self._warm_slots:
-                continue
-            p = self._ensure_player(idx)
-            try:
-                media = self._inst.media_new(self._warm_src)
-                media.add_option("image-duration=-1")
-                p.set_media(media)
-                self._warm_slots.add(idx)
-                p.play()
-            except Exception as e:
-                self._warm_slots.discard(idx)
-                log.warning("player warm-up failed on slot %d: %s",
-                            idx, e)
-        if self._warm_slots:
+        if self._armed_media or self._warming:
+            return
+        self._ensure_mlp()
+        try:
+            media = self._inst.media_new(self._warm_src)
+            media.add_option("image-duration=-1")
+            ml = self._inst.media_list_new()
+            ml.add_media(media)
+            self._list = ml
+            self._mrls = [media.get_mrl()]
+            self._item_pos = 0
+            self._mlp.set_media_list(ml)
+            self._warming = True
+            self._mlp.play()
+        except Exception as e:
+            self._warming = False
+            log.warning("player warm-up failed: %s", e)
+        if self._warming:
             t = threading.Timer(8.0, self._warm_sweep)
             t.daemon = True
             t.start()
 
-    def _warm_stop(self, idx):
-        """EXECUTOR-SIDE: a warm slot proved it can map a frame — stop it.
-        First 'playing'/'vout' also reports the cold-boot warm cost, the
-        metric cold vs warm commissioning traces compare."""
-        if idx not in self._warm_slots:
-            return                    # slot re-armed with real media —
-                                      # stopping it now would kill a play
-        if self._warm_t0 is not None and idx not in self._warm_logged:
-            self._warm_logged.add(idx)
-            log.info("player warm-up: slot %d mapped in %dms", idx,
+    def _warm_stop(self):
+        """EXECUTOR-SIDE: the warm media proved it can map a frame —
+        stop it. First 'playing'/'vout' also reports the cold-boot warm
+        cost, the metric cold vs warm commissioning traces compare."""
+        if not self._warming:
+            return                    # real media armed meanwhile —
+                                      # stopping now would kill a play
+        if self._warm_t0 is not None and not self._warm_logged:
+            self._warm_logged = True
+            log.info("player warm-up: vout mapped in %dms",
                      int((time.monotonic() - self._warm_t0) * 1000))
-        p = self._players.get(idx)
-        if p is not None:
-            self._stop_player(p)
+        if self._mlp is not None:
+            self._stop_current()
 
     def _warm_sweep(self):
-        """Failsafe — a warm slot that never mapped a frame within 8s is
+        """Failsafe — warm media that never mapped a frame within 8s is
         stopped anyway; membership clears as its stopped event lands."""
-        if not self._warm_slots:
+        if not self._warming:
             return
-        log.info("player warm-up sweep: %d slot(s) never mapped",
-                 len(self._warm_slots))
-        for idx in list(self._warm_slots):
-            self._exec.submit("warm_stop", lambda _i=idx:
-                              self._warm_stop(_i),
-                              _VlcExecutor.PRIO_CONTROL)
+        log.info("player warm-up sweep: vout never mapped")
+        self._exec.submit("warm_stop", self._warm_stop,
+                          _VlcExecutor.PRIO_CONTROL)
 
     def _finish(self, error=None):
         h = self._handle
@@ -1010,9 +970,11 @@ class LibVlcBackend(PlayerBackend):
         log.info("geometry applied: %s", geom)
 
     def _seamless(self):
-        """Legacy (v0.6.7) semantics are the DEFAULT until seamless
-        transitions pass physical commissioning — an absent key means
-        legacy, not seamless."""
+        """End-of-clip hold window — whether the final frame is held
+        (MEDIA_END_HOLD_S) for a follow-up play to advance over with
+        zero black exposure. The transition mechanism itself (single-
+        vout list advance) is unconditional — this flag only controls
+        the held-frame grace, kept as the operator escape hatch."""
         return bool(self._display_cfg.get("seamless_transitions", False))
 
     def reapply_geometry(self):
@@ -1191,7 +1153,7 @@ class LibVlcBackend(PlayerBackend):
     def _source_dims(self, path, meta):
         return _source_dims(path, meta)
 
-    def _bake_then_play(self, handle, slot, plan, loop, media_type,
+    def _bake_then_play(self, handle, plan, loop, media_type,
                         start_ms):
         """Bake the canvas file with ffmpeg, then queue playback on the
         executor. Async so play() doesn't block the API/scene thread on
@@ -1230,7 +1192,7 @@ class LibVlcBackend(PlayerBackend):
             spec, _ = self._media_spec(
                 plan["src"], loop, None, start_ms,
                 media_type=media_type, _skip_positioning=True)
-            self._exec.submit("play", lambda: self._exec_play(slot, spec))
+            self._exec.submit("play", lambda: self._exec_play(spec))
             return
         self._baked = (plan["spec"]["canvas"][0],
                        plan["spec"]["canvas"][1])
@@ -1244,29 +1206,84 @@ class LibVlcBackend(PlayerBackend):
             options.append(f"start-time={max(0, start_ms) / 1000.0}")
         spec = {"path": str(dst), "options": options}
         self._exec.submit("play_baked",
-                          lambda: self._exec_play(slot, spec))
+                          lambda: self._exec_play(spec))
 
-    def _exec_play(self, slot, spec):
+    def _exec_play(self, spec):
         """EXECUTOR-SIDE: all native calls live here — media_new/options,
-        set_media, play, fullscreen. Never call from a request thread."""
+        list build/advance, fullscreen. Never call from a request thread."""
         t0 = time.monotonic()
-        self._used_slots.add(slot)
-        self._warm_slots.discard(slot)
-        p = self._ensure_player(slot)
+        self._armed_media = True
+        self._warming = False
+        self._ensure_mlp()
         media = self._inst.media_new(spec["path"])
         for opt in spec["options"]:
             media.add_option(opt)
-        p.set_media(media)
-        p.play()
+        # The commissioned transition mechanism: while a live item is the
+        # last in its list, the incoming clip is APPENDED and the player
+        # advances — an item change inside the one vout, never a window
+        # teardown. A cut during a multi-item queue abandons the queue
+        # (fresh list); a stopped/ended list restarts the same way.
+        live = (self._list is not None
+                and self._item_pos == len(self._mrls) - 1)
+        advanced = False
+        if live:
+            if self._list.add_media(media) == 0:
+                self._mrls.append(media.get_mrl())
+                try:
+                    self._mp.set_pause(0)   # release an end/comp hold —
+                except Exception:           # next() on a paused player
+                    pass                    # may not advance
+                advanced = self._mlp.next() >= 0
+        if not advanced:
+            self._fresh_list(media)
         if self._display_cfg.get("fullscreen", True):
             try:
-                p.set_fullscreen(True)
+                self._mp.set_fullscreen(True)
             except Exception:
                 pass
         # timestamped arm cost — the cold-vs-warm commissioning metric:
         # this is the span that sits inside a scene transition.
-        log.info("exec_play armed slot=%d in %dms (%s)", slot,
+        log.info("exec_play armed in %dms (%s)",
                  int((time.monotonic() - t0) * 1000), spec["path"])
+
+    def _fresh_list(self, media):
+        """EXECUTOR-SIDE: replace the live list with a one-item list —
+        the cold-start and queue-abandon path."""
+        ml = self._inst.media_list_new()
+        ml.add_media(media)
+        self._list = ml
+        self._mrls = [media.get_mrl()]
+        self._item_pos = 0
+        self._next_queued = False
+        self._mlp.set_media_list(ml)
+        self._mlp.play()
+
+    def _exec_play_list(self, specs):
+        """EXECUTOR-SIDE: queued sequential advance — one list, all items;
+        the MLP advances at each item end inside the same vout (the
+        PoC-C commissioned pair mechanism)."""
+        self._armed_media = True
+        self._warming = False
+        self._ensure_mlp()
+        ml = self._inst.media_list_new()
+        self._mrls = []
+        for spec in specs:
+            media = self._inst.media_new(spec["path"])
+            for opt in spec["options"]:
+                media.add_option(opt)
+            ml.add_media(media)
+            self._mrls.append(media.get_mrl())
+        self._list = ml
+        self._item_pos = 0
+        self._next_queued = len(specs) > 1
+        self._mlp.set_media_list(ml)
+        self._mlp.play()
+        if self._display_cfg.get("fullscreen", True):
+            try:
+                self._mp.set_fullscreen(True)
+            except Exception:
+                pass
+        log.info("exec_play_list armed %d item(s)", len(specs))
 
     def _kill_bake_proc(self):
         p = self._bake_proc
@@ -1275,11 +1292,6 @@ class LibVlcBackend(PlayerBackend):
                 p.terminate()
             except Exception:
                 pass
-
-    def _cancel_swap_timer(self):
-        if self._swap_timer:
-            self._swap_timer.cancel()
-            self._swap_timer = None
 
     def play(self, path, loop=False, media_type=None, meta=None, start_ms=None):
         if self._exec_fatal:
@@ -1293,36 +1305,8 @@ class LibVlcBackend(PlayerBackend):
             return handle
         self.ensure_underlay()
         self._kill_bake_proc()
-        self._cancel_swap_timer()
         self._cancel_comp_hold()
-        if self._seamless():
-            # Seamless handoff: do NOT stop the outgoing player — its
-            # window holds the last frame (or keeps playing) until the
-            # incoming player's first frame maps on top. A previously
-            # pending outgoing player is dropped now — the newest window
-            # will cover it regardless.
-            prev = self._swap_pending
-            if prev is not None:
-                self._exec.submit(
-                    "stop_stale", lambda p=prev: self._stop_player(p),
-                    _VlcExecutor.PRIO_CONTROL)
-            self._swap_pending = self._player
-            self._swap_timer = threading.Timer(
-                C.MEDIA_SWAP_TIMEOUT_S, self._swap_timeout)
-            self._swap_timer.daemon = True
-            self._swap_timer.start()
-            nxt = 1 - (self._active or 0)
-        else:
-            # Legacy (v0.6.7): single player, stop then play — the
-            # physically validated baseline. Queued ahead of the play.
-            nxt = 0
-            self._swap_pending = None
-            self._exec.submit("stop", self._stop_all_players,
-                              _VlcExecutor.PRIO_CONTROL)
-        self._active = nxt
-        self._warm_slots.discard(nxt)    # this slot's events are real now
-        self._cancel_vout_grace()
-        self._player = self._players.get(nxt)
+        self._warming = False          # real media owns the events now
         self._holding = False
         self._last_filter = None
         self._offsets_skipped = None
@@ -1334,7 +1318,7 @@ class LibVlcBackend(PlayerBackend):
         t.vout_mapped = False          # honesty: active ≠ on-screen —
                                        # 'vout' flips this when the
                                        # first frame actually maps
-        t.audio_tracks = None          # probed on 'vout' — until then
+        t.audio_tracks = None          # probed via ffprobe — until then
                                        # the clip's audio is unknown
         t.position_ms = None
         t.duration_ms = None
@@ -1348,73 +1332,127 @@ class LibVlcBackend(PlayerBackend):
             # Status stays 'starting' — Studio sees the delay honestly.
             threading.Thread(
                 target=self._bake_then_play,
-                args=(handle, nxt, bake, loop, media_type, start_ms),
+                args=(handle, bake, loop, media_type, start_ms),
                 daemon=True).start()
         else:
-            self._exec.submit("play", lambda: self._exec_play(nxt, spec))
+            self._exec.submit("play", lambda: self._exec_play(spec))
         handle._cancel = self.stop
         log.info("play queued %s loop=%s", path, loop)
         return handle
 
-    def _stop_player(self, p):
+    def play_list(self, specs):
+        """Queued sequential transition — the PoC-C commissioned
+        mechanism: items advance inside ONE vout (no window teardown at
+        the seam) and each following item's predecoded audio is early-armed
+        inside the outgoing item's lead window by the AvLink TransSeq.
+        Dynamic orchestration is untouched — this is an explicit opt-in
+        surface, never a flattened-experience requirement. Returns the
+        PlaybackHandle for the LAST item's lifecycle."""
+        if self._exec_fatal:
+            t = self._tracker
+            t.status = C.PB_STALLED
+            t.last_error = "media executor deadlocked — restart required"
+            handle = PlaybackHandle()
+            handle.finish(t.last_error)
+            return handle
+        self.ensure_underlay()
+        self._kill_bake_proc()
+        self._cancel_comp_hold()
+        self._warming = False
+        self._holding = False
+        self._last_filter = None
+        self._offsets_skipped = None
+        self._baked = None
+        self._finish()
+        self._last_play = (str(specs[0]["path"]), False,
+                           specs[0].get("media_type"), {})
+        t = self._tracker
+        t.status = C.PB_STARTING
+        t.vout_mapped = False
+        t.audio_tracks = None
+        t.position_ms = None
+        t.duration_ms = None
+        handle = PlaybackHandle()
+        self._handle = handle
+        self._geometry_pending = True
+        self._exec.submit("play_list", lambda: self._exec_play_list(specs))
+        handle._cancel = self.stop
+        log.info("play_list queued %d item(s)", len(specs))
+        return handle
+
+    def item_index(self):
+        """Current item position within the live list — driven by
+        MediaListPlayerNextItemSet events, never a native call."""
+        return self._item_pos if self._list is not None else -1
+
+    def set_paused(self, paused):
+        """Executor-side pause/resume — TransSeq video holds."""
+        def _do():
+            try:
+                if self._mp is not None:
+                    self._mp.set_pause(1 if paused else 0)
+            except Exception:
+                pass
+        self._exec.submit("seq_pause", _do, _VlcExecutor.PRIO_CONTROL)
+
+    def _stop_current(self):
         """Never stop a PAUSED input directly — libvlc 3.0 can wedge
         inside media_player_stop waiting for the input thread to leave
         the pause cond-wait (the v0.6.9 physical executor stall).
-        Unpause first, then stop."""
+        Unpause first, then stop the list."""
         try:
-            p.set_pause(0)
+            if self._mp is not None:
+                self._mp.set_pause(0)
         except Exception:
             pass
         try:
-            p.stop()
+            if self._mlp is not None:
+                self._mlp.stop()
         except Exception:
             pass
-
-    def _stop_all_players(self):
-        for p in list(self._players.values()):
-            self._stop_player(p)
+        self._list = None
+        self._mrls = []
+        self._item_pos = 0
+        self._next_queued = False
 
     def stop(self):
         self._kill_bake_proc()
-        self._cancel_swap_timer()
-        self._cancel_vout_grace()
         self._cancel_comp_hold()
-        self._swap_pending = None
         self._holding = False
-        self._exec.submit("stop", self._stop_all_players,
+        self._warming = False
+        self._exec.submit("stop", self._stop_current,
                           _VlcExecutor.PRIO_CONTROL)
         if self._handle and not self._handle.done.is_set():
             self._handle.finish()
 
     def release(self):
-        """Release the video surface — destroys the media_player so its
+        """Release the video surface — destroys the list player so its
         window closes and the desktop becomes accessible (maintenance).
         The underlay must go too or maintenance would still show black."""
         self._kill_bake_proc()
-        self._cancel_swap_timer()
-        self._cancel_vout_grace()
         self._cancel_comp_hold()
-        self._swap_pending = None
         self._holding = False
+        self._warming = False
         self._underlay_wanted = False
-        self._warm_slots.clear()
 
         def _do():
             self._drop_underlay_now()
-            for p in list(self._players.values()):
-                self._stop_player(p)
+            self._stop_current()
+            try:
+                if self._mp is not None:
+                    self._mp.set_fullscreen(False)
+            except Exception:
+                pass
+            for obj in (self._mp, self._mlp):
                 try:
-                    p.set_fullscreen(False)
+                    if obj is not None:
+                        obj.release()
                 except Exception:
                     pass
-                try:
-                    p.release()
-                except Exception:
-                    pass
-            self._players = {}
+            self._mp = None
+            self._mlp = None
         self._exec.submit("release", _do, _VlcExecutor.PRIO_CONTROL)
         self._player = None
-        self._active = 0
         log.info("libvlc player release queued — surface dropping")
 
     def set_volume(self, level):
@@ -1704,6 +1742,7 @@ class MediaEngine:
         # Embedded-audio link (PoC B2) — late-bound: the audio engine
         # is created after the media engine; attach_audio() wires it.
         self._av = None
+        self._list_paths = []         # queued items of a play_list run
         self._prebake = {"running": False, "total": 0, "done": 0,
                          "failed": 0, "skipped": 0}
         self._prebake_pending = []
@@ -1755,6 +1794,19 @@ class MediaEngine:
     def _av_release(self, reason):
         if self._av is not None:
             self._av.release(reason=reason)
+
+    def _av_on_next_item(self):
+        """The MLP advanced inside the vout — promote the queued attach
+        and predecode the item after next (one lookahead), mirroring
+        PoC C's early-arm chain across multi-item lists."""
+        idx = (self.backend.item_index()
+               if hasattr(self.backend, "item_index") else -1)
+        self._av.promote_next()
+        paths = self._list_paths
+        nxt = idx + 1
+        if paths and 0 <= nxt < len(paths):
+            self._av.attach_next(paths[nxt], boundary=idx,
+                                 media_type=infer_media_type(paths[nxt]))
 
     def _ensure_black_frame(self):
         """Validate the cached black PNG with a real decode; regenerate if
@@ -1843,6 +1895,8 @@ class MediaEngine:
         if self._av is not None:
             if name == "playing":
                 self._av.on_playing()
+            elif name == "next_item":
+                self._av_on_next_item()
             elif name in ("stopped", "ended", "error"):
                 self._av_release(name)
         # Manual playback reaching its end returns the surface to the safe
@@ -2049,6 +2103,7 @@ class MediaEngine:
             self._surface_released = False
             self._black_shown = False
             self._end_black = bool(end_black) and not loop
+            self._list_paths = []
             t = self.tracker
             t.asset_id = asset_id
             t.asset_name = asset_name or os.path.basename(str(path))
@@ -2070,10 +2125,26 @@ class MediaEngine:
             # prebuffers while the vout comes up, then 'playing' arms
             # it (co-start). tracker.audio_tracks reflects the real
             # embedded stream, so 'silent' stays diagnosable.
+            # Held-frame follow (PoC C): the outgoing clip is paused on
+            # its final frame — its PCM tail must finish naturally
+            # while B's first frame holds (never truncated dialogue).
+            # The TransSeq drives B's arm; a mid-clip play is an
+            # ordinary cut and releases A immediately.
+            held_follow = bool(
+                getattr(self.backend, "_holding", False)
+                and self._av is not None and self._av.inst is not None
+                and media_type != "image")
             if self._av is not None:
-                inst = self._av.attach(
-                    str(path), self._generation, media_type=media_type,
-                    asset_id=asset_id)
+                if held_follow:
+                    idx = getattr(self.backend, "item_index",
+                                  lambda: 0)
+                    self._av.attach_next(
+                        str(path), media_type=media_type,
+                        asset_id=asset_id, boundary=idx())
+                else:
+                    inst = self._av.attach(
+                        str(path), self._generation,
+                        media_type=media_type, asset_id=asset_id)
                 t.audio_tracks = self._av.last_tracks
             else:
                 t.audio_tracks = None
@@ -2085,10 +2156,63 @@ class MediaEngine:
                 t.status = C.PB_STARTING
             return handle
 
+    def play_list(self, paths, media_type=None, end_black=True):
+        """Queued sequential transition — the PoC-C commissioned
+        mechanism. All items advance inside ONE vout; each following
+        item's embedded audio predecodes immediately and is early-armed
+        inside the outgoing item's lead window by the AvLink TransSeq.
+
+        Explicit opt-in surface — dynamic orchestration (director cues,
+        voice triggers, interruptions) stays on play()/stop()/black();
+        experiences are never flattened into playlists. The handle
+        tracks the LAST item's lifecycle."""
+        paths = [str(p) for p in (paths or [])]
+        if not paths:
+            return None
+        with self._play_lock:
+            self._cancel_test()
+            self._generation += 1
+            self._surface_released = False
+            self._black_shown = False
+            self._end_black = bool(end_black)
+            self._list_paths = paths
+            t = self.tracker
+            t.asset_id = None
+            t.asset_name = os.path.basename(paths[0])
+            t.status = C.PB_RECEIVED
+            t.last_error = None
+            t.loop = False
+            t.on_complete = "black" if self._end_black else "hold"
+            t.started_at = time.time()
+            t.status = C.PB_VALIDATED
+            self._current = paths[0]
+            t.internal = False
+            mts = [media_type or infer_media_type(p) for p in paths]
+            if self._av is not None:
+                self._av.attach(paths[0], self._generation,
+                                media_type=mts[0])
+                t.audio_tracks = self._av.last_tracks
+                if len(paths) > 1:
+                    self._av.attach_next(paths[1], media_type=mts[1],
+                                         boundary=0)
+            else:
+                t.audio_tracks = None
+            specs = []
+            for p, mt in zip(paths, mts):
+                opts = ["image-duration=-1"] if mt == "image" else []
+                specs.append({"path": p, "options": opts,
+                              "media_type": mt})
+            log.info("play_list %d item(s)", len(specs))
+            handle = self.backend.play_list(specs)
+            if t.status in (C.PB_RECEIVED, C.PB_VALIDATED):
+                t.status = C.PB_STARTING
+            return handle
+
     def stop(self):
         with self._play_lock:
             self._cancel_test()
             self._current = None
+            self._list_paths = []
             self._av_release("stop")
             self.backend.stop()
             if self.tracker.status not in (C.PB_FAILED, C.PB_COMPLETED):
@@ -2134,6 +2258,7 @@ class MediaEngine:
                 return {"black": False, "superseded": True}
             self._cancel_test()
             self._current = None
+            self._list_paths = []
             self._surface_released = False
             self.tracker.asset_id = None
             self.tracker.asset_name = None
@@ -2221,6 +2346,7 @@ class MediaEngine:
         with self._play_lock:
             self._cancel_test()
             self._current = None
+            self._list_paths = []
             self._av_release("release")
             self._surface_released = True
             self._black_shown = False

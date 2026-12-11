@@ -647,7 +647,7 @@ def test_farewell_clip_survives_dying_player_events(monkeypatch, tmp_path):
     }
     ctx.director.deploy(defn)
     ctx.director.start("onp")
-    p = backend._players[backend._active]
+    p = backend._mp
     p.em.fire(1)                             # reveal clip playing
     assert ctx.media.tracker.status == C.PB_ACTIVE
     p.em.fire(4)                             # reveal clip ends -> transition
@@ -699,7 +699,7 @@ def test_stale_stop_skip_reproduces_defect_semantics(monkeypatch, tmp_path):
     ctx.director.deploy(defn)
     for run in range(5):
         ctx.director.start("onp")
-        p = backend._players[backend._active]
+        p = backend._mp
         p.em.fire(1)
         p.em.fire(4)
         assert _wait_scene(ctx, "farewell"), f"run {run}: never entered"

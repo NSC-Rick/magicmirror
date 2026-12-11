@@ -46,7 +46,11 @@ INST_STATES = ("starting", "playing", "paused", "fading_out",
 # Per-bus default concurrency ceilings (anti pile-up; spec §14).
 BUS_CONCURRENCY = {
     C.AUDIO_BUS_VOICE: 1,
-    C.AUDIO_BUS_MEDIA: 1,
+    # 2, not 1: a queued transition holds the outgoing clip's inst +
+    # the gated next attach — only ONE produces audible PCM at a time
+    # (the follow source stays gated until the TransSeq arms it after
+    # the outgoing dialogue finishes — PoC C, no overlap).
+    C.AUDIO_BUS_MEDIA: 2,
     C.AUDIO_BUS_AMBIENCE: 2,
     C.AUDIO_BUS_SFX: 4,
     C.AUDIO_BUS_MUSIC: 1,

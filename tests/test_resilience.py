@@ -1303,20 +1303,23 @@ class TestVideoOnlyBackend:
     def _bare_backend(self):
         b = object.__new__(LibVlcBackend)
         b._tracker = PlaybackTracker("libvlc")
-        b._players = {}
-        b._active = 0
+        b._mlp = None
+        b._mp = None
         b._player = None
+        b._list = None
+        b._mrls = []
+        b._item_pos = 0
+        b._next_queued = False
+        b._armed_media = False
+        b._warming = False
+        b._warm_logged = False
+        b._warm_t0 = None
         b._holding = False
         b._comp_holding = False
         b._comp_timer = None
         b._exec_fatal = False
-        b._swap_pending = None
-        b._swap_timer = None
-        b._vout_grace = None
         b._bake_proc = None
         b._handle = None
-        b._used_slots = set()
-        b._warm_slots = set()
         b._display_cfg = {"fullscreen": False}
         b.volume = 82
         b._evt_q = __import__("queue").Queue()
@@ -1346,16 +1349,27 @@ class TestVideoOnlyBackend:
         b = self._bare_backend()
         options = []
         media = type("M", (), {
-            "add_option": lambda s, o: options.append(o)})()
+            "add_option": lambda s, o: options.append(o),
+            "get_mrl": lambda s: "file:///x.mp4"})()
+        ml = type("ML", (), {
+            "add_media": lambda s, m: 0})()
+        mlp = type("L", (), {
+            "set_media_list": lambda s, l: None,
+            "play": lambda s: None,
+            "next": lambda s: -1,
+            "get_media_player": lambda s: p})()
         p = type("P", (), {
             "set_media": lambda s, m: None,
-            "play": lambda s: None})()
-        b._players[0] = p
-        b._ensure_player = lambda idx=None: p
+            "play": lambda s: None,
+            "set_fullscreen": lambda s, v: None})()
+        b._mlp = mlp
+        b._mp = p
+        b._ensure_mlp = lambda: mlp
         b._inst = type("I", (), {
-            "media_new": lambda s, path: media})()
-        LibVlcBackend._exec_play(b, 0, {"path": "x.mp4",
-                                        "options": ["input-repeat=-1"]})
+            "media_new": lambda s, path: media,
+            "media_list_new": lambda s: ml})()
+        LibVlcBackend._exec_play(b, {"path": "x.mp4",
+                                     "options": ["input-repeat=-1"]})
         assert "input-repeat=-1" in options
         assert not any("aout" in o or "alsa" in o
                        for o in options)
@@ -1366,7 +1380,7 @@ class TestVideoOnlyBackend:
         pauses = []
         p = type("P", (), {
             "set_pause": lambda s, v: pauses.append(v)})()
-        b._players[0] = p
+        b._mp = p
         LibVlcBackend.hold_start(b, 40)
         assert b._comp_holding is True
         assert pauses == [1] and b._submitted == ["av_hold"]

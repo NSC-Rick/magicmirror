@@ -511,16 +511,6 @@ def test_play_meta_media_type_used(runtime_ctx, tmp_path):
 # of defect (undefined name inside backend methods) is caught here.
 # --------------------------------------------------------------------------
 
-class _FakeVlcMedia:
-    """Records add_option() calls — that's where media_type handling lives."""
-    def __init__(self, path):
-        self.path = path
-        self.options = []
-
-    def add_option(self, opt):
-        self.options.append(opt)
-
-
 class _FakeVlcEventManager:
     def __init__(self):
         self.cbs = {}
@@ -589,10 +579,83 @@ class _FakeVlcPlayer:
         return 0
 
 
+class _FakeVlcMedia:
+    """Records add_option() calls — that's where media_type handling lives."""
+    def __init__(self, path):
+        self.path = path
+        self.options = []
+
+    def add_option(self, opt):
+        self.options.append(opt)
+
+    def get_mrl(self):
+        return "file://" + str(self.path)
+
+
+class _FakeVlcMediaList:
+    def __init__(self):
+        self.medias = []
+
+    def add_media(self, m):
+        self.medias.append(m)
+        return 0
+
+
+NEXT_ITEM_SET = 9            # fake EventType.MediaListPlayerNextItemSet
+
+
+class _FakeVlcMediaListPlayer:
+    """One list player wrapping ONE media_player — the single-vout
+    model the production backend drives. next() advances the player's
+    media to the following item and fires NextItemSet (the real
+    MediaListPlayerNextItemSet event the backend counts)."""
+    def __init__(self, mp):
+        self.mp = mp
+        self.ml = None
+        self.item = 0
+        self.played = False
+        self.stopped = False
+        self.released = False
+        self.em = _FakeVlcEventManager()
+
+    def event_manager(self):
+        return self.em
+
+    def get_media_player(self):
+        return self.mp
+
+    def set_media_list(self, ml):
+        self.ml = ml
+        self.item = 0
+        if ml.medias:
+            self.mp.set_media(ml.medias[0])
+
+    def play(self):
+        self.played = True
+        self.mp.played = True
+
+    def next(self):
+        if self.ml is None or self.item + 1 >= len(self.ml.medias):
+            return -1
+        self.item += 1
+        self.mp.set_media(self.ml.medias[self.item])
+        self.em.fire(NEXT_ITEM_SET)
+        return 0
+
+    def stop(self):
+        self.stopped = True
+        self.mp.stopped = True
+
+    def release(self):
+        self.released = True
+
+
 class _FakeVlcInstance:
     def __init__(self, *args):
         self.args = args
         self.medias = []
+        self.lists = []
+        self.mlps = []
         self.players = []
         self.player = None
 
@@ -601,11 +664,22 @@ class _FakeVlcInstance:
         self.medias.append(m)
         return m
 
+    def media_list_new(self):
+        ml = _FakeVlcMediaList()
+        self.lists.append(ml)
+        return ml
+
     def media_player_new(self):
-        # distinct player per call — dual-player swap tests depend on it
         self.player = _FakeVlcPlayer()
         self.players.append(self.player)
         return self.player
+
+    def media_list_player_new(self):
+        self.player = _FakeVlcPlayer()
+        self.players.append(self.player)
+        mlp = _FakeVlcMediaListPlayer(self.player)
+        self.mlps.append(mlp)
+        return mlp
 
 
 def _fake_vlc_module():
@@ -615,7 +689,7 @@ def _fake_vlc_module():
             MediaPlayerPlaying=1, MediaPlayerPaused=2, MediaPlayerStopped=3,
             MediaPlayerEndReached=4, MediaPlayerEncounteredError=5,
             MediaPlayerLengthChanged=6, MediaPlayerTimeChanged=7,
-            MediaPlayerVout=8),
+            MediaPlayerVout=8, MediaListPlayerNextItemSet=NEXT_ITEM_SET),
     )
 
 
@@ -1336,58 +1410,50 @@ def _evt_types(backend):
 SEAM_CFG = {"seamless_transitions": True}
 
 
-def test_swap_holds_outgoing_until_incoming_maps(monkeypatch, tmp_path):
-    """play() must NOT stop the outgoing player — its window holds the
-    last frame until the incoming player's first frame is up (vout)."""
+def test_transition_advances_inside_one_vout(monkeypatch, tmp_path):
+    """PoC-C mechanism: play() during a live play must NOT create a
+    second player or tear down the vout — the incoming clip is appended
+    to the live list and the list player advances inside the same
+    window. No black gap is possible."""
     backend, _ = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
-    ET = _evt_types(backend)
     c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
     c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
     _play(backend, c1, media_type="video")
-    old = backend._player
+    mp = backend._mp
     _play(backend, c2, media_type="video")
-    new = backend._player
-    assert new is not old, "second play must use the other player slot"
-    assert old.stopped is False, \
-        "outgoing player stopped before incoming first frame — black gap"
-    # incoming vout maps → commit on the dispatcher thread: old released
-    new.em.fire(ET.MediaPlayerVout)
-    # the commit is queued to the executor — _swap_pending clears inline
-    # when the commit is submitted, so wait for the queue to drain
-    backend._exec.wait_idle()
-    assert old.stopped is True
-    assert old.stop_thread == "media-vlc-executor"
-    assert backend._swap_pending is None
+    assert backend._mp is mp, "a second play must reuse the one vout"
+    assert mp.stopped is False,         "player stopped during an in-list advance — black gap"
+    mlp = backend._inst.mlps[-1]
+    assert len(mlp.ml.medias) == 2       # B appended to A's list
+    assert mlp.item == 1                 # advanced inside the same vout
+    assert backend.item_index() == 1     # NextItemSet event counted
 
 
-def test_swap_timeout_releases_outgoing(monkeypatch, tmp_path):
-    """Failsafe: if the incoming vout never maps, the outgoing player is
-    released by the swap timeout — it can't hold a stale frame forever."""
+def test_stop_releases_list_player(monkeypatch, tmp_path):
+    """stop() tears down the live list through the executor — the one
+    content player stops and the list bookkeeping resets."""
     backend, _ = _libvlc_backend(monkeypatch)
-    c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
-    c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
+    c1 = tmp_path / "a.mp4"; c1.write_bytes(b"\x00")
     _play(backend, c1, media_type="video")
-    old = backend._player
-    _play(backend, c2, media_type="video")
-    backend._swap_timeout()
-    assert old.stopped is True
-    assert backend._swap_pending is None
+    mp = backend._mp
+    backend.stop()
+    backend._exec.wait_idle()
+    assert backend._inst.mlps[-1].stopped and mp.stopped
+    assert backend._list is None and backend._mrls == []
 
 
-def test_stale_player_events_ignored(monkeypatch, tmp_path):
-    """Events from the outgoing player slot must not corrupt the incoming
-    clip's tracker — a late 'stopped' on the old player isn't the new
-    clip stopping."""
+def test_stale_item_events_ignored(monkeypatch, tmp_path):
+    """Events from the outgoing ITEM must not corrupt the incoming
+    clip's tracker — a dying 'stopped' while the new clip is STARTING
+    is dropped (adapter cue completion would read STOPPED as done)."""
     backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
     ET = _evt_types(backend)
     c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
     c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
     _play(backend, c1, media_type="video")
-    old = backend._player
     _play(backend, c2, media_type="video")
-    tracker.status = "active"
-    old.em.fire(ET.MediaPlayerStopped)      # stale slot event
-    assert tracker.status == "active"       # untouched
+    backend._mp.em.fire(ET.MediaPlayerStopped)   # outgoing item's dying
+    assert tracker.status == "starting"          # untouched
 
 
 def test_end_hold_pauses_and_completes(monkeypatch, tmp_path):
@@ -1441,18 +1507,16 @@ def test_paused_event_doesnt_clobber_completed_during_hold(
     assert tracker.status == "completed"
 
 
-def test_stop_releases_both_players(monkeypatch, tmp_path):
+def test_stop_covers_transitioning_list(monkeypatch, tmp_path):
     backend, _ = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
     c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
     c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
     _play(backend, c1, media_type="video")
-    p1 = backend._player
-    _play(backend, c2, media_type="video")
-    p2 = backend._player
+    _play(backend, c2, media_type="video")       # mid-advance
     backend.stop()
     backend._exec.wait_idle()
-    assert p1.stopped and p2.stopped
-    assert backend._swap_pending is None
+    assert backend._inst.mlps[-1].stopped
+    assert backend._list is None
 
 
 def test_engine_defers_black_during_hold(runtime_ctx):
@@ -1477,23 +1541,20 @@ def test_engine_defers_black_during_hold(runtime_ctx):
     assert called == [True]
 
 
-def test_vout_event_does_not_stop_outgoing_inline(monkeypatch, tmp_path):
-    """The swap commit (old.stop()) must NOT run on the libvlc event
-    thread — player.stop() there deadlocks (v0.6.7). Firing 'vout'
-    returns without stopping the outgoing player; the dispatcher does
-    it asynchronously."""
+def test_vout_event_does_not_stop_player(monkeypatch, tmp_path):
+    """The single vout survives its own 'vout' event mid-transition —
+    under the list-advance mechanism nothing is ever released on an
+    incoming frame (there is no outgoing window to retire)."""
     backend, _ = _libvlc_backend(monkeypatch)
     ET = _evt_types(backend)
     c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
     c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
     _play(backend, c1, media_type="video")
-    old = backend._player
     _play(backend, c2, media_type="video")
-    new = backend._player
-    new.em.fire(ET.MediaPlayerVout)
-    # synchronous part is done — old player must still be running here
-    # (commit is queued for the dispatcher thread, not inline)
-    assert backend._swap_pending is old or old.stopped
+    mp = backend._mp
+    mp.em.fire(ET.MediaPlayerVout)
+    backend._exec.wait_idle()
+    assert mp.stopped is False
 
 
 # ---------------------------------------------------------------------------
@@ -1510,9 +1571,8 @@ def test_tracker_position_never_calls_libvlc(monkeypatch, tmp_path):
 
     def hang(*a):
         threading.Event().wait()            # blocks forever
-    for p in backend._players.values():
-        p.get_time = hang
-        p.get_length = hang
+    backend._mp.get_time = hang
+    backend._mp.get_length = hang
     tracker.position_ms = 4200
     tracker.duration_ms = 10000
     t0 = time.time()
@@ -1522,7 +1582,7 @@ def test_tracker_position_never_calls_libvlc(monkeypatch, tmp_path):
 
 
 def test_status_polling_concurrent_with_handoffs(monkeypatch, tmp_path):
-    """Rapid status polls during repeated dual-player swaps — the
+    """Rapid status polls during repeated in-list transitions — the
     failure shape that accumulated 49 wedged HTTP threads on the Pi."""
     backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
     clips = []
@@ -1544,7 +1604,6 @@ def test_status_polling_concurrent_with_handoffs(monkeypatch, tmp_path):
         t.start()
     for c in clips:
         _play(backend, c, media_type="video")
-        backend._swap_timeout()
     stop.set()
     for t in threads:
         t.join(timeout=2)
@@ -1566,27 +1625,26 @@ def test_set_volume_no_native_calls(monkeypatch, tmp_path):
     assert p.volume is None                  # nothing pushed to VLC
 
 
-def test_seamless_off_restores_legacy_play(monkeypatch, tmp_path):
-    """display.seamless_transitions=False → v0.6.7 semantics: single
-    slot, outgoing player stopped immediately, no swap, no hold."""
+def test_seamless_off_disables_end_hold(monkeypatch, tmp_path):
+    """display.seamless_transitions=False → the end-of-clip hold window
+    is off (the operator escape hatch), but the single-vout advance is
+    unconditional — it IS the commissioned transition mechanism."""
     backend, tracker = _libvlc_backend(
         monkeypatch, display_cfg={"seamless_transitions": False})
     c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
     c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
     _play(backend, c1, media_type="video")
-    old = backend._player
+    mp = backend._mp
     _play(backend, c2, media_type="video")
-    assert old.stopped is True               # immediate stop, no handoff
-    assert backend._swap_pending is None
-    # and the end-hold is disabled too
+    assert backend._mp is mp               # still one vout — no teardown
+    assert mp.stopped is False
+    # but the end-hold is disabled
     tracker.status = "active"
     tracker.duration_ms = 10000
     tracker.position_ms = 9700
     backend._maybe_hold()
     backend._exec.wait_idle()
-    # no end-hold (paused != 1) — the 0 is the legacy stop's
-    # unpause-before-stop safety, not a hold
-    assert backend._player.paused in (None, 0)
+    assert mp.paused in (None, 0)
     assert backend._holding is False
 
 
@@ -1605,20 +1663,11 @@ def test_blocked_stop_contained_by_executor(monkeypatch, tmp_path):
     stalls = []
     backend._on_event = (
         lambda n, s: stalls.append(n) if n == "executor_stall" else None)
-    c1, c2 = tmp_path / "a.mp4", tmp_path / "b.mp4"
-    c1.write_bytes(b"\x00"); c2.write_bytes(b"\x00")
+    c1 = tmp_path / "a.mp4"; c1.write_bytes(b"\x00")
     _play(backend, c1, media_type="video")
-    old = backend._player
     wedge = threading.Event()
-    old.stop = lambda: wedge.wait()       # native hang — can never return
+    backend._mlp.stop = lambda: wedge.wait()  # native hang — never returns
 
-    # Second play queues a swap commit whose stop() wedges on the
-    # executor — this call itself must not block.
-    t0 = time.time()
-    _play(backend, c2, media_type="video")
-    backend._exec.wait_idle(timeout=0.01)   # drains what it can
-    new = backend._player
-    new.em.fire(_evt_types(backend).MediaPlayerVout)
     t0 = time.time()
     backend.stop()                          # control path stays responsive
     assert time.time() - t0 < 0.5
@@ -1631,22 +1680,20 @@ def test_blocked_stop_contained_by_executor(monkeypatch, tmp_path):
     while time.time() < deadline and "executor_stall" not in stalls:
         time.sleep(0.05)
     assert "executor_stall" in stalls
-    assert backend.executor_state()["in_flight"] in (
-        "swap_commit", "stop")
+    assert backend.executor_state()["in_flight"] == "stop"
     wedge.set()
 
 
-def test_blocked_set_media_contained_by_executor(monkeypatch, tmp_path):
-    """A wedged set_media (the v0.6.9 dump's other victim: HTTP thread in
-    libvlc_media_player_set_media) — play() itself must return fast, the
-    queue bounds further commands, and control calls stay sub-second."""
+def test_blocked_set_media_list_contained_by_executor(monkeypatch,
+                                                      tmp_path):
+    """A wedged native list operation — play() itself must return fast,
+    the queue bounds further commands, and control calls stay
+    sub-second."""
     backend, _ = _libvlc_backend(monkeypatch)
     backend._exec._stall_s = 60             # no watchdog wait in this test
     clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
-    _play(backend, clip, media_type="video")
     wedge = threading.Event()
-    for p in backend._players.values():
-        p.set_media = lambda m: wedge.wait()
+    backend._mlp.set_media_list = lambda m: wedge.wait()
     t0 = time.time()
     handle = backend.play(clip, media_type="video")
     assert time.time() - t0 < 0.5          # submission only — non-blocking
@@ -1666,7 +1713,7 @@ def test_blocked_set_media_contained_by_executor(monkeypatch, tmp_path):
         time.sleep(0.02)
     wedge.set()
     backend._exec.wait_idle()
-    assert backend._player.played is True  # unwedges and completes
+    assert backend._inst.mlps[-1].played is True  # completes after unwedge
 
 
 def test_executor_queue_full_rejects_honestly(monkeypatch, tmp_path):
@@ -1676,11 +1723,9 @@ def test_executor_queue_full_rejects_honestly(monkeypatch, tmp_path):
     backend, _ = _libvlc_backend(monkeypatch)
     backend._exec._stall_s = 60
     clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
-    _play(backend, clip, media_type="video")
     wedge = threading.Event()
-    for p in backend._players.values():
-        p.set_media = lambda m: wedge.wait()
-        p.stop = lambda: wedge.wait()
+    backend._mlp.set_media_list = lambda m: wedge.wait()
+    backend._mlp.stop = lambda: wedge.wait()
     backend.play(clip, media_type="video")   # wedges the executor
     time.sleep(0.2)
     assert backend._exec._in_flight is not None
@@ -1848,8 +1893,8 @@ EVT = types.SimpleNamespace(PLAYING=1, PAUSED=2, STOPPED=3, ENDED=4,
                             ERROR=5, LENGTH=6, TIME=7, VOUT=8)
 
 
-def _fire(backend, slot, et):
-    backend._players[slot].em.fire(et)
+def _fire(backend, et):
+    backend._mp.em.fire(et)
 
 
 def _clip(tmp_path, name):
@@ -1864,108 +1909,109 @@ def test_stale_stop_does_not_clobber_arming_play(monkeypatch, tmp_path):
     (adapter cue completion reads STOPPED as done → scene skips)."""
     backend, tracker = _libvlc_backend(monkeypatch)
     _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
-    _fire(backend, 0, EVT.PLAYING)
-    _fire(backend, 0, EVT.ENDED)          # clip A ends → scene transition
+    _fire(backend, EVT.PLAYING)
+    _fire(backend, EVT.ENDED)          # clip A ends → scene transition
     assert tracker.status == C.PB_COMPLETED
     backend.play(_clip(tmp_path, "b.mp4"), media_type="video")
     assert tracker.status == C.PB_STARTING
-    _fire(backend, 0, EVT.STOPPED)        # outgoing media's dying event
+    _fire(backend, EVT.STOPPED)        # outgoing media's dying event
     assert tracker.status == C.PB_STARTING
     backend._exec.wait_idle()
-    _fire(backend, 0, EVT.PLAYING)        # the incoming clip's real events
+    _fire(backend, EVT.PLAYING)        # the incoming clip's real events
     assert tracker.status == C.PB_ACTIVE
-    _fire(backend, 0, EVT.ENDED)
+    _fire(backend, EVT.ENDED)
     assert tracker.status == C.PB_COMPLETED
 
 
 def test_stale_ended_does_not_complete_arming_play(monkeypatch, tmp_path):
     backend, tracker = _libvlc_backend(monkeypatch)
     _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
-    _fire(backend, 0, EVT.PLAYING)
+    _fire(backend, EVT.PLAYING)
     backend.play(_clip(tmp_path, "b.mp4"), media_type="video")
     assert tracker.status == C.PB_STARTING
-    _fire(backend, 0, EVT.ENDED)
+    _fire(backend, EVT.ENDED)
     assert tracker.status == C.PB_STARTING
 
 
 def test_legit_stop_and_pause_still_apply(monkeypatch, tmp_path):
     backend, tracker = _libvlc_backend(monkeypatch)
     _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
-    _fire(backend, 0, EVT.PLAYING)
-    _fire(backend, 0, EVT.PAUSED)
+    _fire(backend, EVT.PLAYING)
+    _fire(backend, EVT.PAUSED)
     assert tracker.status == C.PB_PAUSED
-    _fire(backend, 0, EVT.STOPPED)
+    _fire(backend, EVT.STOPPED)
     assert tracker.status == C.PB_STOPPED
 
 
-def test_boot_warmup_decodes_both_slots_without_tracker(
+def test_boot_warmup_decodes_player_without_tracker(
         monkeypatch, tmp_path):
     backend, tracker = _libvlc_backend(monkeypatch)
-    backend._exec.wait_idle()              # init_players → slots 0 + 1
-    assert set(backend._players) == {0, 1}
+    backend._exec.wait_idle()              # init → the one list player
+    assert backend._mp is not None
     backend.warm_players(str(tmp_path / "black.png"))
     backend._exec.wait_idle()
-    assert backend._warm_slots == {0, 1}
-    for p in backend._players.values():
-        assert p.played and p.media is not None
-    assert "image-duration=-1" in backend._inst.medias[-1].options
-    _fire(backend, 0, EVT.VOUT)            # first mapped frame → stop
-    _fire(backend, 1, EVT.PLAYING)
+    assert backend._warming is True
+    mp = backend._mp
+    assert mp.played and mp.media is not None
+    assert "image-duration=-1" in mp.media.options
+    _fire(backend, EVT.VOUT)               # first mapped frame → stop
     backend._exec.wait_idle()
-    assert backend._players[0].stopped and backend._players[1].stopped
+    assert mp.stopped
     # warm cycles never touch the tracker or emit lifecycle events
     assert tracker.status is None
-    _fire(backend, 0, EVT.STOPPED)
-    _fire(backend, 1, EVT.STOPPED)
-    assert not backend._warm_slots
+    _fire(backend, EVT.STOPPED)
+    assert backend._warming is False
 
 
-def test_warm_stop_cannot_kill_rearmed_slot(monkeypatch, tmp_path):
-    """A warm_stop queued just as a real play re-arms the slot must
+def test_warm_stop_cannot_kill_rearmed_player(monkeypatch, tmp_path):
+    """A warm_stop queued just as a real play re-arms the player must
     no-op — stopping there would kill live playback."""
     backend, _ = _libvlc_backend(
         monkeypatch, display_cfg={"seamless_transitions": True})
     backend.warm_players(str(tmp_path / "black.png"))
     backend._exec.wait_idle()
     backend.play(_clip(tmp_path, "a.mp4"), media_type="video")
-    backend._exec.wait_idle()              # exec_play armed slot 1
-    backend._warm_stop(1)                  # stale warm-stop — must no-op
+    backend._exec.wait_idle()              # exec_play armed real media
+    backend._warm_stop()                   # stale warm-stop — must no-op
     backend._exec.wait_idle()
-    assert not backend._players[1].stopped
+    assert not backend._mp.stopped
 
 
-def test_seamless_commit_waits_for_vout(monkeypatch, tmp_path):
-    """'playing' alone must not release the outgoing frame — commit
-    waits for the incoming player's mapped vout."""
+def test_advance_keeps_one_vout(monkeypatch, tmp_path):
+    """The committed architecture: a transition never instantiates a
+    second player and never stops the live one — the item change is an
+    in-list advance; NextItemSet drives the index for the TransSeq."""
     backend, _ = _libvlc_backend(
         monkeypatch, display_cfg={"seamless_transitions": True})
     _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
-    _fire(backend, 1, EVT.PLAYING)
+    _fire(backend, EVT.PLAYING)
+    mp = backend._mp
     backend.play(_clip(tmp_path, "b.mp4"), media_type="video")
     backend._exec.wait_idle()
-    old = backend._players[1]              # clip A's player — the outgoing
-    _fire(backend, 0, EVT.PLAYING)         # media started — no frame yet
-    assert backend._swap_pending is not None
-    assert not old.stopped
-    _fire(backend, 0, EVT.VOUT)            # first frame up → commit
-    backend._exec.wait_idle()
-    assert old.stopped
+    assert backend._mp is mp and not mp.stopped
+    mlp = backend._inst.mlps[-1]
+    assert mlp.item == 1
+    assert backend.item_index() == 1
+    # and the incoming clip's own events now drive the tracker
+    _fire(backend, EVT.PLAYING)
+    assert backend._tracker.status == "active"
 
 
-def test_seamless_commit_grace_when_vout_never_fires(
-        monkeypatch, tmp_path):
-    """Platforms that never emit MediaPlayerVout still commit — the
-    grace deadline releases the outgoing frame (bounded, not polling)."""
-    backend, _ = _libvlc_backend(
+def test_mid_list_item_end_is_not_completion(monkeypatch, tmp_path):
+    """A queued item ending is an in-vout advance, NOT a completed
+    play — playback_completed must fire only for the LAST item."""
+    backend, tracker = _libvlc_backend(
         monkeypatch, display_cfg={"seamless_transitions": True})
-    _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
-    _fire(backend, 1, EVT.PLAYING)
-    backend.play(_clip(tmp_path, "b.mp4"), media_type="video")
+    clips = [_clip(tmp_path, n) for n in ("a.mp4", "b.mp4")]
+    specs = [{"path": str(c), "options": []} for c in clips]
+    backend.play_list(specs)
     backend._exec.wait_idle()
-    old = backend._players[1]              # clip A's player — the outgoing
-    _fire(backend, 0, EVT.PLAYING)
-    assert not old.stopped
-    deadline = time.time() + 4
-    while time.time() < deadline and not old.stopped:
-        time.sleep(0.05)
-    assert old.stopped                     # committed via vout grace
+    _fire(backend, EVT.PLAYING)
+    tracker.status = "active"
+    _fire(backend, EVT.ENDED)              # item A ends → advance to B
+    assert tracker.status == "active"      # not completed
+    # libvlc auto-advances the list → NextItemSet, then B's events
+    backend._inst.mlps[-1].em.fire(NEXT_ITEM_SET)
+    _fire(backend, EVT.PLAYING)            # item B playing
+    _fire(backend, EVT.ENDED)              # LAST item → completion
+    assert tracker.status == "completed"

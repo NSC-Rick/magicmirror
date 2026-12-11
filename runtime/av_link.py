@@ -30,11 +30,59 @@ Semantics (proven):
 """
 import logging
 import os
+import threading
 import time
 
 from shared import constants as C
 
 log = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------- sequencer
+class TransSeq:
+    """PoC-C port (scripts/poc/av_trans_poc.py) — pure transition-timing
+    logic generalized from the 0→1 boundary to boundary→boundary+1 for
+    arbitrary queued lists. tick() is driven ~every 15 ms with the
+    current world state and returns action tokens the caller performs.
+    Fully testable with a fake clock — no VLC or mixer objects inside.
+
+    Inputs per tick:
+      a_fin      outgoing dialogue source reached 'finished'
+      item_idx   index of media currently on the internal player
+      rem_a_ms   outgoing video remaining time (dur - position);
+                 None if position unreadable
+    Actions returned: 'arm_b', 'pause_b', 'resume_b'."""
+
+    def __init__(self, lead_ms, boundary=0):
+        self.lead = lead_ms
+        self.boundary = boundary      # item index whose end precedes B
+        self.b_armed = False
+        self.holding = False          # video B paused waiting on A
+
+    def tick(self, now, a_fin, item_idx, rem_a_ms):
+        a = []
+        if self.b_armed:
+            return a
+        if item_idx > self.boundary:
+            # video B is already up but audio not armed
+            if a_fin:
+                self.b_armed = True
+                a.append("arm_b")
+                if self.holding:
+                    self.holding = False
+                    a.append("resume_b")
+            elif not self.holding:
+                # A dialogue still trailing → freeze B's first frame
+                # rather than overlap character audio
+                self.holding = True
+                a.append("pause_b")
+        else:
+            # still on the outgoing item: arm inside the lead window
+            # only after A's dialogue has fully delivered
+            if a_fin and (rem_a_ms is None or rem_a_ms <= self.lead):
+                self.b_armed = True
+                a.append("arm_b")
+        return a
 
 
 class AvLink:
@@ -66,8 +114,46 @@ class AvLink:
         self.attach_error = None
         self._attach_t0 = None
         self.last_tracks = None       # tracker.audio_tracks source
+        # Queued-next attach (PoC C): the FOLLOWING list item's source
+        # predecodes ahead of the seam; TransSeq early-arms it inside
+        # the outgoing item's lead window.
+        self.lead_ms = int(acfg.get("transition_lead_ms",
+                                    self.av_sync_ms) or 0)
+        self._next = None             # {"inst","src","path","armed","t_arm"}
+        self._outgoing = None         # {"inst","src"} — advanced-from
+                                      # item, kept until natural finish
+        self._seq_thread = None
+        self._seq_stop = threading.Event()
+        self._seq_pending = False     # TransSeq owns the current arm
+        self.b_arm_advance_ms = None  # arm→item-change span (commissioning)
 
     # ------------------------------------------------------------ attach
+    def _attach_one(self, path, media_type, asset_id, owner):
+        """Shared attach internals — returns (inst, src, tracks).
+        No state writes; callers own record-keeping."""
+        if media_type == "image" or not path:
+            return None, None, None
+        has_audio = self._am.audio_stream_present(path)
+        tracks = (None if has_audio is None else int(bool(has_audio)))
+        if has_audio is False:
+            return None, None, tracks   # genuinely no embedded stream
+        off = self._am.audio_start_offset(path) or 0.0
+        exp = self._am.audio_duration_frames(path)
+        try:
+            inst = self.engine.play(
+                source=str(path), bus=C.AUDIO_BUS_MEDIA,
+                asset_id=asset_id or os.path.basename(str(path)),
+                duration_s=None, dialogue=True, owner=owner,
+                armed=False, start_offset_s=off,
+                expected_frames=exp)
+        except Exception as e:
+            self.attach_error = str(e)
+            log.warning("av attach failed for %s: %s", path, e)
+            return None, None, tracks
+        log.info("av attach %s gen=%s offset=%.3fs expect=%sf",
+                 os.path.basename(str(path)), self.gen, off, exp)
+        return inst, inst.handle, tracks
+
     def attach(self, path, gen, media_type=None, asset_id=None,
                owner="media"):
         """Predecode the embedded audio of `path` as a gated
@@ -82,43 +168,162 @@ class AvLink:
         self.arm_offset_ms = None
         self.comp_ms = 0
         self.last_tracks = None
+        self.b_arm_advance_ms = None
         if media_type == "image" or not path:
             return None
-        has_audio = self._am.audio_stream_present(path)
-        self.last_tracks = (None if has_audio is None
-                            else int(bool(has_audio)))
-        if has_audio is False:
-            return None               # genuinely no embedded stream
-        off = (self._am.audio_start_offset(path)
-               if has_audio is not False else 0.0)
-        exp = (self._am.audio_duration_frames(path)
-               if has_audio is not False else None)
         self._attach_t0 = time.monotonic()
-        try:
-            inst = self.engine.play(
-                source=str(path), bus=C.AUDIO_BUS_MEDIA,
-                asset_id=asset_id or os.path.basename(str(path)),
-                duration_s=None, dialogue=True, owner=owner,
-                armed=False, start_offset_s=off,
-                expected_frames=exp)
-        except Exception as e:
-            # An audio-attach failure must not kill the video — play
-            # proceeds silently and the error is reported (honest
-            # degradation, never a hang).
-            self.attach_error = str(e)
-            log.warning("av attach failed for %s: %s", path, e)
-            return None
-        self.inst = inst
-        self.src = inst.handle
-        log.info("av attach %s gen=%s offset=%.3fs expect=%sf",
-                 os.path.basename(str(path)), gen, off, exp)
+        inst, src, tracks = self._attach_one(path, media_type,
+                                             asset_id, owner)
+        self.last_tracks = tracks
+        self.inst, self.src = inst, src
         return inst
+
+    # ------------------------------------------- queued transitions (C)
+    def attach_next(self, path, media_type=None, asset_id=None,
+                    boundary=None):
+        """Predecode the FOLLOWING item's embedded audio while the
+        outgoing item still plays; a TransSeq daemon early-arms it
+        inside the lead window (or holds B's first frame when A's
+        dialogue overruns the seam). `boundary` is the outgoing item's
+        index — callers pass it because the backend's item counter is
+        event-driven and may not have advanced yet."""
+        self._release_next()
+        if not path or media_type == "image":
+            return
+        inst, src, tracks = self._attach_one(path, media_type,
+                                             asset_id, "media")
+        self.last_tracks = tracks
+        if inst is None:
+            return
+        if boundary is None:
+            idx = getattr(self.backend, "item_index", None)
+            boundary = max(0, idx()) if idx else 0
+        self._next = {"inst": inst, "src": src, "path": path,
+                      "armed": False, "t_arm": None}
+        outgoing = self.src           # capture — survives promote_next
+        self._seq_stop.clear()
+        self._seq_thread = threading.Thread(
+            target=self._seq_run,
+            args=(self._next, TransSeq(self.lead_ms, boundary), outgoing),
+            daemon=True, name="av-trans-seq")
+        self._seq_thread.start()
+        log.info("av attach_next %s (boundary=%d)",
+                 os.path.basename(str(path)), boundary)
+
+    def _src_finished(self, src):
+        if src is None:
+            return True
+        # Simulated backends hand back opaque handles — only real
+        # MixSource objects carry state; treat anything else as finished
+        # so the sequencer still arms the follow item on time.
+        if getattr(src, "state", "finished") == "finished":
+            return True
+        if getattr(src, "state", None) is None:
+            return True
+        mx = getattr(getattr(self.engine, "backend", None), "mixer", None)
+        get = getattr(mx, "get", None)
+        return get is not None and get(src.id) is None
+
+    def _seq_run(self, rec, seq, outgoing_src):
+        """TransSeq driver — ~15 ms ticks until the next item is armed.
+        No native VLC calls: item index is event-counted, position is
+        the event-fed tracker cache; pause/resume go through the
+        backend's bounded executor ops. The outgoing source is CAPTURED
+        at attach time — it must play out naturally (a held frame's
+        dialogue tail is never truncated)."""
+        deadline = time.monotonic() + 600.0
+        while not rec["armed"] and not self._seq_stop.is_set() \
+                and time.monotonic() < deadline:
+            item_idx = getattr(self.backend, "item_index",
+                               lambda: -1)()
+            pos = dur = None
+            tp = getattr(self.backend, "tracker_position", None)
+            if tp:
+                pos, dur = tp()
+            rem = ((dur - pos) if item_idx == seq.boundary
+                   and pos is not None and dur else None)
+            a_fin = self._src_finished(outgoing_src)
+            try:
+                acts = seq.tick(time.monotonic(), a_fin, item_idx, rem)
+            except Exception:
+                acts = []
+            for act in acts:
+                t = time.monotonic()
+                if act == "arm_b":
+                    arm = getattr(rec["src"], "arm", None)
+                    if arm:
+                        arm()
+                    rec["armed"] = True
+                    rec["t_arm"] = t
+                    if self.src is rec["src"]:
+                        self.armed = True
+                        self._seq_pending = False
+                    log.info("TRANS arm B (a_fin=%s item=%d rem=%s)",
+                             a_fin, item_idx,
+                             None if rem is None else int(rem))
+                elif act == "pause_b":
+                    log.info("TRANS hold: video B paused "
+                             "(A audio trailing)")
+                    sp = getattr(self.backend, "set_paused", None)
+                    if sp:
+                        sp(True)
+                elif act == "resume_b":
+                    log.info("TRANS hold released — video B resumed")
+                    sp = getattr(self.backend, "set_paused", None)
+                    if sp:
+                        sp(False)
+            time.sleep(0.015)
+        if not rec["armed"] and not self._seq_stop.is_set():
+            # Bounded: the deadline passed or the queue vanished — never
+            # leave B frozen on its first frame.
+            arm = getattr(rec["src"], "arm", None)
+            if arm:
+                arm()
+            rec["armed"] = True
+            rec["t_arm"] = time.monotonic()
+            if seq.holding:
+                sp = getattr(self.backend, "set_paused", None)
+                if sp:
+                    sp(False)
+            if self.src is rec["src"]:
+                self.armed = True
+                self._seq_pending = False
+            log.warning("TransSeq exited without arming — B armed late "
+                        "(a_fin never observed)")
+
+    def promote_next(self):
+        """An in-list item advance completed (next_item event): the
+        queued attach becomes the active one. The OUTGOING inst is kept
+        alive — its PCM tail finishes naturally through the mixer
+        (no discarded dialogue) until release()/the next attach."""
+        if self.inst is not None:
+            self._outgoing = {"inst": self.inst, "src": self.src}
+            self.inst = self.src = None
+        nxt = self._next
+        self._next = None
+        if nxt is not None:
+            self.inst = nxt["inst"]
+            self.src = nxt["src"]
+            self.armed = nxt["armed"]
+            self.comp_ms = 0
+            self._seq_pending = not nxt["armed"]
+            if nxt.get("t_arm") is not None:
+                self.b_arm_advance_ms = (time.monotonic()
+                                         - nxt["t_arm"]) * 1e3
+            self.last_tracks = None
+        else:
+            self.armed = False
+            self._seq_pending = False
 
     # ------------------------------------------------------------- events
     def on_playing(self):
         """Player reports Playing for the active generation — release
-        the PCM gate, then apply the calibrated video hold."""
+        the PCM gate, then apply the calibrated video hold. When a
+        TransSeq owns this item's arm (queued transition), it decides
+        arm timing — B2 arm-on-playing would overlap A's dialogue."""
         if self.src is None or self.armed:
+            return
+        if self._seq_pending:
             return
         # inst.handle is a MixSource on the mixer backend; simulated
         # backends return opaque handles — nothing to gate there.
@@ -140,10 +345,28 @@ class AvLink:
                  self.arm_offset_ms, self.comp_ms)
 
     # ------------------------------------------------------------ release
+    def _release_next(self):
+        self._seq_stop.set()
+        nxt, self._next = self._next, None
+        if nxt is None:
+            return
+        try:
+            self.engine.stop(inst_id=nxt["inst"].id)
+        except Exception:
+            pass
+
     def release(self, reason="ended"):
+        self._release_next()
+        out, self._outgoing = self._outgoing, None
+        if out is not None:
+            try:
+                self.engine.stop(inst_id=out["inst"].id)
+            except Exception:
+                pass
         inst, self.inst = self.inst, None
         self.src = None
         self.armed = False
+        self._seq_pending = False
         if inst is None:
             return
         try:
@@ -167,6 +390,11 @@ class AvLink:
             "attach_error": self.attach_error,
             "inst_id": self.inst.id if self.inst else None,
             "audio_tracks": self.last_tracks,
+            "next_attached": self._next is not None,
+            "next_armed": bool(self._next and self._next["armed"]),
+            "b_arm_advance_ms": (None if self.b_arm_advance_ms is None
+                                 else round(self.b_arm_advance_ms, 1)),
+            "lead_ms": self.lead_ms,
             "frames": getattr(self.src, "frames", None),
             "expected_frames": getattr(
                 self.src, "expected_frames", None),
