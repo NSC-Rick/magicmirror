@@ -2358,6 +2358,22 @@ class MediaEngine:
             self.tracker.status = C.PB_STOPPED
             log.info("surface released (maintenance)")
 
+    def shutdown(self, grace_s=4.0):
+        """Bounded teardown — release the surface, then poll for the
+        native release to actually run on the executor. Returns True
+        when the players are released inside grace; False means the
+        executor is wedged (the watchdog/fatal path owns that case —
+        shutdown must never block on it)."""
+        self.release_surface()
+        deadline = time.monotonic() + max(0.5, float(grace_s))
+        while time.monotonic() < deadline:
+            if getattr(self.backend, "_mp", True) is None:
+                return True
+            time.sleep(0.1)
+        log.warning("media shutdown grace expired — native release "
+                    "still queued (executor wedged?)")
+        return False
+
     def set_volume(self, level):
         self.backend.set_volume(level)
 

@@ -334,6 +334,79 @@ class TestLifecycleProvider:
                    for f in rec["fault_candidates"])
 
 
+# ---------------------------------------------------------------------------
+# bounded graceful shutdown (SIGTERM/systemd path)
+# ---------------------------------------------------------------------------
+
+class TestBoundedShutdown:
+    def _ctx(self, calls, **over):
+        ctx = SimpleNamespace(
+            _shutdown_done=False,
+            director=SimpleNamespace(
+                shutdown=lambda: calls.append("director")),
+            animations=SimpleNamespace(
+                suspend=lambda v=True: calls.append("animations")),
+            sequences=SimpleNamespace(
+                stop=lambda: calls.append("sequences")),
+            audio=SimpleNamespace(
+                shutdown=lambda: calls.append("audio")),
+            media=SimpleNamespace(
+                shutdown=lambda grace_s=4.0: calls.append("media")),
+            speech=None,
+            interaction=SimpleNamespace(
+                shutdown=lambda: calls.append("interaction")))
+        for k, v in over.items():
+            setattr(ctx, k, v)
+        return ctx
+
+    def test_steps_run_in_order_within_budget(self):
+        """Cues safe-state → audio children → video surface → mic."""
+        from runtime.main import RuntimeContext
+        calls = []
+        RuntimeContext.shutdown(self._ctx(calls), budget_s=5.0)
+        assert calls == ["director", "animations", "sequences",
+                         "audio", "media", "interaction"]
+
+    def test_wedged_step_abandoned_inside_budget(self):
+        """A wedged native call must not push the process past the
+        systemd TimeoutStopSec — the step is abandoned, not awaited."""
+        from runtime.main import RuntimeContext
+        calls = []
+        import threading as _th
+        def _wedge():
+            calls.append("audio")
+            _th.Event().wait(30)
+        ctx = self._ctx(calls,
+                        audio=SimpleNamespace(shutdown=_wedge))
+        t0 = time.monotonic()
+        RuntimeContext.shutdown(ctx, budget_s=2.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 10           # not the wedged 30 s
+        assert "audio" in calls and "media" not in calls
+
+    def test_shutdown_idempotent(self):
+        """SIGTERM then atexit both fire — teardown runs once."""
+        from runtime.main import RuntimeContext
+        calls = []
+        ctx = self._ctx(calls)
+        RuntimeContext.shutdown(ctx, budget_s=2.0)
+        RuntimeContext.shutdown(ctx, budget_s=2.0)
+        assert calls.count("audio") == 1
+
+    def test_step_failure_does_not_abort_teardown(self):
+        """A step raising must not skip the remaining resources."""
+        from runtime.main import RuntimeContext
+        calls = []
+        def _boom():
+            calls.append("audio")
+            raise RuntimeError("mixer wedged")
+        ctx = self._ctx(
+            calls, audio=SimpleNamespace(shutdown=_boom))
+        RuntimeContext.shutdown(ctx, budget_s=5.0)
+        assert calls == ["director", "animations", "sequences",
+                         "audio", "media", "interaction"]
+
+
 class TestNetworkProvider:
     def test_online(self, tmp_path):
         rt = _rt(tmp_path, network=NetworkMonitor(runner=NM_ONLINE))

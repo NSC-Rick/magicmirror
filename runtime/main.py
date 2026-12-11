@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -570,6 +571,62 @@ class RuntimeContext:
 
     # -- media ops ----------------------------------------------------------
 
+    def shutdown(self, budget_s=12.0):
+        """Bounded graceful teardown — SIGTERM/systemd-stop path. Every
+        step runs in a daemon thread joined against a per-step cap AND
+        the total budget so a wedged native call cannot push the
+        process past TimeoutStopSec (15 s); an abandoned step just
+        logs (its daemon thread dies with the process, and the media
+        executor watchdog owns the truly-wedged native case).
+        Order: safe-state cues → audio children (ffmpeg/aplay) → video
+        surface/players → mic capture."""
+        if getattr(self, "_shutdown_done", False):
+            return
+        self._shutdown_done = True
+        deadline = time.monotonic() + max(1.0, float(budget_s))
+        steps = [
+            ("director", 2.0,
+             lambda: self.director.shutdown()),
+            ("animations", 0.5,
+             lambda: self.animations.suspend(True)),
+            ("sequences", 1.0,
+             lambda: self.sequences.stop()),
+            # audio BEFORE media — releases the predecoded sources and
+            # kills the ffmpeg/aplay children while the vout unwinds.
+            ("audio", 4.0,
+             lambda: self.audio.shutdown()),
+            ("media", 4.0,
+             lambda: self.media.shutdown(grace_s=3.5)),
+            ("speech", 1.5,
+             lambda: getattr(self.speech, "shutdown",
+                             lambda: None)()),
+            ("interaction", 2.0,
+             lambda: self.interaction.shutdown()),
+        ]
+        for name, cap, fn in steps:
+            rem = min(cap, deadline - time.monotonic())
+            if rem <= 0:
+                log.warning("shutdown: budget exhausted before '%s'",
+                            name)
+                break
+            err = []
+            def _run(f=fn, err=err):
+                try:
+                    f()
+                except Exception as e:
+                    err.append(e)
+            t = threading.Thread(target=_run, daemon=True,
+                                 name=f"shutdown-{name}")
+            t.start()
+            t.join(timeout=rem)
+            if t.is_alive():
+                log.warning("shutdown: '%s' exceeded %.1fs cap — "
+                            "abandoned", name, rem)
+            elif err:
+                log.warning("shutdown: '%s' failed: %s", name, err[0])
+        log.info("runtime shutdown complete (%.1fs of %.1fs budget)",
+                 time.monotonic() - (deadline - budget_s), budget_s)
+
     def set_av_sync_ms(self, ms):
         """Live lip-sync calibration — updates the AvLink compensation
         and persists via .audio.json (commissioned per hardware)."""
@@ -908,11 +965,14 @@ def main():
                     "MM_API_TOKEN for real devices.")
         log.warning("Ephemeral token for this session: %s", config.api_token)
     app = create_app(config)
-    # Clean-exit journaling: SIGTERM (systemd stop/restart), SIGINT and
-    # interpreter exit mark .lifecycle.json so the next boot can tell a
-    # clean shutdown from a crash/power loss.
+    # Clean-exit journaling + bounded teardown: SIGTERM (systemd
+    # stop/restart), SIGINT and interpreter exit mark .lifecycle.json,
+    # then ctx.shutdown releases the audio children (ffmpeg/aplay), the
+    # video surface and the mic inside TimeoutStopSec so a restart
+    # never inherits an orphaned PCM holder or zombie decoder.
     from .lifecycle import install_shutdown_hooks
-    install_shutdown_hooks(app.ctx.lifecycle)
+    install_shutdown_hooks(app.ctx.lifecycle,
+                           shutdown_fn=app.ctx.shutdown)
     log.info("Runtime listening on %s:%s (backend=%s)",
              config.host, config.port, app.ctx.media.backend.name)
     app.run(host=config.host, port=config.port, debug=False,

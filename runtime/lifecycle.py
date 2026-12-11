@@ -201,18 +201,31 @@ class Lifecycle:
             pass
 
 
-def install_shutdown_hooks(lifecycle):
+def install_shutdown_hooks(lifecycle, shutdown_fn=None):
     """Register atexit + SIGTERM/SIGINT handlers so a clean shutdown —
-    including systemd's SIGTERM — marks the journal 'clean'. Called
-    once from main()."""
-    atexit.register(lifecycle.mark_exit, "atexit")
+    including systemd's SIGTERM — marks the journal 'clean' AND runs
+    the bounded resource teardown (``shutdown_fn``, typically
+    ``ctx.shutdown``). Called once from main().
+
+    Order matters: mark_exit runs FIRST (idempotent + fast — the
+    journal must record a clean termination even if teardown wedges),
+    then the bounded teardown, then for signals the default handler is
+    restored and the signal re-raised so normal termination proceeds."""
+    def _on_exit(reason):
+        lifecycle.mark_exit(reason)
+        if shutdown_fn is not None:
+            try:
+                shutdown_fn()
+            except Exception:
+                log.exception("shutdown teardown failed")
+
+    atexit.register(_on_exit, "atexit")
 
     def _term(signum, _frame):
         try:
-            lifecycle.mark_exit(
-                {signal.SIGTERM: "sigterm",
-                 signal.SIGINT: "sigint"}.get(signum,
-                                              f"signal {signum}"))
+            _on_exit({signal.SIGTERM: "sigterm",
+                      signal.SIGINT: "sigint"}.get(signum,
+                                                  f"signal {signum}"))
         finally:
             # restore default and re-raise so normal termination proceeds
             signal.signal(signum, signal.SIG_DFL)
