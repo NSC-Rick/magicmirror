@@ -117,6 +117,32 @@ modified. The wrapper runs `mixer_poc.py --selftest` first — a
 deterministic fake-sink regression (3 synthetic WAVs, complete
 START→END lifecycles, bounded exit) — and aborts if it fails.
 
+## PoC B — synchronized audiovisual playback (`poc_70_av_sync.sh`)
+
+Direct ALSA won the output-backend bake-off (pw-cat broke its pipe
+immediately; alsa passed 5×). `av_poc.py` keeps libVLC for VIDEO only
+— `audio_set_callbacks` (the amem module) delivers decoded PCM into
+the mixer as a `character_media` source. **No `--aout` flag exists, so
+the player cannot open a device** — asserted by a `/proc/*/fd` scan
+(only the aplay child may hold `/dev/snd/pcm*`).
+
+Clock/latency model: libVLC paces `play_cb` at presentation time;
+mixer-side latency is bounded by (a) a ~100 ms source queue that
+**flushes-to-newest on overflow** (never blocks VLC's thread — the
+deadlock vector), and (b) `aplay --buffer-time` capping the ALSA ring
+(`MM_APLAY_BUFFER_US`, default 150 ms). `MM_AV_DELAY_US` optionally
+feeds `mp.audio_set_delay`. Instrumented, not assumed: per-second
+`media_time vs delivered_audio Δ`, pts arrival lag min/max, queue
+depth, overflows, pcm-holder list.
+
+```bash
+sudo systemctl stop magicmirror-runtime
+sudo -u rick bash scripts/poc/poc_70_av_sync.sh        # 1 cycle @ 40%
+sudo -u rick env MM_CYCLES=5 MM_MASTER=0.6 \
+  bash scripts/poc/poc_70_av_sync.sh                 # acceptance
+sudo systemctl start magicmirror-runtime
+```
+
 **Defects fixed after the first physical run**:
 - `run()` now exits when the scenario completes (`mx.finish()` →
   ~200 ms drain tail → close) — the previous "external timeout" was
