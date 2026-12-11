@@ -52,6 +52,21 @@ class AudioHealthProvider(DiagnosticProvider):
                 if rid:
                     if getattr(backend, "_device", None) != rid:
                         backend._device = rid
+                    # Media path follows the same card (defect #005):
+                    # future players pin the new id; live players get
+                    # an executor-side re-pin (bounded native call).
+                    mb = getattr(getattr(self.runtime, "media", None),
+                                 "backend", None)
+                    if mb is not None and \
+                            getattr(mb, "_audio_device", None) != rid:
+                        mb._audio_device = rid
+                        repin = getattr(mb, "_repin_audio_outputs",
+                                        None)
+                        if repin:
+                            try:
+                                repin()
+                            except Exception:
+                                pass
                     res["resolved"] = rid
                     # "unset" = first observation (fine from boot —
                     # no event); None = was absent → recovery
@@ -102,6 +117,35 @@ class AudioHealthProvider(DiagnosticProvider):
 
         active = [i for i in snap.get("instances") or []
                   if i.get("state") == "playing"]
+
+        # Defect #005 — the media playback path is a SECOND libvlc
+        # consumer that must pin the same device. Surface its selection
+        # result + the live clip's real audio-track count so 'silent'
+        # is distinguishable from 'no audio stream' or 'pin ignored'.
+        media = getattr(self.runtime, "media", None)
+        mb = getattr(media, "backend", None) if media else None
+        media_apply = getattr(mb, "_audio_apply", None)
+        tracker = getattr(media, "tracker", None) if media else None
+        audio_tracks = getattr(tracker, "audio_tracks", None)
+        if media_apply:
+            if media_apply.get("requested") and \
+                    media_apply.get("applied") is False:
+                warnings.append(
+                    "media output pinning failed: "
+                    f"{media_apply.get('error')} — video audio on "
+                    "system default")
+            elif media_apply.get("requested") and \
+                    not media_apply.get("resolved"):
+                warnings.append(
+                    "media audio uncommissioned — video follows "
+                    "system default routing")
+        if tracker is not None and \
+                getattr(tracker, "status", None) in ("active",
+                                                     "paused") and \
+                audio_tracks == 0:
+            warnings.append("playing clip reports 0 audio tracks — "
+                            "file has no audio stream")
+
         return {
             "info": {"backend": snap.get("backend"),
                      "aout": snap.get("aout"),
@@ -132,6 +176,8 @@ class AudioHealthProvider(DiagnosticProvider):
                 "duck_policy": snap.get("duck_policy"),
                 "media_link": snap.get("media_link"),
                 "instances": snap.get("instances"),
+                "media_audio": media_apply,
+                "media_audio_tracks": audio_tracks,
             },
             "capabilities": ["output_resolution", "bus_mixer",
                              "persisted_state", "single_volume_writer"],

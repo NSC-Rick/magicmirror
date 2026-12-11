@@ -56,19 +56,27 @@ img_fails=0
 img_next_try=0
 img_warned=0
 last_state=""
+last_write=0
+last_alive=0             # set every poll — reported in the state file
 
 log() { echo "[black-guard] $*"; }
 
 write_state() {
   # Cheap live-status export: state, image actually in use, last error.
+  # Dedup keeps the journal quiet, but the timestamp IS the freshness
+  # signal — refresh at least every 30s even when nothing changed
+  # (defect #006 obs: 'starting' + stale timestamp looked operational).
   local state="$1" err="${2:-}" now
   now=$(date +%s 2>/dev/null || echo 0)
-  [ "$state|$err" = "$last_state" ] && [ "$state" != "degraded" ] && \
+  if [ "$state|$err|$last_alive" = "$last_state" ] && \
+     [ $((now - last_write)) -lt 30 ]; then
     return 0
-  last_state="$state|$err"
+  fi
+  last_state="$state|$err|$last_alive"
+  last_write=$now
   printf '{"state":"%s","unit":"%s","runtime_alive":%s,"image":"%s","mm_media_dir":"%s","guard_pid":%s,"image_failures":%s,"last_error":"%s","updated_at":%s}\n' \
     "$state" "$UNIT" \
-    "$([ -n "$VLC_PID" ] && echo true || echo false)" \
+    "$([ "$last_alive" = 1 ] && echo true || echo false)" \
     "$(current_image 2>/dev/null || echo "$IMAGE")" \
     "$MM_MEDIA_DIR" "$$" "$img_fails" \
     "${err//\"/}" "$now" > "$STATE_FILE.tmp" 2>/dev/null && \
@@ -160,8 +168,8 @@ hide_black() {
     wait "$VLC_PID" 2>/dev/null
     VLC_PID=""
     log "black surface DOWN — runtime healthy"
+    write_state "idle"
   fi
-  write_state "idle"
 }
 
 unit_state() {
@@ -202,14 +210,21 @@ main() {
   write_state "starting"
   while true; do
     if [ -f "$SUSPEND_FILE" ]; then
+      last_alive=0
       hide_black
       miss=0
+      write_state "suspended"
     elif runtime_alive; then
+      last_alive=1
       if [ $miss -gt 0 ] || [ -n "$VLC_PID" ]; then
         hide_black
       fi
       miss=0
+      # refresh every poll — 'starting' must not linger when the
+      # runtime is healthy (state dedup bounds the writes).
+      write_state "idle"
     else
+      last_alive=0
       miss=$((miss + 1))
       if [ $miss -ge 2 ] && [ -z "$VLC_PID" ]; then
         show_black || true

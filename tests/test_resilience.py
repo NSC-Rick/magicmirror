@@ -1091,3 +1091,213 @@ class TestBlackGuardBounded:
                   f'PATH=/nonexistent; create_black_png "{out}"; '
                   f'[ -s "{out}" ] && echo ok')
         assert "ok" in r.stdout and out.stat().st_size > 50
+
+
+# ---------------------------------------------------------------------------
+# defect #005 — silent USB audio under appliance mode (rc.4)
+# ---------------------------------------------------------------------------
+
+from runtime import audio_engine as audio_mod
+from runtime.media_engine import PlaybackTracker, MediaEngine
+
+
+class TestAudioOutputResolution:
+    def test_uncommissioned_resolves_none(self):
+        res = audio_mod.resolve_output_device({})
+        assert res["resolved"] is None and res["spec"] is None
+
+    def test_concrete_spec_resolves(self, monkeypatch):
+        monkeypatch.setattr(
+            "runtime.hw_ids.wait_for_device",
+            lambda spec, kind, timeout_s:
+                ("plughw:CARD=Device_1,DEV=0",
+                 {"reason": "resolved"}))
+        res = audio_mod.resolve_output_device(
+            {"output_device": "hw:3,0", "device_wait_s": 5})
+        assert res["resolved"] == "plughw:CARD=Device_1,DEV=0"
+
+    def test_absent_device_falls_back_none(self, monkeypatch):
+        monkeypatch.setattr(
+            "runtime.hw_ids.wait_for_device",
+            lambda spec, kind, timeout_s:
+                (None, {"reason": "not enumerated"}))
+        res = audio_mod.resolve_output_device(
+            {"output_device": "plughw:CARD=Device_1,DEV=0"})
+        assert res["resolved"] is None
+
+    def test_engine_honors_preresolved_marker(self, monkeypatch):
+        # main.py resolves once and shares — create_audio_engine must
+        # NOT wait again (double device_wait_s stall).
+        marker = {"spec": "plughw:CARD=Device_1,DEV=0",
+                  "resolved": "plughw:CARD=Device_1,DEV=0",
+                  "info": {"reason": "resolved"}}
+        def boom(*a, **k):
+            raise AssertionError("wait_for_device called twice")
+        monkeypatch.setattr("runtime.hw_ids.wait_for_device", boom)
+        eng = audio_mod.create_audio_engine(
+            {"audio": {"backend": "auto",
+                       "output_resolution": marker,
+                       "resolved_output_device":
+                           "plughw:CARD=Device_1,DEV=0"}},
+            events=None, auto_thread=False)
+        assert eng.backend.output_resolution == marker
+
+
+class TestMediaAudioPinning:
+    def _bare_backend(self, device="plughw:CARD=Device_1,DEV=0"):
+        b = object.__new__(LibVlcBackend)
+        b._audio_device = device
+        b._aout = "alsa" if device else "auto"
+        b._audio_apply = {"requested": device, "resolved": device,
+                          "aout": b._aout, "applied": None,
+                          "error": None}
+        b._tracker = PlaybackTracker("libvlc")
+        b._players = {}
+        return b
+
+    class _FakePlayer:
+        def __init__(self, rc=0):
+            self.rc = rc
+            self.calls = []
+        def audio_output_device_set(self, module, dev):
+            self.calls.append((module, dev))
+            return self.rc
+
+    def test_pin_applies_device(self):
+        b = self._bare_backend()
+        p = self._FakePlayer(rc=0)
+        LibVlcBackend._pin_audio_output(b, p)
+        assert b._audio_apply["applied"] is True
+        assert p.calls == [(None, "plughw:CARD=Device_1,DEV=0")]
+
+    def test_pin_failure_recorded_not_raised(self):
+        b = self._bare_backend()
+        p = self._FakePlayer(rc=1)
+        LibVlcBackend._pin_audio_output(b, p)
+        assert b._audio_apply["applied"] is False
+        assert b._audio_apply["error"] == "rc=1"
+
+    def test_pin_exception_recorded(self):
+        class Exploding(self._FakePlayer):
+            def audio_output_device_set(self, m, d):
+                raise RuntimeError("native fail")
+        b = self._bare_backend()
+        LibVlcBackend._pin_audio_output(b, Exploding())
+        assert b._audio_apply["applied"] is False
+        assert "native fail" in b._audio_apply["error"]
+
+    def test_no_device_noop(self):
+        b = self._bare_backend(device=None)
+        LibVlcBackend._pin_audio_output(b, self._FakePlayer())
+        assert b._audio_apply["applied"] is None   # untouched
+
+    def test_repin_queues_executor_task(self):
+        b = self._bare_backend()
+        submitted = []
+        b._exec = type("E", (), {"submit":
+                                 lambda s, n, f:
+                                 submitted.append(n)})()
+        LibVlcBackend._repin_audio_outputs(b)
+        assert submitted == ["audio_repin"]
+
+    def test_track_probe_sets_tracker(self):
+        b = self._bare_backend()
+        p = type("P", (), {"audio_get_track_count":
+                           lambda s: 2})()
+        b._players[0] = p
+        LibVlcBackend._probe_audio_tracks(b, 0)
+        assert b._tracker.audio_tracks == 2
+
+    def test_track_probe_missing_player_safe(self):
+        b = self._bare_backend()
+        LibVlcBackend._probe_audio_tracks(b, 9)   # no slot — no crash
+        assert b._tracker.audio_tracks is None
+
+
+class TestPlaybackAudioDiagnostics:
+    def test_tracker_snapshot_exposes_audio(self):
+        t = PlaybackTracker("libvlc")
+        t.audio_output = {"requested": "x", "resolved": "x",
+                          "aout": "alsa", "applied": True}
+        t.audio_tracks = 1
+        snap = t.snapshot()
+        assert snap["audio_output"]["applied"] is True
+        assert snap["audio_tracks"] == 1
+
+    def test_playback_status_merges_audio(self):
+        me = object.__new__(MediaEngine)
+        me.tracker = PlaybackTracker("libvlc")
+        me.tracker.audio_output = {"requested": "r", "resolved": "r",
+                                   "aout": "alsa", "applied": True}
+        me.backend = type("B", (), {
+            "tracker_position": lambda s: (None, None),
+            "executor_state": lambda s: {"fatal": False}})()
+        snap = me.playback_status()
+        assert snap["audio_output"]["aout"] == "alsa"
+        assert "audio_tracks" in snap
+
+
+class TestAudioHealthMediaDetail:
+    def test_media_audio_surfaced_and_warned(self, runtime_ctx):
+        ctx = runtime_ctx
+        apply = {"requested": "plughw:CARD=X,DEV=0",
+                 "resolved": "plughw:CARD=X,DEV=0",
+                 "aout": "alsa", "applied": False, "error": "rc=1"}
+        ctx.media.backend._audio_apply = apply
+        prov = AudioHealthProvider(ctx)
+        rep = prov.collect()
+        assert rep["detail"]["media_audio"]["applied"] is False
+        assert any("pinning failed" in w for w in rep["warnings"])
+
+    def test_zero_audio_tracks_warned_when_playing(self, runtime_ctx):
+        ctx = runtime_ctx
+        ctx.media.backend._audio_apply = None
+        ctx.media.tracker.status = C.PB_ACTIVE
+        ctx.media.tracker.audio_tracks = 0
+        rep = AudioHealthProvider(ctx).collect()
+        assert any("0 audio tracks" in w for w in rep["warnings"])
+
+    def test_readiness_records_audio_output(self, runtime_ctx):
+        rep = runtime_ctx.readiness_report()
+        names = {c["component"] for c in rep["components"]}
+        assert "audio_output" in names
+
+
+@_needs_bash
+class TestBlackGuardFreshState:
+    SRC = 'source scripts/black_guard.sh; '
+
+    def test_runtime_alive_field_reports_liveness(self, tmp_path):
+        st = tmp_path / "g.json"
+        r = _bash(self.SRC + 'last_alive=1; write_state "idle"; '
+                  'cat "$STATE_FILE"',
+                  env={"MM_BLACK_STATE": str(st),
+                       "MM_MEDIA_DIR": str(tmp_path)})
+        d = json.loads(r.stdout.strip())
+        assert d["runtime_alive"] is True
+        assert d["state"] == "idle"
+
+    def test_suspended_state_reported(self, tmp_path):
+        st = tmp_path / "g.json"
+        r = _bash(self.SRC + 'last_alive=0; write_state "suspended"; '
+                  'cat "$STATE_FILE"',
+                  env={"MM_BLACK_STATE": str(st),
+                       "MM_MEDIA_DIR": str(tmp_path)})
+        d = json.loads(r.stdout.strip())
+        assert d["state"] == "suspended"
+        assert d["runtime_alive"] is False
+
+    def test_stale_state_refreshes_timestamp(self, tmp_path):
+        st = tmp_path / "g.json"
+        r = _bash(self.SRC +
+                  'write_state "idle"; w1=$last_write; '
+                  'write_state "idle"; '
+                  'deduped=$([ "$last_write" = "$w1" ] '
+                  '&& echo y || echo n); '
+                  'last_write=0; write_state "idle"; '
+                  'echo "dedup=$deduped refreshed='
+                  '$([ "$last_write" -gt 0 ] && echo y || echo n)"',
+                  env={"MM_BLACK_STATE": str(st),
+                       "MM_MEDIA_DIR": str(tmp_path)})
+        assert "dedup=y" in r.stdout
+        assert "refreshed=y" in r.stdout

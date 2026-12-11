@@ -180,6 +180,46 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - `appliance.sh enable` `try-restart`s already-active units after
     rewriting unit files so upgraded definitions take effect.
 
+### Fixed — Physical Commissioning Defects (release candidate 4)
+
+- **Defect #005 — silent video audio under appliance mode**: rc.1's
+  ALSA pinning (`--aout=alsa` + `audio_output_device_set`) was applied
+  only to the AudioEngine's mixer instance — the MediaEngine's
+  players created a separate `vlc.Instance` with no device pinning,
+  so video audio followed the PipeWire default sink (HDMI) while the
+  mixer correctly pinned the USB card. `fuser` confirmed no PCM
+  playback on the commissioned device.
+  - `audio_engine.resolve_output_device` now resolves the
+    commissioned spec ONCE in `main.py` (merged `.audio.json`
+    overrides included) and both engines consume it via
+    `config.audio["resolved_output_device"]` — a single
+    `device_wait_s` stall and guaranteed agreement.
+  - `LibVlcBackend` forces `--aout=alsa` for a concrete
+    `plughw:CARD=` spec and pins every player at creation
+    (`_pin_audio_output`); a PipeWire/Pulse session can't silently
+    ignore the pin. Hot-plug recovery re-pins live players via the
+    executor (`_repin_audio_outputs`, queued by the audio health
+    provider when the card re-enumerates).
+  - Diagnostics: tracker snapshots expose `audio_output`
+    (requested/resolved/aout/applied/error) and `audio_tracks` (real
+    count probed on `vout`, so 'silent' ≠ 'no audio stream'); the
+    audio health card adds `media_audio` + warnings for pin failure
+    and 0-track clips; readiness gains an `audio_output` component;
+    `appliance_diag.sh` reports PCM-device holders
+    (`fuser /dev/snd/pcm*`), `/proc/asound` state and `/status`.
+    Readiness is no longer asserted on config parsing alone.
+  - rc.2 recovery preserved: pinning/probing are cheap
+    executor-serialized calls; no blocking teardown reintroduced.
+- **Black guard stale-state defect** (rc.3 observation — 'starting'
+  + `runtime_alive:false` with a frozen timestamp despite a healthy
+  Runtime): reporting bug, not operational. `hide_black` only ran
+  `write_state` when a surface was actually up, so a healthy boot
+  never left 'starting'; `runtime_alive` reported guard-surface
+  liveness instead of Runtime liveness. Now: state refreshes on
+  every poll (dedup bounds writes, timestamps refresh ≥30s),
+  `runtime_alive` reports real Runtime liveness, and suspension is
+  an explicit `suspended` state.
+
 ### Added — Production Reports (Experience Designer)
 
 - **Printable reports** from any draft or published definition —

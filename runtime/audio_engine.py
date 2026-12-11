@@ -791,37 +791,53 @@ class AudioEngine:
         self.backend.shutdown()
 
 
+def resolve_output_device(acfg):
+    """Resolve the commissioned output spec ONCE — the mixer backend
+    and the media playback path MUST pin the same device or one of
+    them silently follows the system default (defect #005: video
+    audio went to PipeWire/HDMI while the mixer pinned the USB card).
+
+    Returns {"spec", "resolved", "info"}; `resolved` is the concrete
+    ALSA id or None (route via system default).
+    """
+    spec = acfg.get("output_device")
+    if not spec:
+        return {"spec": None, "resolved": None,
+                "info": {"reason": "uncommissioned"}}
+    from .hw_ids import wait_for_device
+    wait_s = float(acfg.get("device_wait_s", 10.0))
+    rid, info = wait_for_device(spec, kind="playback",
+                                timeout_s=wait_s)
+    if rid:
+        if rid != spec:
+            log.info("audio: output %r → %r (%s)",
+                     spec, rid, info.get("reason"))
+        return {"spec": spec, "resolved": rid, "info": info}
+    log.warning("audio: commissioned output %r absent (%s) — using "
+                "'default'", spec, info.get("reason"))
+    return {"spec": spec, "resolved": None, "info": info}
+
+
 def create_audio_engine(config, events, now=None, auto_thread=True,
                         media_volume_cb=None, persist_cb=None):
     """Factory honoring config['audio'] — backend: auto|vlc|simulated."""
     acfg = dict((config or {}).get("audio") or {})
     kind = acfg.get("backend", "auto")
     backend = None
-    output_resolution = None
-    if kind in ("auto", "vlc", "libvlc"):
+    # main.py resolves once and shares the result via
+    # 'output_resolution'/'resolved_output_device' so the mixer and the
+    # media players cannot disagree. Standalone callers still resolve
+    # here.
+    output_resolution = acfg.get("output_resolution")
+    resolved = acfg.get("resolved_output_device")
+    if kind in ("auto", "vlc", "libvlc") and output_resolution is None:
         # Resolve the commissioned output to a stable, present ALSA id.
         # Numeric hw:N specs resolve through the card name; a missing
         # USB speaker waits briefly for enumeration then falls back to
         # 'default' so silence is graceful, not a crash.
-        spec = acfg.get("output_device")
-        resolved = spec
-        if spec:
-            from .hw_ids import wait_for_device
-            wait_s = float(acfg.get("device_wait_s", 10.0))
-            rid, info = wait_for_device(spec, kind="playback",
-                                        timeout_s=wait_s)
-            output_resolution = {"spec": spec, "resolved": rid,
-                                 "info": info}
-            if rid:
-                resolved = rid
-                if rid != spec:
-                    log.info("audio: output %r → %r (%s)",
-                             spec, rid, info.get("reason"))
-            else:
-                log.warning("audio: commissioned output %r absent "
-                            "(%s) — using 'default'",
-                            spec, info.get("reason"))
-                resolved = None
+        output_resolution = resolve_output_device(acfg)
+        resolved = output_resolution["resolved"]
+    if kind in ("auto", "vlc", "libvlc"):
         try:
             backend = VlcAudioBackend(resolved)
             backend.output_resolution = output_resolution

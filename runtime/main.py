@@ -75,6 +75,28 @@ class RuntimeContext:
             self.display_os = {"intended": {}, "probed": {},
                                "mismatches": [], "applied": False,
                                "verified": None, "error": str(e)}
+        # Audio output resolution BEFORE MediaEngine init — the mixer
+        # AND the video players must pin the same device. Resolving
+        # once avoids two device_wait_s stalls and guarantees they
+        # cannot disagree (defect #005: video audio followed the
+        # PipeWire default while the mixer pinned the USB card).
+        from .audio_engine import resolve_output_device
+        self._audio_file = Path(config.media_dir) / ".audio.json"
+        acfg = dict(getattr(config, "audio", {}) or {})
+        saved_audio = self._load_json(self._audio_file)
+        if saved_audio:                     # persisted mixer wins over
+            acfg.update(saved_audio)        # the config.yaml seed
+        res = resolve_output_device(acfg)
+        acfg["output_resolution"] = res
+        acfg["resolved_output_device"] = res["resolved"]
+        config.audio = acfg
+        self.audio_output_resolution = res
+        self.readiness.record(
+            "audio_output", critical=False,
+            status=("ok" if (res["resolved"] or not res["spec"])
+                    else "degraded"),
+            detail=(f"requested {res['spec'] or 'auto'} → "
+                    f"{res['resolved'] or 'default'}"))
         self.media = self._init_critical(
             "media_engine",
             lambda: MediaEngine(config, on_event=self._on_player_event))
@@ -111,16 +133,12 @@ class RuntimeContext:
         # AudioEngine — layered buses feeding the same output device as
         # video. character_media bus level drives the libVLC video
         # player's audio so embedded dialogue ducks with the mix.
+        # acfg (merged + resolved) was prepared above the media init.
         from .audio_engine import create_audio_engine
-        self._audio_file = Path(config.media_dir) / ".audio.json"
-        acfg = dict(getattr(config, "audio", {}) or {})
-        saved_audio = self._load_json(self._audio_file)
-        if saved_audio:                     # persisted mixer wins over
-            acfg.update(saved_audio)        # the config.yaml seed
         self.audio = self._init_critical(
             "audio_engine",
             lambda: create_audio_engine(
-                {"audio": acfg},
+                {"audio": config.audio},
                 self.events,
                 media_volume_cb=lambda pct: self.media.set_volume(pct),
                 persist_cb=lambda s: self._save_json(self._audio_file, s)))

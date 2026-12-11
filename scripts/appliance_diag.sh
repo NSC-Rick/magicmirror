@@ -71,7 +71,8 @@ except OSError:
 PY
 )
   if [ -n "$TOKEN" ]; then
-    for ep in system/readiness system/lifecycle network/status; do
+    for ep in system/readiness system/lifecycle network/status \
+             status; do
       try curl -sS -m 5 -H "Authorization: Bearer $TOKEN" \
         "http://127.0.0.1:$API_PORT/api/v1/$ep"
       echo
@@ -96,6 +97,14 @@ PY
   sec "audio"
   try aplay -l
   try pactl list short sinks
+  # who actually holds a PCM device — the smoking gun for 'silent':
+  try fuser -v /dev/snd/pcm*
+  echo "--- /proc/asound pcm status:"
+  for f in /proc/asound/card*/pcm*/sub0/status; do
+    [ -e "$f" ] && echo "$f:" && grep -E 'state|owner_pid' "$f" | head -3
+  done
+  grep -E 'output_device|device_wait' "$REPO_DIR/runtime/config.yaml" \
+    2>/dev/null || echo "(no output_device in config.yaml)"
   [ -f "$MM_MEDIA_DIR/.audio.json" ] && cat "$MM_MEDIA_DIR/.audio.json"
 
   sec "microphone"

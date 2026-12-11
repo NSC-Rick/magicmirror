@@ -283,3 +283,28 @@ black_guard_supervision:
 path_audit_fixes:
   - ".appliance.json moved to media_dir (where Runtime reads it)"
   - "install.sh backs up media-dir paths (was $MM_HOME — one level off)"
+
+# ─────────────────────────────────────────────────────────────────────
+# Shared audio-output pinning (rc.4 — defect #005)
+# ─────────────────────────────────────────────────────────────────────
+# Mixer and media players are separate libvlc instances; BOTH must pin
+# the commissioned device or video audio silently follows the PipeWire
+# default sink. main.py resolves once and shares the result.
+audio_output_contract:
+  resolution: "resolve_output_device(acfg) once in main.py, before
+    MediaEngine init; merged .audio.json overrides included; result
+    shared via config.audio['resolved_output_device'] +
+    ['output_resolution']"
+  media_backend: "--aout=alsa forced for concrete plughw:CARD= specs;
+    every player pinned at creation; hot-plug recovery re-pins live
+    players via executor (audio_repin)"
+  diagnostics:
+    playback_snapshot: "audio_output {requested, resolved, aout,
+      applied, error} + audio_tracks (real count probed on vout)"
+    health: "media_audio detail + pin-failure / 0-track warnings"
+    readiness: "audio_output component (ok/degraded), not config-parse"
+    appliance_diag: "fuser /dev/snd/pcm*, /proc/asound status"
+black_guard_state:
+  contract: "state refreshed every poll (dedup bounds writes,
+    timestamp refresh >=30s); runtime_alive reports RUNTIME liveness;
+    suspended is explicit"
