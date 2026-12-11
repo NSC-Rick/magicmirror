@@ -26,7 +26,9 @@ SFX="${MM_SFX:-$MEDIA/BELLMisc-Cinematic_Santa_slei-Elevenlabs.mp3}"
 [ -f /tmp/mm-audio-test.wav ] && V1="${MM_VIDEO:-/tmp/mm-audio-test.wav}"
 [ -f /tmp/mm-bells-test.wav ] && SFX="${MM_SFX:-/tmp/mm-bells-test.wav}"
 DEV="${MM_AUDIO_DEVICE:-plughw:CARD=Device_1,DEV=0}"
-CYCLES="${MM_CYCLES:-5}"
+CYCLES="${MM_CYCLES:-1}"          # conservative first commissioning run
+MASTER="${MM_MASTER:-0.25}"       # conservative volume
+MAX_S="${MM_MAX_S:-120}"          # external hard bound
 WHICH="${1:-both}"
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -34,18 +36,22 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 echo "== PoC A — unified real-time mixer =="
 echo "   v1=$V1"
 echo "   v2=$V2"
-echo "   sfx=$SFX  dev=$DEV  cycles=$CYCLES"
+echo "   sfx=$SFX  dev=$DEV  cycles=$CYCLES master=$MASTER"
 echo "   LISTEN: bells must be AUDIBLE over Santa, ducked, removable;"
 echo "   second clip must start with no gap/reopen."
 
 rc_all=0
 run() {
   echo; echo "----- backend: $1 -----"
-  "$PY" "$REPO/scripts/poc/mixer_poc.py" \
+  # External watchdog: TERM at MAX_S, KILL 10s later — the PoC can
+  # never outlive its bound even if the mixer wedges on a device.
+  timeout -s TERM -k 10 "$MAX_S" \
+    "$PY" "$REPO/scripts/poc/mixer_poc.py" \
     --backend "$1" --device "$DEV" \
     --video1 "$V1" --video2 "$V2" --sfx "$SFX" \
-    --cycles "$CYCLES" --master "${MM_MASTER:-0.6}"
+    --cycles "$CYCLES" --master "$MASTER" --max-s "$MAX_S"
   rc=$?
+  [ "$rc" -eq 124 ] && echo "   $1: hit external timeout ($MAX_S s)"
   [ "$rc" -ne 0 ] && rc_all=$rc
 }
 

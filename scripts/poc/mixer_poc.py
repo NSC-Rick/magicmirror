@@ -27,10 +27,24 @@ import subprocess, sys, threading, time, wave
 RATE, CH, SW = 48000, 2, 2
 FRAME_BYTES = RATE * CH * SW // 50          # 20 ms frames
 SILENCE = b"\0" * FRAME_BYTES
+SAMPLES = RATE * CH // 50
+
+# Mix engines, best-first. Python 3.13 removed stdlib `audioop`
+# (PEP 594) — numpy is the primary path (int32 accumulators, no
+# overflow), `audioop` works on 3.13 via `pip install audioop-lts`,
+# and a pure-python fallback keeps the PoC runnable anywhere.
 try:
-    import audioop                        # C-accelerated s16 mixing
+    import numpy as np
+except ImportError:
+    np = None
+try:
+    import audioop
 except ImportError:
     audioop = None
+
+def mix_engine():
+    return "numpy" if np is not None else \
+        ("audioop" if audioop else "pure-python")
 
 BUSES = ("master", "character_voice", "character_media",
          "ambience", "sfx", "music")
@@ -50,10 +64,12 @@ def note(err):
 def mul(frag, g):
     if audioop:
         return audioop.mul(frag, SW, g)
+    a = memoryview(frag).cast("h")
+    if a.format != "h" or a.itemsize != 2:
+        a = a.cast("h")
     return b"".join(
         int(max(-32768, min(32767, int(s * g)))).to_bytes(
-            2, "little", signed=True)
-        for s in memoryview(frag).cast("h"))
+            2, "little", signed=True) for s in a)
 
 def add(a, b):
     if audioop:
@@ -66,7 +82,37 @@ def add(a, b):
 def peak(frag):
     if audioop:
         return audioop.max(frag, SW)
-    return max(abs(s) for s in memoryview(frag).cast("h")) or 1
+    return max((abs(s) for s in memoryview(frag).cast("h")),
+               default=1) or 1
+
+def mix_frame(weighted):
+    """Sum pre-gained source fragments into one s16le frame.
+    weighted = [(frag_bytes, gain), ...].
+    numpy: int32 accumulator (no wrap), soft-limit to 32767 then
+    clip back to <i2. fallback: pairwise saturating add."""
+    if np is not None:
+        acc = np.zeros(SAMPLES, dtype=np.int32)
+        for frag, g in weighted:
+            acc += np.rint(
+                np.frombuffer(frag, dtype="<i2").astype(
+                    np.int32) * g).astype(np.int32)
+        over = int(np.count_nonzero(np.abs(acc) > 32767))
+        if over:
+            # soft-limit: scale the frame so peaks land at full-scale
+            scale = 32767.0 / float(np.abs(acc).max())
+            acc = np.rint(acc * scale).astype(np.int32)
+            stats["limiter_events"] += 1
+        return np.clip(acc, -32768, 32767).astype("<i2").tobytes()
+    frame = bytearray(SILENCE)
+    peak_est = 0
+    for frag, g in weighted:
+        f = mul(frag, g)
+        peak_est = min(65535, peak_est + peak(f))
+        frame[:] = add(bytes(frame), f)
+    if peak_est > 32767:
+        frame = bytearray(mul(bytes(frame), 32767.0 / peak_est))
+        stats["limiter_events"] += 1
+    return bytes(frame)
 
 # ---------------------------------------------------------------- source
 class Source:
@@ -86,6 +132,7 @@ class Source:
         self.cap = 10                     # ~200 ms of decoded audio
         self.done = threading.Event()
         self.dec_err = None
+        self.proc = None                  # ffmpeg child (for cleanup)
         self.thread = threading.Thread(
             target=self._decode, daemon=True)
 
@@ -116,20 +163,29 @@ class Source:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise RuntimeError("no ffmpeg and not a 48k s16 wav")
-        p = subprocess.Popen(
+        self.proc = subprocess.Popen(
             [ffmpeg, "-v", "error", "-i", path,
              "-f", "s16le", "-acodec", "pcm_s16le",
              "-ar", str(RATE), "-ac", str(CH), "-"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        while True:
-            d = p.stdout.read(RATE * CH * SW // 2)
-            if not d:
-                break
-            yield d
-        rc = p.wait()
-        if rc != 0:
-            err = p.stderr.read().decode("utf8", "replace")[:200]
-            raise RuntimeError(f"ffmpeg rc={rc}: {err}")
+        p = self.proc
+        try:
+            while True:
+                if self.done.is_set():
+                    return
+                d = p.stdout.read(RATE * CH * SW // 2)
+                if not d:
+                    break
+                yield d
+            rc = p.wait(timeout=5)
+            if rc != 0:
+                err = p.stderr.read().decode("utf8", "replace")[:200]
+                raise RuntimeError(f"ffmpeg rc={rc}: {err}")
+        finally:
+            self.proc = None
+            if p.poll() is None:
+                p.kill()
+                p.wait()
 
     def _decode(self):
         try:
@@ -263,7 +319,7 @@ class Mixer:
         try:
             while self.running and time.monotonic() < t_end:
                 now = time.monotonic()
-                frame, peak_est = bytearray(SILENCE), 0
+                weighted = []
                 for sid, s in list(self.sources.items()):
                     if s.state not in ("playing", "stopping"):
                         continue
@@ -279,16 +335,11 @@ class Mixer:
                     g = self._eff_gain(s, now)
                     if g <= 0.0:
                         continue
-                    frag = mul(frag, g)
-                    peak_est = min(65535, peak_est + peak(frag))
-                    frame[:] = add(bytes(frame), frag)
+                    weighted.append((frag, g))
                     if s.state == "stopping" and \
                             now >= s.stop_at:
                         s.state = "finished"; s.done.set()
-                if peak_est > 32767:        # soft-limit compensation
-                    frame = bytearray(mul(bytes(frame),
-                                          32767.0 / peak_est))
-                    stats["limiter_events"] += 1
+                frame = mix_frame(weighted)
                 try:
                     self.out.stdin.write(frame)
                     self.out.stdin.flush()
@@ -316,12 +367,18 @@ class Mixer:
         self.running = False
         for s in self.sources.values():
             s.done.set()
+            if s.proc and s.proc.poll() is None:
+                s.proc.kill()
         if self.out:
             try:
                 self.out.stdin.close()
                 self.out.wait(timeout=3)
             except Exception:
                 self.out.kill()
+                try:
+                    self.out.wait(timeout=2)
+                except Exception:
+                    pass
         print("  output CLOSED", flush=True)
 
 # ---------------------------------------------------------------- scenario
@@ -355,6 +412,37 @@ def scenario(mx, v1, v2, sfx, cycles):
 
 DURATION_HINT = 9.0
 
+def preflight(args):
+    """Dependency check with actionable errors — runs before ANY
+    media/output work."""
+    errs, warns = [], []
+    if np is None and audioop is None:
+        warns.append(
+            "no fast mixer: install one of "
+            "`pip install numpy` (preferred) or "
+            "`pip install audioop-lts` (Py3.13 audioop shim); "
+            "falling back to pure-python mixing (slow)")
+    for f in (args.video1, args.video2, args.sfx):
+        if not os.path.isfile(f):
+            errs.append(f"missing media: {f}")
+        elif not f.lower().endswith(".wav") and \
+                shutil.which("ffmpeg") is None:
+            errs.append(f"{f}: non-wav needs `ffmpeg` on PATH "
+                        f"(sudo apt install ffmpeg)")
+    if args.backend == "alsa" and shutil.which("aplay") is None:
+        errs.append("backend alsa needs `aplay` "
+                    "(alsa-utils)")
+    if args.backend == "pipewire" and not (
+            shutil.which("pw-cat") or shutil.which("pacat")):
+        errs.append("backend pipewire needs `pw-cat` (pipewire-bin) "
+                    "or `pacat` (pulseaudio-utils)")
+    for w in warns:
+        print(f"preflight WARN: {w}")
+    if errs:
+        for e in errs:
+            print(f"preflight FAIL: {e}")
+        sys.exit(2)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", choices=["alsa", "pipewire"],
@@ -368,16 +456,12 @@ def main():
     ap.add_argument("--max-s", type=float, default=240)
     ap.add_argument("--master", type=float, default=0.6)
     a = ap.parse_args()
-
-    for f in (a.video1, a.video2, a.sfx):
-        if not os.path.isfile(f):
-            print(f"missing media: {f}"); sys.exit(2)
-    if not audioop:
-        print("WARNING: audioop missing — slow pure-python mixing")
+    preflight(a)
 
     mx = Mixer(a.backend, a.device, master=a.master)
     print(f"PoC-A mixer: backend={a.backend} dev={a.device} "
-          f"cycles={a.cycles} master={a.master}", flush=True)
+          f"cycles={a.cycles} master={a.master} "
+          f"mix={mix_engine()}", flush=True)
     def bye(*_):
         mx.running = False
     signal.signal(signal.SIGINT, bye)
@@ -394,6 +478,7 @@ def main():
     ok = (stats["output_opens"] == 1 and stats["writes"] > 0
           and not stats["errors"] and und <= 2)
     print("\n======== PoC-A STATS ========")
+    print(f"mix engine   : {mix_engine()}")
     print(f"output_opens : {stats['output_opens']}  (must be 1)")
     print(f"writes       : {stats['writes']}  bytes={stats['bytes']}")
     print(f"underruns    : sink={stats['aplay_underruns']} "

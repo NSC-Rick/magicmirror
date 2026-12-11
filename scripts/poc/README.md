@@ -70,6 +70,22 @@ files). `mixer_poc.py` therefore moves the mixing in-process:
   normalized wavs, `ffmpeg` pipe for mp3/mp4) → per-source gain,
   auto-duck on dialogue buses, manual `duck()`, fade in/out,
   peak-limiter clipping protection.
+
+### Python 3.13 note + PoC-only dependencies
+
+The Pi venv runs Python 3.13 — stdlib `audioop` is REMOVED (PEP 594).
+`mixer_poc.py` picks the best available mix engine:
+
+| Engine | Install (PoC scope only — NOT production) |
+|---|---|
+| `numpy` (preferred: int32 accumulators, exact clip) | `runtime/venv/bin/pip install numpy` |
+| `audioop` (3.13 shim) | `runtime/venv/bin/pip install audioop-lts` |
+| pure-python fallback | none — works but ~10× slower per frame |
+
+Preflight reports missing deps with actionable messages; nothing is
+required for a first run. numpy is a PoC-scoped dependency — installing
+it into the runtime venv does NOT change production code paths (the
+Runtime never imports it); a dedicated venv is equally fine.
 - Instrumented: `output_opens` (must stay 1 across all cycles),
   sink underruns (aplay stderr xrun), source underruns, late writes,
   limiter events, errors, per-source lifecycle timestamps.
@@ -82,14 +98,17 @@ opens==1, ≤2 underruns, zero errors.
 
 ```bash
 sudo systemctl stop magicmirror-runtime
+# Conservative first run: 1 cycle, 25% master, external timeout guard:
 sudo -u rick bash scripts/poc/poc_60_unified_mix.sh both
-# or a single backend / explicit assets:
-sudo -u rick bash scripts/poc/poc_60_unified_mix.sh alsa
-sudo -u rick env MM_VIDEO=~/.../SANTA-ASK-001-v01.mp4 \
-  MM_SFX=~/.../BELLMisc-...mp3 MM_CYCLES=5 \
-  bash scripts/poc/poc_60_unified_mix.sh pipewire
+# Full acceptance (5 cycles, louder):
+sudo -u rick env MM_CYCLES=5 MM_MASTER=0.6 \
+  bash scripts/poc/poc_60_unified_mix.sh both
 sudo systemctl start magicmirror-runtime
 ```
+
+The wrapper enforces `timeout -s TERM -k 10 $MM_MAX_S` (default 120s)
+around every backend run; the mixer additionally self-terminates at
+`--max-s` and kills all decoder/output children on shutdown.
 
 Prefers `/tmp/mm-audio-test.wav` + `/tmp/mm-bells-test.wav` (reduced
 amplitude) when present; override with `MM_VIDEO`/`MM_SFX`.
