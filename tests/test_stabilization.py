@@ -1551,21 +1551,19 @@ def test_status_polling_concurrent_with_handoffs(monkeypatch, tmp_path):
     assert not errors
 
 
-def test_set_volume_queued_not_inline(monkeypatch, tmp_path):
-    """audio_set_volume is a native call that can block — set_volume
-    must queue it to the dispatcher, not call it on the caller thread."""
+def test_set_volume_no_native_calls(monkeypatch, tmp_path):
+    """--no-audio players have no aout — set_volume stores the level
+    for reporting but must issue NO per-player audio_set_volume (the
+    predecoded source's mixer gain is the real volume path)."""
     backend, _ = _libvlc_backend(monkeypatch)
     clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
     _play(backend, clip, media_type="video")
     p = backend._player
     p.volume = None
     backend.set_volume(42)
-    # delivery is async through the dispatcher
-    for _ in range(200):
-        if p.volume == 42:
-            break
-        time.sleep(0.01)
-    assert p.volume == 42
+    backend._exec.wait_idle()
+    assert backend.volume == 42              # stored for reporting
+    assert p.volume is None                  # nothing pushed to VLC
 
 
 def test_seamless_off_restores_legacy_play(monkeypatch, tmp_path):

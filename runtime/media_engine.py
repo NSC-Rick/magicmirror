@@ -429,45 +429,30 @@ class LibVlcBackend(PlayerBackend):
         self._display_cfg = display_cfg    # SHARED dict — engine mutates in place
         self._display_size = display_size  # SHARED dict (or None)
         self._on_event = on_event  # (event_name, payload) callback
-        # Commissioned audio output — shared resolution produced by
-        # main._resolve_audio_output (same id the mixer pins). Without
-        # it video audio followed the PipeWire default sink while the
-        # mixer pinned the USB card — audible silence under appliance
-        # mode (defect #005).
+        # VIDEO-ONLY playback (PoC B2 — commissioned): embedded clip
+        # audio is NOT decoded by this player — it is predecoded by
+        # ffmpeg into the unified mixer (runtime/audio_mixer.py). Every
+        # concurrent libVLC aout route was proven silent on the
+        # commissioned hardware; --no-audio removes that entire failure
+        # surface (no aout, no EBUSY, no amem callback losses).
         acfg = getattr(config, "audio", {}) or {}
-        self._audio_device = acfg.get("resolved_output_device")
-        force_alsa = bool(self._audio_device) and \
-            self._audio_device != "default"
-        self._aout = "alsa" if force_alsa else "auto"
         self._audio_apply = {
             "requested": acfg.get("output_device"),
-            "resolved": self._audio_device,
-            "aout": self._aout,
-            "applied": None,          # True/False after first pin
+            "resolved": acfg.get("resolved_output_device"),
+            "aout": "unified-mixer",
+            "applied": True,
             "error": None,
-            "method": "instance-flag",
-            "failures": 0}            # aout-open failures observed
-        # slots whose aout failed to open (playback 'active' with no
-        # PCM handle) — rebuilt once on their next play.
-        self._audio_broken = set()
-        self._zero_pcm = {}           # slot → consecutive zero-fd
-                                      # readings
+            "method": "predecoded",
+            "failures": 0}
         tracker.audio_output = self._audio_apply  # shared — mutations
                                                   # reach the snapshot
-        # --verbose=1 (not --quiet): warnings/errors — incl. ALSA aout
-        # init failures — must reach the journal; 'silent with no PCM
-        # handle' was invisible until we could see aout errors.
-        args = ["--no-video-title-show", "--verbose=1"]
-        if force_alsa:
-            # THE PROVEN PATH (defect #005, cvlc-verified on the Pi):
-            # aout + device at INSTANCE construction — the raw spec
-            # reaches the aout config directly. The
-            # audio_output_device_set API is not used here: on
-            # libvlc 3.0 it is unreliable for ALSA (NULL/no matching
-            # entry silently coerced the device to 'default').
-            args += ["--aout=alsa",
-                     f"--alsa-audio-device={self._audio_device}"]
-            self._audio_apply["applied"] = True
+        # --verbose=1 (not --quiet): warnings/errors must reach the
+        # journal; 'silent with no diagnostics' was invisible before.
+        args = ["--no-video-title-show", "--verbose=1", "--no-audio"]
+        # av-sync compensation hold state — the first-frame pause that
+        # lets predecoded audio catch up (armed by AvLink on 'playing').
+        self._comp_holding = False
+        self._comp_timer = None
         if display_cfg.get("hide_cursor", True):
             args.append("--mouse-hide-timeout=500")
         self._inst = vlc.Instance(*args)
@@ -571,9 +556,8 @@ class LibVlcBackend(PlayerBackend):
         if p is not None:
             return p
         p = self._inst.media_player_new()
-        p.audio_set_volume(self.volume)
-        # device comes from the instance config — no per-player API
-        # calls (audio_output_device_set could reset ALSA to default)
+        # --no-audio instance: no aout exists to pin or set volume on —
+        # clip loudness lives on the mixer's predecoded source.
         self._players[idx] = p
         if idx == self._active:
             self._player = p
@@ -581,121 +565,49 @@ class LibVlcBackend(PlayerBackend):
         log.info("libvlc media_player created (slot %d)", idx)
         return p
 
-    def _audio_media_options(self):
-        """Per-media options — the DETERMINISTIC pin: the aout is
-        created with these present, so the device binds at aout init
-        rather than via a post-hoc switch that can no-op."""
-        dev = self._audio_device
-        if not dev or dev == "default":
-            return []
-        return ["aout=alsa", f"alsa-audio-device={dev}"]
-
-    def _repin_audio_outputs(self):
-        """Hot-plug recovery hook (health provider). The device comes
-        from the INSTANCE config — new players inherit it automatically
-        and live players re-bind on the next play; there's no reliable
-        per-player API pin for ALSA on libvlc 3.0. Probe the live aout
-        state so the transition is observable."""
-        dev = self._audio_device
-        self._exec.submit(
-            "audio_repin",
-            lambda: log.info("media audio: re-enumerated device %r "
-                             "takes effect on next play "
-                             "(instance-config pin)", dev))
-
-    def _audio_live_probe(self, idx):
-        """Executor-side, on 'playing'/'vout': record the real audio
-        chain — track count, selected track, mute, volume. 'Device
-        pinned' is not proof of audible output; this is."""
-        p = self._players.get(idx)
-        if p is None:
+    def hold_start(self, ms):
+        """PoC-B2 video-ahead AV compensation — freeze the just-started
+        video for `ms` while already-flowing predecoded audio catches
+        up to the presentation point (calibrated per hardware, 250 ms
+        on the commissioned Pi). Two bounded executor ops around a
+        Timer — the single native-call owner is never blocked."""
+        ms = int(ms)
+        if ms <= 0 or self._tracker.internal or self._exec_fatal:
             return
-        self._probe_audio_tracks(idx)
+        slot = self._active
+        self._comp_holding = True
 
-    @staticmethod
-    def _pcm_playback_fds():
-        """PCM *playback* fds this process holds — real evidence that
-        an aout acquired the hardware. Defect #005 showed track
-        count/selection/volume all report 'fine' while the aout failed
-        (EBUSY on exclusive access) — the fd is the ground truth.
-        Returns list[str] or None on non-/proc systems."""
-        try:
-            out = []
-            for fd in os.listdir("/proc/self/fd"):
-                try:
-                    t = os.readlink(f"/proc/self/fd/{fd}")
-                except OSError:
-                    continue
-                if t.startswith("/dev/snd/pcmC") and t.endswith("p"):
-                    out.append(t)
-            return out
-        except OSError:
-            return None
+        def _pause():
+            p = self._players.get(slot)
+            try:
+                if p is not None:
+                    p.set_pause(1)
+            except Exception:
+                pass
 
-    def _probe_audio_tracks(self, idx):
-        """Executor-side audio truth for the playing clip — real track
-        count, selected track, mute and volume. 'Device pinned' is not
-        proof of audible output; this records the next best thing."""
-        p = self._players.get(idx)
-        if p is None:
-            return
-        det = {"device": self._audio_device, "aout": self._aout}
-        try:
-            n = p.audio_get_track_count()
-            self._tracker.audio_tracks = n
-            det["tracks"] = n
-        except Exception:
-            self._tracker.audio_tracks = None
-            n = None
-        try:
-            det["selected"] = p.audio_get_track()
-        except Exception:
-            det["selected"] = None
-        try:
-            det["muted"] = bool(p.audio_get_mute())
-        except Exception:
-            det["muted"] = None
-        try:
-            det["volume"] = p.audio_get_volume()
-        except Exception:
-            det["volume"] = None
-        self._audio_apply["probe"] = det
-        # PCM-fd ground truth — 'playing' with an audio stream but no
-        # playback handle means the aout failed to open (contention
-        # under exclusive hw access was the rc.6 EBUSY). Two
-        # consecutive zero readings mark the slot broken; the next
-        # play on it rebuilds the player once — bounded, not a storm.
-        fds = self._pcm_playback_fds()
-        det["pcm_fds"] = None if fds is None else len(fds)
-        det["playback_open"] = None if fds is None else bool(fds)
-        if fds is not None and not fds and n:
-            cnt = self._zero_pcm[idx] = self._zero_pcm.get(idx, 0) + 1
-            if cnt >= 2 and idx not in self._audio_broken:
-                self._audio_broken.add(idx)
-                self._audio_apply["failures"] = \
-                    self._audio_apply.get("failures", 0) + 1
-                log.warning(
-                    "media audio: slot %d playing %d track(s) with NO "
-                    "PCM playback handle — aout failed to open; "
-                    "player rebuilt on next play", idx, n)
-        else:
-            self._zero_pcm[idx] = 0
-            self._audio_broken.discard(idx)
-        if n is not None and n <= 0:
-            log.warning("media audio: clip reports %d audio track(s)",
-                        n)
-        elif det.get("selected") == -1:
-            log.warning("media audio: track selection DISABLED "
-                        "(selected=-1)")
-        elif det.get("muted"):
-            log.warning("media audio: player is MUTED")
-        else:
-            log.info(
-                "media audio: tracks=%s selected=%s muted=%s "
-                "vol=%s dev=%r aout=%s pcm_fds=%s",
-                det.get("tracks"), det.get("selected"),
-                det.get("muted"), det.get("volume"),
-                self._audio_device, self._aout, det["pcm_fds"])
+        def _resume():
+            self._comp_holding = False
+            p = self._players.get(slot)
+            try:
+                if p is not None:
+                    p.set_pause(0)
+            except Exception:
+                pass
+
+        self._exec.submit("av_hold", _pause, _VlcExecutor.PRIO_CONTROL)
+        self._comp_timer = threading.Timer(
+            ms / 1000.0,
+            lambda: self._exec.submit("av_hold_release", _resume,
+                                      _VlcExecutor.PRIO_CONTROL))
+        self._comp_timer.daemon = True
+        self._comp_timer.start()
+        log.info("av-sync hold armed: %dms (slot %d)", ms, slot)
+
+    def _cancel_comp_hold(self):
+        if self._comp_timer:
+            self._comp_timer.cancel()
+            self._comp_timer = None
+        self._comp_holding = False
 
     # -- libvlc event wiring -------------------------------------------------
 
@@ -780,20 +692,10 @@ class LibVlcBackend(PlayerBackend):
             if name == "playing":
                 t.status = C.PB_ACTIVE
                 self._schedule_geometry()
-                # aout just initialized — re-pin on the LIVE output
-                # and probe tracks/mute (the honest audio truth).
-                self._exec.submit(
-                    "audio_pin+probe",
-                    lambda _i=idx: self._audio_live_probe(_i))
             elif name == "vout":
                 t.vout_mapped = True   # first frame actually mapped —
                                        # the on-screen truth bit
                 self._schedule_geometry()
-                # media is demuxed by now — probe real audio tracks so
-                # 'silent' is distinguishable from 'no audio stream'
-                self._exec.submit(
-                    "audio_probe",
-                    lambda _i=idx: self._audio_live_probe(_i))
             elif name in ("paused", "stopped", "ended") and \
                     t.status in (C.PB_RECEIVED, C.PB_VALIDATED,
                                  C.PB_STARTING):
@@ -812,9 +714,9 @@ class LibVlcBackend(PlayerBackend):
                           name, t.status)
                 return
             elif name == "paused":
-                if not self._holding:
-                    # an end-hold pause reports COMPLETED, not paused —
-                    # the frame freezes but the clip is logically done
+                if not self._holding and not self._comp_holding:
+                    # an end-hold or av-sync-hold pause is not an
+                    # operator pause — status stays ACTIVE
                     t.status = C.PB_PAUSED
             elif name == "stopped":
                 if t.status not in (C.PB_COMPLETED, C.PB_FAILED):
@@ -1350,28 +1252,9 @@ class LibVlcBackend(PlayerBackend):
         t0 = time.monotonic()
         self._used_slots.add(slot)
         self._warm_slots.discard(slot)
-        self._zero_pcm[slot] = 0
         p = self._ensure_player(slot)
-        if slot in self._audio_broken:
-            # Bounded aout-failure recovery — the last clip on this
-            # slot 'played' with no PCM handle. A fresh player gets a
-            # fresh aout; one rebuild per failure, never a storm.
-            self._audio_broken.discard(slot)
-            try:
-                p.stop()
-                p.release()
-            except Exception:
-                pass
-            self._players.pop(slot, None)
-            p = self._ensure_player(slot)
-            log.info("media audio: rebuilt player slot %d after "
-                     "aout-open failure", slot)
         media = self._inst.media_new(spec["path"])
         for opt in spec["options"]:
-            media.add_option(opt)
-        # belt-and-braces — instance flag already carries the device;
-        # media options are the second deterministic binding point.
-        for opt in self._audio_media_options():
             media.add_option(opt)
         p.set_media(media)
         p.play()
@@ -1411,6 +1294,7 @@ class LibVlcBackend(PlayerBackend):
         self.ensure_underlay()
         self._kill_bake_proc()
         self._cancel_swap_timer()
+        self._cancel_comp_hold()
         if self._seamless():
             # Seamless handoff: do NOT stop the outgoing player — its
             # window holds the last frame (or keeps playing) until the
@@ -1494,6 +1378,7 @@ class LibVlcBackend(PlayerBackend):
         self._kill_bake_proc()
         self._cancel_swap_timer()
         self._cancel_vout_grace()
+        self._cancel_comp_hold()
         self._swap_pending = None
         self._holding = False
         self._exec.submit("stop", self._stop_all_players,
@@ -1508,6 +1393,7 @@ class LibVlcBackend(PlayerBackend):
         self._kill_bake_proc()
         self._cancel_swap_timer()
         self._cancel_vout_grace()
+        self._cancel_comp_hold()
         self._swap_pending = None
         self._holding = False
         self._underlay_wanted = False
@@ -1532,15 +1418,11 @@ class LibVlcBackend(PlayerBackend):
         log.info("libvlc player release queued — surface dropping")
 
     def set_volume(self, level):
+        # --no-audio players have no aout to set volume on — clip
+        # loudness is the predecoded source's gain in the mixer,
+        # driven by AudioEngine._push_volume on the media instance.
+        # The stored level stays for the `media.volume` reporting API.
         super().set_volume(level)
-        v = self.volume
-        def _do():
-            for p in list(self._players.values()):
-                try:
-                    p.audio_set_volume(v)
-                except Exception:
-                    pass
-        self._exec.submit("volume", _do)
 
     def executor_state(self):
         return self._exec.state()
@@ -1819,6 +1701,9 @@ class MediaEngine:
         self._black_timer = None     # deferred black during a frame hold
         self._black_shown = False    # dormant black already on surface
         self._ensure_black_frame()
+        # Embedded-audio link (PoC B2) — late-bound: the audio engine
+        # is created after the media engine; attach_audio() wires it.
+        self._av = None
         self._prebake = {"running": False, "total": 0, "done": 0,
                          "failed": 0, "skipped": 0}
         self._prebake_pending = []
@@ -1854,6 +1739,22 @@ class MediaEngine:
                      "(media.player_warmup=false)")
         log.info("media engine: backend=%s display=%s cfg=%s",
                  self.backend.name, self.display_size, self.display_cfg)
+
+    def attach_audio(self, audio_engine):
+        """Late binding — the AudioEngine is created after the
+        MediaEngine; ONE call wires PoC-B2 predecoded embedded audio
+        for every subsequent play (armed at video Playing, released
+        with the clip)."""
+        from .av_link import AvLink
+        self._av = AvLink(audio_engine, self.backend,
+                          getattr(self.config, "audio", {}) or {})
+        log.info("av link attached — embedded clip audio predecoded "
+                 "into the unified mixer (av_sync=%dms)",
+                 self._av.av_sync_ms)
+
+    def _av_release(self, reason):
+        if self._av is not None:
+            self._av.release(reason=reason)
 
     def _ensure_black_frame(self):
         """Validate the cached black PNG with a real decode; regenerate if
@@ -1937,6 +1838,13 @@ class MediaEngine:
     def _on_event(self, name, snapshot):
         if self.tracker.internal:
             return  # internal frames never emit lifecycle events
+        # PoC B2 co-start: 'playing' arms the predecoded source (+ the
+        # calibrated video hold); terminal events release it.
+        if self._av is not None:
+            if name == "playing":
+                self._av.on_playing()
+            elif name in ("stopped", "ended", "error"):
+                self._av_release(name)
         # Manual playback reaching its end returns the surface to the safe
         # black state — a finished or failed clip must never leave the last
         # frame frozen or the desktop exposed. (Animation-driven clips set
@@ -2157,6 +2065,18 @@ class MediaEngine:
             # MM-011: callers may omit media_type — infer it so images get
             # image-duration handling regardless of entry point.
             media_type = media_type or infer_media_type(path, meta)
+            # PoC B2: predecode the embedded audio stream as a gated
+            # mixer source BEFORE the player arms — the decoder
+            # prebuffers while the vout comes up, then 'playing' arms
+            # it (co-start). tracker.audio_tracks reflects the real
+            # embedded stream, so 'silent' stays diagnosable.
+            if self._av is not None:
+                inst = self._av.attach(
+                    str(path), self._generation, media_type=media_type,
+                    asset_id=asset_id)
+                t.audio_tracks = self._av.last_tracks
+            else:
+                t.audio_tracks = None
             log.info("play %s loop=%s media_type=%s meta=%s",
                      path, loop, media_type, meta)
             handle = self.backend.play(path, loop=loop,
@@ -2169,6 +2089,7 @@ class MediaEngine:
         with self._play_lock:
             self._cancel_test()
             self._current = None
+            self._av_release("stop")
             self.backend.stop()
             if self.tracker.status not in (C.PB_FAILED, C.PB_COMPLETED):
                 self.tracker.status = C.PB_STOPPED
@@ -2180,6 +2101,7 @@ class MediaEngine:
         t = self.tracker
         t.internal = True
         self._end_black = False
+        self._av_release("internal")    # internal frames carry no audio
         self._black_shown = False     # caller sets True for black surfaces
         prev_status = t.status
         self.backend.play(path, loop=True, media_type="image")
@@ -2222,6 +2144,7 @@ class MediaEngine:
                 t = self.tracker
                 t.internal = True
                 self._end_black = False
+                self._av_release("black")
                 prev = t.status
                 self.backend.ensure_underlay()
                 self.backend.stop()
@@ -2233,6 +2156,7 @@ class MediaEngine:
                 log.info("black surface via persistent underlay")
                 return {"black": True, "surface": "underlay"}
             if self._ensure_black_frame():
+                self._av_release("black")
                 self._play_internal(self.black_frame)
                 self._black_shown = True
                 log.info("black surface active")
@@ -2297,6 +2221,7 @@ class MediaEngine:
         with self._play_lock:
             self._cancel_test()
             self._current = None
+            self._av_release("release")
             self._surface_released = True
             self._black_shown = False
             self.backend.release()
@@ -2324,4 +2249,6 @@ class MediaEngine:
         es = getattr(self.backend, "executor_state", None)
         if es:
             snap["executor"] = es()
+        if getattr(self, "_av", None) is not None:
+            snap["av_link"] = self._av.snapshot()
         return snap

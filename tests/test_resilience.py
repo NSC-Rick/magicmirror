@@ -1295,142 +1295,104 @@ class TestAudioOutputResolution:
         assert eng.backend.output_resolution == marker
 
 
-class TestMediaAudioPinning:
-    def _bare_backend(self, device="dmix:CARD=Device_1,DEV=0"):
+class TestVideoOnlyBackend:
+    """PoC B2 — the content player produces NO audio (--no-audio
+    instance); embedded streams are predecoded into the unified
+    mixer. The concurrent-aout machinery is retired."""
+
+    def _bare_backend(self):
         b = object.__new__(LibVlcBackend)
-        b._audio_device = device
-        b._aout = "alsa" if device else "auto"
-        b._audio_apply = {"requested": device, "resolved": device,
-                          "aout": b._aout,
-                          "applied": bool(device and
-                                          device != "default"),
-                          "error": None,
-                          "method": "instance-flag",
-                          "failures": 0}
-        b._audio_broken = set()
-        b._zero_pcm = {}
         b._tracker = PlaybackTracker("libvlc")
         b._players = {}
-        return b
-
-    def test_instance_flag_records_applied(self):
-        b = self._bare_backend()
-        assert b._audio_apply["applied"] is True
-        assert b._audio_apply["method"] == "instance-flag"
-        assert b._audio_apply["aout"] == "alsa"
-
-    def test_media_options_carry_deterministic_pin(self):
-        b = self._bare_backend()
-        opts = LibVlcBackend._audio_media_options(b)
-        assert opts == ["aout=alsa",
-                        "alsa-audio-device=dmix:CARD=Device_1,DEV=0"]
-
-    def test_media_options_empty_without_device(self):
-        b = self._bare_backend(device=None)
-        assert LibVlcBackend._audio_media_options(b) == []
-
-    def test_repin_queues_executor_task(self):
-        # hot-plug path is a log/probe now — device is owned by the
-        # instance config, not a per-player API call.
-        b = self._bare_backend()
-        submitted = []
-        b._exec = type("E", (), {"submit":
-                                 lambda s, n, f:
-                                 submitted.append(n)})()
-        LibVlcBackend._repin_audio_outputs(b)
-        assert submitted == ["audio_repin"]
-
-    def test_live_probe_reports_audio_truth(self, monkeypatch):
-        b = self._bare_backend()
-        monkeypatch.setattr(LibVlcBackend, "_pcm_playback_fds",
-                            staticmethod(lambda: ["/dev/snd/pcmC3D0p"]))
-        p = type("P", (), {
-            "audio_get_track_count": lambda s: 1,
-            "audio_get_track": lambda s: 1,
-            "audio_get_mute": lambda s: 0,
-            "audio_get_volume": lambda s: 82})()
-        b._players[0] = p
-        LibVlcBackend._audio_live_probe(b, 0)
-        pr = b._audio_apply["probe"]
-        assert pr["tracks"] == 1 and pr["selected"] == 1
-        assert pr["muted"] is False and pr["volume"] == 82
-        assert pr["pcm_fds"] == 1 and pr["playback_open"] is True
-        assert b._tracker.audio_tracks == 1
-        assert 0 not in b._audio_broken
-
-    def test_zero_pcm_marks_slot_broken(self, monkeypatch):
-        # 'playing' with tracks but no PCM handle = aout failed —
-        # two consecutive zero readings mark the slot for rebuild.
-        monkeypatch.setattr(LibVlcBackend, "_pcm_playback_fds",
-                            staticmethod(lambda: []))
-        b = self._bare_backend()
-        p = type("P", (), {
-            "audio_get_track_count": lambda s: 2,
-            "audio_get_track": lambda s: 1,
-            "audio_get_mute": lambda s: 0,
-            "audio_get_volume": lambda s: 82})()
-        b._players[0] = p
-        LibVlcBackend._probe_audio_tracks(b, 0)
-        assert 0 not in b._audio_broken          # one reading — not yet
-        LibVlcBackend._probe_audio_tracks(b, 0)
-        assert 0 in b._audio_broken
-        assert b._audio_apply["failures"] == 1
-        assert b._audio_apply["probe"]["playback_open"] is False
-
-    def test_zero_pcm_recovers_on_open(self, monkeypatch):
-        fds = iter([[], ["/dev/snd/pcmC3D0p"]])
-        monkeypatch.setattr(LibVlcBackend, "_pcm_playback_fds",
-                            staticmethod(lambda: next(fds)))
-        b = self._bare_backend()
-        p = type("P", (), {
-            "audio_get_track_count": lambda s: 2,
-            "audio_get_track": lambda s: 1,
-            "audio_get_mute": lambda s: 0,
-            "audio_get_volume": lambda s: 82})()
-        b._players[0] = p
-        LibVlcBackend._probe_audio_tracks(b, 0)
-        LibVlcBackend._probe_audio_tracks(b, 0)   # fd appears
-        assert b._zero_pcm[0] == 0
-        assert 0 not in b._audio_broken
-
-    def test_track_probe_missing_player_safe(self):
-        b = self._bare_backend()
-        LibVlcBackend._probe_audio_tracks(b, 9)   # no slot — no crash
-        assert b._tracker.audio_tracks is None
-
-    def test_exec_play_rebuilds_broken_slot(self):
-        # a slot flagged for aout failure is rebuilt exactly once on
-        # its next play — bounded recovery, not a retry storm.
-        b = self._bare_backend()
-        b._audio_broken.add(0)
-        b._zero_pcm = {0: 2}
+        b._active = 0
+        b._player = None
+        b._holding = False
+        b._comp_holding = False
+        b._comp_timer = None
+        b._exec_fatal = False
+        b._swap_pending = None
+        b._swap_timer = None
+        b._vout_grace = None
+        b._bake_proc = None
+        b._handle = None
         b._used_slots = set()
         b._warm_slots = set()
         b._display_cfg = {"fullscreen": False}
-        b._active = 0
-        b._player = None
         b.volume = 82
-        b._attach_events = lambda p, idx: None
-        released = []
-        old_p = type("P", (), {
-            "stop": lambda s: None,
-            "release": lambda s: released.append(1)})()
-        new_p = type("P", (), {
-            "audio_set_volume": lambda s, v: None,
+        b._evt_q = __import__("queue").Queue()
+        submitted = []
+        b._exec = type("E", (), {
+            "submit": lambda name, fn, pr=None: (
+                submitted.append(name), fn())})
+        b._submitted = submitted
+        return b
+
+    def test_audio_machinery_removed(self):
+        for m in ("_audio_media_options", "_audio_live_probe",
+                  "_probe_audio_tracks", "_repin_audio_outputs",
+                  "_pcm_playback_fds"):
+            assert not hasattr(LibVlcBackend, m), m
+
+    def test_apply_dict_reports_unified_mixer(self):
+        # __init__ can't run (no libvlc on dev) — but _audio_apply is
+        # the reporting contract consumed by health/provider snapshots.
+        # Verify no instance-flag/aout construction paths remain.
+        import inspect, re
+        src = inspect.getsource(LibVlcBackend.__init__)
+        assert "--no-audio" in src
+        assert "--aout" not in src and "--alsa" not in src
+
+    def test_exec_play_adds_no_audio_options(self):
+        b = self._bare_backend()
+        options = []
+        media = type("M", (), {
+            "add_option": lambda s, o: options.append(o)})()
+        p = type("P", (), {
             "set_media": lambda s, m: None,
             "play": lambda s: None})()
-        created = []
-        media = type("M", (), {"add_option": lambda s, o: None})()
+        b._players[0] = p
+        b._ensure_player = lambda idx=None: p
         b._inst = type("I", (), {
-            "media_new": lambda s, p: media,
-            "media_player_new":
-                lambda s: (created.append(1), new_p)[1]})()
-        b._players[0] = old_p
+            "media_new": lambda s, path: media})()
         LibVlcBackend._exec_play(b, 0, {"path": "x.mp4",
-                                        "options": []})
-        assert released == [1] and created == [1]
-        assert b._players[0] is new_p
-        assert 0 not in b._audio_broken
+                                        "options": ["input-repeat=-1"]})
+        assert "input-repeat=-1" in options
+        assert not any("aout" in o or "alsa" in o
+                       for o in options)
+
+    def test_hold_start_pauses_then_resumes(self):
+        # PoC B2 video-ahead compensation — two bounded executor ops.
+        b = self._bare_backend()
+        pauses = []
+        p = type("P", (), {
+            "set_pause": lambda s, v: pauses.append(v)})()
+        b._players[0] = p
+        LibVlcBackend.hold_start(b, 40)
+        assert b._comp_holding is True
+        assert pauses == [1] and b._submitted == ["av_hold"]
+        time.sleep(0.08)                        # timer → resume
+        assert pauses == [1, 0]
+        assert "av_hold_release" in b._submitted
+        assert b._comp_holding is False
+
+    def test_comp_hold_pause_not_a_status(self):
+        # the comp-hold's own 'paused' event must not flip the tracker
+        # to PB_PAUSED — the clip is logically still starting.
+        b = self._bare_backend()
+        b._tracker.status = C.PB_ACTIVE
+        b._comp_holding = True
+        LibVlcBackend._evt(b, "paused")
+        assert b._tracker.status == C.PB_ACTIVE
+
+    def test_comp_hold_cancelled_on_stop(self):
+        b = self._bare_backend()
+        b._comp_timer = threading.Timer(60, lambda: None)
+        b._comp_timer.start()
+        b._comp_holding = True
+        b._handle = None
+        LibVlcBackend.stop(b)
+        assert b._comp_holding is False
+        assert b._comp_timer is None
 
 
 class TestPlaybackAudioDiagnostics:

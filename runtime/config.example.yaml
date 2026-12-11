@@ -40,19 +40,23 @@ display:
   background_color: "#000000"
   transition: direct_cut     # direct_cut | matched_frame | fade_black
 
-# Audio output (v0.9) — stable ALSA card-name ids, never bare hw:N
-# (card numbers reorder when USB enumerates differently at boot).
+# Audio output — unified single-owner mixer (commissioned PoC A/B2
+# architecture). One aplay child owns the resolved ALSA card for the
+# process lifetime; every source is ffmpeg/wave-decoded and mixed
+# in-process at 48 kHz s16 stereo. The retired concurrent-libVLC/dmix
+# path is SILENT on this hardware — output_share/output_rate are
+# ignored-with-warning leftovers, not live options.
 audio:
-  backend: auto            # auto | vlc | simulated
-  # output_device: "plughw:CARD=Device,DEV=0"
-  # shared endpoint (default on): the resolved card spec is promoted
-  # to dmix:CARD=...,DEV=...,RATE=<output_rate> so concurrent libVLC
-  # streams (media players, transitions, ambience/music/sfx) MIX in
-  # software instead of failing EBUSY on exclusive hardware access.
-  # The RATE pin is REQUIRED: bare dmix negotiates at first open —
-  # a mixed-rate second stream drifts all clocks into silence.
-  output_share: true
-  output_rate: 48000           # dmix slave rate every client shares
+  backend: auto            # auto | mixer | simulated
+  # output_device: "plughw:CARD=Device,DEV=0"   # stable card-name id —
+                           # never bare hw:N (card numbers reorder
+                           # when USB enumerates differently at boot)
+  # av_sync_ms: PER-HARDWARE lip-sync compensation — after the player
+  # reports Playing, video holds this long while predecoded audio
+  # catches up to the presentation point. Calibrate on the target
+  # device in ~25 ms steps (the commissioned Pi runs 250); 0 is the
+  # safe default, not a universal value.
+  av_sync_ms: 0
   device_wait_s: 10        # bounded USB-enumeration grace at boot
 
 # Guest interaction / mic capture (v0.9)

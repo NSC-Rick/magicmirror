@@ -58,14 +58,21 @@ DEFAULTS = {
         "metrics_retention_s": 604800,   # 7 days
     },
     "screenshot_enabled": True,
-    # Sprint 5 — audio subsystem. backend: auto|vlc|simulated;
+    # Sprint 5 — audio subsystem. backend: auto|mixer|simulated
+    # ('vlc'/'libvlc' retired — concurrent aout is silent on this
+    # hardware; the unified mixer is the single ALSA owner).
     # output_device: ALSA/VLC device name (None = system default).
+    # av_sync_ms: per-hardware lip-sync compensation — video holds
+    # this long after Playing while predecoded audio catches up.
+    # Calibrate per device (25 ms steps); the commissioned Pi uses
+    # 250 — 0 is the safe default, NOT a universal truth.
     "audio": {
         "backend": "auto",
         "output_device": None,
         "master_volume": 60,
         "max_output": 90,
         "ducking": None,          # overrides engine default policy
+        "av_sync_ms": 0,
     },
     # Sprint 7 — Guest Interaction Engine. provider: auto|simulated|
     # arecord; device: ALSA capture id (None = default). All timings

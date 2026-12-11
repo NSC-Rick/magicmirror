@@ -175,6 +175,11 @@ class RuntimeContext:
                 detail=(f"mixer → {res['resolved'] or 'default'}"
                         f" ({getattr(self.audio.backend, '_aout', 'alsa')}"
                         f" single-owner)"))
+        # PoC B2 — wire embedded-clip audio into the unified mixer:
+        # video-only VLC + armed predecoded sources. Late binding —
+        # the media engine exists already; one call covers every
+        # subsequent play path (director, sequences, API, triggers).
+        self.media.attach_audio(self.audio)
         self.audio.on_event = self._on_audio_event
         self.sequences.audio = self.audio
         self.audio_presets = {}
