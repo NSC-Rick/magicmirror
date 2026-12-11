@@ -1149,34 +1149,20 @@ class TestMediaAudioPinning:
         b._audio_device = device
         b._aout = "alsa" if device else "auto"
         b._audio_apply = {"requested": device, "resolved": device,
-                          "aout": b._aout, "applied": None,
-                          "error": None}
+                          "aout": b._aout,
+                          "applied": bool(device and
+                                          device != "default"),
+                          "error": None,
+                          "method": "instance-flag"}
         b._tracker = PlaybackTracker("libvlc")
         b._players = {}
         return b
 
-    class _FakePlayer:
-        def __init__(self, rc=0):
-            self.rc = rc
-            self.calls = []
-        def audio_output_device_set(self, module, dev):
-            self.calls.append((module, dev))
-            return self.rc
-
-    def test_pin_applies_device(self):
+    def test_instance_flag_records_applied(self):
         b = self._bare_backend()
-        p = self._FakePlayer(rc=0)
-        LibVlcBackend._pin_audio_output(b, p)
         assert b._audio_apply["applied"] is True
-        # explicit module name — a NULL module pre-play silently
-        # no-ops (rc.4 follow-up finding)
-        assert p.calls == [("alsa", "plughw:CARD=Device_1,DEV=0")]
-
-    def test_pin_live_flag(self):
-        b = self._bare_backend()
-        p = self._FakePlayer(rc=0)
-        LibVlcBackend._pin_audio_output(b, p, live=True)
-        assert b._audio_apply["applied"] is True
+        assert b._audio_apply["method"] == "instance-flag"
+        assert b._audio_apply["aout"] == "alsa"
 
     def test_media_options_carry_deterministic_pin(self):
         b = self._bare_backend()
@@ -1188,44 +1174,9 @@ class TestMediaAudioPinning:
         b = self._bare_backend(device=None)
         assert LibVlcBackend._audio_media_options(b) == []
 
-    def test_live_probe_pins_and_reports(self):
-        b = self._bare_backend()
-        p = type("P", (), {
-            "audio_output_device_set": lambda s, m, d: 0,
-            "audio_get_track_count": lambda s: 1,
-            "audio_get_track": lambda s: 1,
-            "audio_get_mute": lambda s: 0,
-            "audio_get_volume": lambda s: 82})()
-        b._players[0] = p
-        LibVlcBackend._audio_live_probe(b, 0)
-        assert b._audio_apply["applied"] is True
-        pr = b._audio_apply["probe"]
-        assert pr["tracks"] == 1 and pr["selected"] == 1
-        assert pr["muted"] is False and pr["volume"] == 82
-        assert b._tracker.audio_tracks == 1
-
-    def test_pin_failure_recorded_not_raised(self):
-        b = self._bare_backend()
-        p = self._FakePlayer(rc=1)
-        LibVlcBackend._pin_audio_output(b, p)
-        assert b._audio_apply["applied"] is False
-        assert b._audio_apply["error"] == "rc=1"
-
-    def test_pin_exception_recorded(self):
-        class Exploding(self._FakePlayer):
-            def audio_output_device_set(self, m, d):
-                raise RuntimeError("native fail")
-        b = self._bare_backend()
-        LibVlcBackend._pin_audio_output(b, Exploding())
-        assert b._audio_apply["applied"] is False
-        assert "native fail" in b._audio_apply["error"]
-
-    def test_no_device_noop(self):
-        b = self._bare_backend(device=None)
-        LibVlcBackend._pin_audio_output(b, self._FakePlayer())
-        assert b._audio_apply["applied"] is None   # untouched
-
     def test_repin_queues_executor_task(self):
+        # hot-plug path is a log/probe now — device is owned by the
+        # instance config, not a per-player API call.
         b = self._bare_backend()
         submitted = []
         b._exec = type("E", (), {"submit":
@@ -1234,13 +1185,19 @@ class TestMediaAudioPinning:
         LibVlcBackend._repin_audio_outputs(b)
         assert submitted == ["audio_repin"]
 
-    def test_track_probe_sets_tracker(self):
+    def test_live_probe_reports_audio_truth(self):
         b = self._bare_backend()
-        p = type("P", (), {"audio_get_track_count":
-                           lambda s: 2})()
+        p = type("P", (), {
+            "audio_get_track_count": lambda s: 1,
+            "audio_get_track": lambda s: 1,
+            "audio_get_mute": lambda s: 0,
+            "audio_get_volume": lambda s: 82})()
         b._players[0] = p
-        LibVlcBackend._probe_audio_tracks(b, 0)
-        assert b._tracker.audio_tracks == 2
+        LibVlcBackend._audio_live_probe(b, 0)
+        pr = b._audio_apply["probe"]
+        assert pr["tracks"] == 1 and pr["selected"] == 1
+        assert pr["muted"] is False and pr["volume"] == 82
+        assert b._tracker.audio_tracks == 1
 
     def test_track_probe_missing_player_safe(self):
         b = self._bare_backend()

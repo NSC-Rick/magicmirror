@@ -408,7 +408,8 @@ class LibVlcBackend(PlayerBackend):
             "resolved": self._audio_device,
             "aout": self._aout,
             "applied": None,          # True/False after first pin
-            "error": None}
+            "error": None,
+            "method": "instance-flag"}
         tracker.audio_output = self._audio_apply  # shared — mutations
                                                   # reach the snapshot
         # --verbose=1 (not --quiet): warnings/errors — incl. ALSA aout
@@ -416,7 +417,15 @@ class LibVlcBackend(PlayerBackend):
         # handle' was invisible until we could see aout errors.
         args = ["--no-video-title-show", "--verbose=1"]
         if force_alsa:
-            args.append("--aout=alsa")
+            # THE PROVEN PATH (defect #005, cvlc-verified on the Pi):
+            # aout + device at INSTANCE construction — the raw spec
+            # reaches the aout config directly. The
+            # audio_output_device_set API is not used here: on
+            # libvlc 3.0 it is unreliable for ALSA (NULL/no matching
+            # entry silently coerced the device to 'default').
+            args += ["--aout=alsa",
+                     f"--alsa-audio-device={self._audio_device}"]
+            self._audio_apply["applied"] = True
         if display_cfg.get("hide_cursor", True):
             args.append("--mouse-hide-timeout=500")
         self._inst = vlc.Instance(*args)
@@ -519,55 +528,14 @@ class LibVlcBackend(PlayerBackend):
             return p
         p = self._inst.media_player_new()
         p.audio_set_volume(self.volume)
-        self._select_audio_output(p)
-        self._pin_audio_output(p)
+        # device comes from the instance config — no per-player API
+        # calls (audio_output_device_set could reset ALSA to default)
         self._players[idx] = p
         if idx == self._active:
             self._player = p
         self._attach_events(p, idx)
         log.info("libvlc media_player created (slot %d)", idx)
         return p
-
-    def _select_audio_output(self, p):
-        """Select the audio OUTPUT MODULE on a fresh player — must run
-        pre-play so the aout created at play() is ALSA, not the PipeWire
-        session default (defect #005)."""
-        if self._aout != "alsa":
-            return
-        try:
-            p.audio_output_set("alsa")
-        except Exception as e:
-            self._audio_apply["error"] = f"aout select: {e}"
-            log.warning("media audio: cannot select alsa aout: %s", e)
-
-    def _pin_audio_output(self, p, live=False):
-        """Pin the commissioned output — the SAME device the mixer
-        resolved. The module is named EXPLICITLY: a NULL module before
-        playback targets no live aout and silently no-ops (rc.4
-        follow-up). Called at creation (pre-play) and re-applied right
-        after play() — the device set only reliably binds a LIVE aout
-        on libvlc 3.0."""
-        dev = self._audio_device
-        if not dev or dev == "default":
-            return
-        try:
-            rc = p.audio_output_device_set("alsa", dev)
-            ok = rc in (0, None)
-            self._audio_apply.update(
-                {"applied": bool(ok),
-                 "error": None if ok else f"rc={rc}"})
-            if ok:
-                log.info("media audio: output pinned to %r (aout=%s%s)",
-                         dev, self._aout,
-                         ", live" if live else "")
-            else:
-                log.warning("media audio: pinning %r returned %s",
-                            dev, rc)
-        except Exception as e:
-            self._audio_apply.update({"applied": False,
-                                      "error": str(e)})
-            log.warning("media audio: cannot pin output %r: %s",
-                        dev, e)
 
     def _audio_media_options(self):
         """Per-media options — the DETERMINISTIC pin: the aout is
@@ -579,21 +547,25 @@ class LibVlcBackend(PlayerBackend):
         return ["aout=alsa", f"alsa-audio-device={dev}"]
 
     def _repin_audio_outputs(self):
-        """Hot-plug recovery: the commissioned device re-enumerated —
-        re-pin every live player so a reconnected USB speaker takes
-        over without a Runtime restart (executor-side, bounded)."""
-        def _do():
-            for p in list(self._players.values()):
-                self._pin_audio_output(p)
-        self._exec.submit("audio_repin", _do)
+        """Hot-plug recovery hook (health provider). The device comes
+        from the INSTANCE config — new players inherit it automatically
+        and live players re-bind on the next play; there's no reliable
+        per-player API pin for ALSA on libvlc 3.0. Probe the live aout
+        state so the transition is observable."""
+        dev = self._audio_device
+        self._exec.submit(
+            "audio_repin",
+            lambda: log.info("media audio: re-enumerated device %r "
+                             "takes effect on next play "
+                             "(instance-config pin)", dev))
 
     def _audio_live_probe(self, idx):
-        """Executor-side, on 'playing': aout just initialized — re-pin
-        on the LIVE output then record track/mute/volume truth."""
+        """Executor-side, on 'playing'/'vout': record the real audio
+        chain — track count, selected track, mute, volume. 'Device
+        pinned' is not proof of audible output; this is."""
         p = self._players.get(idx)
         if p is None:
             return
-        self._pin_audio_output(p, live=True)
         self._probe_audio_tracks(idx)
 
     def _probe_audio_tracks(self, idx):
@@ -1296,15 +1268,12 @@ class LibVlcBackend(PlayerBackend):
         media = self._inst.media_new(spec["path"])
         for opt in spec["options"]:
             media.add_option(opt)
-        # deterministic pin — device binds when the aout is created
+        # belt-and-braces — instance flag already carries the device;
+        # media options are the second deterministic binding point.
         for opt in self._audio_media_options():
             media.add_option(opt)
         p.set_media(media)
         p.play()
-        # live-aout pin — device selection only reliably binds once the
-        # aout exists (libvlc 3.0): pre-play calls with a NULL module
-        # can silently no-op.
-        self._pin_audio_output(p, live=True)
         if self._display_cfg.get("fullscreen", True):
             try:
                 p.set_fullscreen(True)

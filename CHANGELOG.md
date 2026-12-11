@@ -245,6 +245,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     libvlc's device list, every selection step's rc, and post-play
     track/mute/volume truth. Distinguishes an underlying
     libVLC/ALSA fault from an application lifecycle defect.
+- **Defect #005 — confirmed root cause (rc.6)**: the rc.5 Python path
+  failed with `cannot open ALSA device "default"` — every API-level
+  mechanism (`audio_output_device_set`, per-media
+  `alsa-audio-device`) was silently coercing the device back to
+  `default` on libvlc 3.0, while the identical `cvlc` run with
+  `--alsa-audio-device=` at **instance** construction was physically
+  audible. The API is only reliable for mmdevice/pulse-style aouts.
+  - MediaEngine + AudioEngine now pass `--aout=alsa
+    --alsa-audio-device=<resolved>` into `vlc.Instance()` — the
+    verbatim proven CLI. All `audio_output_device_set` /
+    `audio_output_set` calls are REMOVED from the play path (the
+    reset suspect); per-media options retained as a second binding
+    point; hot-plug repin downgraded to log+probe (instance config
+    owns the device). `_audio_apply` gains `method:
+    instance-flag` with `applied` set at construction.
+  - `audio_isolation_test.sh` is now a faithful Python port of the
+    proven cvlc command (device at instance construction;
+    `MM_NO_VIDEO=1` for audio-only runs).
 
 ### Added — Production Reports (Experience Designer)
 

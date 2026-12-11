@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
-# Magic Mirror — audio isolation test (defect #005, rc.5).
+# Magic Mirror — audio isolation test (defect #005, rc.6).
 #
-# Minimal libVLC playback — NO AudioEngine, Experience Director,
-# warm-up, dual-player or executor. Distinguishes an underlying
-# libVLC/ALSA problem from an application lifecycle defect.
+# Minimal Python libVLC playback — a faithful port of the PROVEN CLI:
+#   cvlc -I dummy --aout=alsa \
+#        --alsa-audio-device='plughw:CARD=Device_1,DEV=0' \
+#        --no-video --play-and-exit --verbose=1 <file>
+#
+# NO AudioEngine, Experience Director, warm-up, dual-player or
+# executor. The device goes into vlc.Instance() at construction —
+# exactly where the working CLI put it — NOT via the
+# audio_output_device_set API that kept resetting to 'default'.
 #
 # Usage (on the Pi, as the service user — sudo -u rick if needed):
 #   bash scripts/audio_isolation_test.sh <media-file> [seconds]
 #   MM_AUDIO_DEVICE='plughw:CARD=Device_1,DEV=0' \
-#     bash scripts/audio_isolation_test.sh ~/magicmirror-data/media/santa.mp4
+#     bash scripts/audio_isolation_test.sh ~/magicmirror-data/media/x.mp4
 #
+# MM_NO_VIDEO=1 adds --no-video (audio-only check, no display needed).
 # Device defaults to the commissioned audio.output_device in
-# runtime/config.yaml. Wayland/XDG env is auto-detected like
-# display_commission.sh. Reports: device list, track count, selected
-# track, mute, volume, aout errors — the full init chain.
+# runtime/config.yaml. Wayland/XDG env auto-detected as in
+# display_commission.sh.
 
 set -u
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -50,7 +56,7 @@ detect_env() {
 }
 detect_env || true
 
-echo "== audio isolation test =="
+echo "== audio isolation test (rc.6 — instance-flag pin) =="
 echo "user: $(id -un)   media: $MEDIA   dur: ${DUR}s"
 echo "device: ${DEV:-<unset — system default>}"
 echo "env: WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-<none>} " \
@@ -59,72 +65,38 @@ echo "env: WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-<none>} " \
 [ -n "$MEDIA" ] && [ -f "$MEDIA" ] || \
   { echo "ERROR: media file required: $0 <file> [seconds]" >&2; exit 2; }
 
-MM_AUDIO_DEVICE="$DEV" "$VENV_PY" - "$MEDIA" "$DUR" <<'PY'
+MM_AUDIO_DEVICE="$DEV" MM_NO_VIDEO="${MM_NO_VIDEO:-}" \
+"$VENV_PY" - "$MEDIA" "$DUR" <<'PY'
 import sys, time, os
 import vlc
 
 path, dur = sys.argv[1], float(sys.argv[2])
 dev = os.environ.get("MM_AUDIO_DEVICE") or None
 
-def enum_devices(inst):
-    try:
-        e = vlc.libvlc_audio_output_device_list_get(inst, "alsa")
-        out = []
-        while e:
-            out.append((e.contents.device.decode()
-                        if e.contents.device else "?",
-                        e.contents.description.decode()
-                        if e.contents.description else "?"))
-            e = e.contents.next
-        return out
-    except Exception as ex:
-        return [("?", f"enum failed: {ex}")]
+print("libvlc:", vlc.libvlc_get_version().decode())
 
-# SAME instance flags as the production media path + --verbose=1
+# THE PROVEN CLI, in Python: aout + device AT INSTANCE CONSTRUCTION.
 args = ["--no-video-title-show", "--verbose=1"]
 if dev:
-    args.append("--aout=alsa")
+    args += ["--aout=alsa", f"--alsa-audio-device={dev}"]
+if os.environ.get("MM_NO_VIDEO"):
+    args.append("--no-video")
+print("instance args:", " ".join(args))
 inst = vlc.Instance(*args)
-print(f"[1] instance created (aout={'alsa' if dev else 'auto'})")
-print("[2] alsa devices visible to libvlc:")
-for devid, desc in enum_devices(inst):
-    mark = "  <-- REQUESTED" if dev and devid == dev else ""
-    print(f"      {devid!r}: {desc}{mark}")
-if dev and not any(d == dev for d, _ in enum_devices(inst)):
-    print("    WARNING: requested device NOT in libvlc's device list "
-          "— aout will likely reject it")
 
 p = inst.media_player_new()
 p.audio_set_volume(82)
-if dev:
-    try:
-        p.audio_output_set("alsa")
-        print("[3] aout module 'alsa' selected on player")
-    except Exception as ex:
-        print(f"[3] audio_output_set failed: {ex}")
-    try:
-        rc = p.audio_output_device_set("alsa", dev)
-        print(f"[4] pre-play device pin rc={rc}")
-    except Exception as ex:
-        print(f"[4] pre-play device pin failed: {ex}")
-
 media = inst.media_new(path)
-if dev:
-    media.add_option("aout=alsa")
-    media.add_option(f"alsa-audio-device={dev}")
 p.set_media(media)
-print("[5] play() starting…")
+print("play()…")
 p.play()
 time.sleep(1.5)
-print(f"[6] mid-play: state={p.get_state()} "
+print(f"mid-play: state={p.get_state()} "
       f"tracks={p.audio_get_track_count()} "
       f"selected={p.audio_get_track()} "
       f"mute={p.audio_get_mute()} vol={p.audio_get_volume()}")
-if dev:
-    rc = p.audio_output_device_set("alsa", dev)
-    print(f"[7] live-aout device pin rc={rc}")
 time.sleep(max(0.0, dur - 1.5))
-print(f"[8] end: state={p.get_state()} "
+print(f"end: state={p.get_state()} "
       f"tracks={p.audio_get_track_count()} "
       f"selected={p.audio_get_track()} "
       f"mute={p.audio_get_mute()} vol={p.audio_get_volume()}")

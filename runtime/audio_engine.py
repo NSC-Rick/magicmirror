@@ -189,14 +189,18 @@ class VlcAudioBackend(AudioBackend):
     def __init__(self, output_device=None):
         import vlc  # noqa: F401 — raises ImportError when unavailable
         self._vlc = vlc
-        # Device pinning only binds when the aout understands the id —
-        # under PipeWire/PulseAudio a 'plughw:CARD=' spec would be
-        # ignored by a pulse aout and audio silently follows the system
-        # default. A concrete ALSA spec therefore forces the ALSA aout;
-        # 'default'/unset keeps normal session routing.
+        # Device pinning via INSTANCE config — the cvlc-proven path
+        # (defect #005): --alsa-audio-device injects the raw spec into
+        # the aout config at construction. The audio_output_device_set
+        # API is NOT used — on libvlc 3.0 it could silently reset the
+        # ALSA device to 'default'.
         force_alsa = bool(output_device) and output_device != "default"
-        self._inst = vlc.Instance("--aout=alsa") if force_alsa \
-            else vlc.Instance()
+        if force_alsa:
+            self._inst = vlc.Instance(
+                "--aout=alsa",
+                f"--alsa-audio-device={output_device}")
+        else:
+            self._inst = vlc.Instance()
         self._players = {}                  # inst.id -> MediaPlayer
         self._device = output_device
         self._aout = "alsa" if force_alsa else "auto"
@@ -217,11 +221,6 @@ class VlcAudioBackend(AudioBackend):
 
     def _player(self, inst):
         mp = self._inst.media_player_new()
-        if self._device:
-            try:
-                mp.audio_output_device_set(None, self._device)
-            except Exception:
-                pass
         mgr = mp.event_manager()
         em = self._vlc.EventType
         mgr.event_attach(em.MediaPlayerEndReached,
