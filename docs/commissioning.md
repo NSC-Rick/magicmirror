@@ -75,6 +75,11 @@ Tests A–H all require the physical ESP32 on the bench network; only
 the simulated equivalents have been exercised automatically. Report
 results per test when run — do not mark unexecuted items passed.
 
+> **Baselines:** see `docs/acceptance-record.md` — PoC tags are
+> prototype references, not accepted production releases; it records
+> what was physically accepted, under which parameters, and how to
+> restore each baseline.
+
 ## v0.5.0 — Audio Engine & Audio Lab
 
 All items are **owner bench procedures — none claimed verified on
@@ -85,39 +90,51 @@ hardware**. Simulated paths are covered by `tests/test_audio.py`.
 - Pi 5 has **no onboard analog jack** — use HDMI audio or a USB DAC.
 - Pi 3 analog jack works via ALSA `default`/`bcm2835 Headphones`.
 
-### 2. Output device selection
-- Set `audio.output_device` in `runtime/config.yaml` (ALSA/VLC device
-  name; `null` = system default). Restart runtime; `/audio/status`
-  shows `backend: libvlc`.
-- `audio.output_share: true` (default) promotes the resolved spec to
-  the shared endpoint `dmix:CARD=…,DEV=…,RATE=<output_rate>` —
-  concurrent libVLC streams mix in software; a raw `plughw:`/`hw:`
-  device is EXCLUSIVE and later streams fail `Device or resource
-  busy`. Set `false` only for a dedicated single-stream output.
-- `audio.output_rate` (default `48000`) pins the dmix slave clock —
-  **required**: bare `dmix:` lets the first stream fix the rate and a
-  different-rate concurrent stream (e.g. a 44.1 kHz MP3 cue against
-  a 48 kHz video) fails to negotiate and drifts silent while still
-  reporting `playing`. RATE= makes every client present identical
-  params so VLC's own resampler handles mixed sources. (Caveat:
-  `snd_pcm_pause` is unsupported on dmix — benign; libvlc pauses
-  still hold video.)
+### 2. Output device selection (unified mixer)
+- Set `audio.output_device` in `runtime/config.yaml` to the stable
+  card-name spec (`plughw:CARD=Device,DEV=0`; `null`/absent = system
+  default). Restart runtime; `/audio/status` shows `backend: mixer`.
+- **Single-owner architecture (commissioned PoC A/B2):** ONE `aplay`
+  child owns the resolved card for the process lifetime; every audio
+  source — cues, ambience, video dialogue — is ffmpeg/wave-decoded and
+  mixed in-process at 48 kHz s16 stereo. `pcm_holders` must equal
+  `{aplay}` (see `/api/v1/health/audio` detail).
+- **`output_share`/`output_rate` are RETIRED** — they described the
+  dmix promotion that physical testing proved SILENT on this
+  hardware (every multi-client route fails). They are accepted-but-
+  ignored with a deprecation warning; remove them from configs.
+- A missing or unresolved device is explicit degraded readiness —
+  the runtime NEVER silently substitutes simulated audio on
+  commissioned hardware (`audio_output` readiness record carries the
+  fallback reason).
 
-### 2a. Shared-endpoint hardware validation (before runtime deploy)
+### 2a. Mixer hardware validation (before runtime deploy)
 ```bash
 sudo systemctl stop magicmirror-runtime
-sudo -u rick env MM_STREAMS=2 \
-  MM_AUDIO_DEVICE='dmix:CARD=Device_1,DEV=0,RATE=48000' \
-  MM_MEDIA1=<video-clip.mp4> MM_MEDIA2=<mp3-sfx-or-ambience.mp3> \
-  MM_NO_VIDEO=1 \
-  bash scripts/audio_isolation_test.sh <media-file> 10
-# expect: BOTH streams report pcm_fds=[...] and audible output;
-# different files prove distinguishable mixing — ideally mixed
-# sample rates (48k video + 44.1k MP3) to exercise RATE pinning.
-# With plughw:… the second stream fails 'Device or resource busy' —
-# that contrast proves dmix is doing the mixing.
+# PoC A regression — the commissioned mixer harness itself:
+sudo -u rick env MM_AUDIO_DEVICE='plughw:CARD=Device,DEV=0' \
+  python3 scripts/poc/mixer_poc.py --selftest      # logic only
+sudo -u rick env MM_AUDIO_DEVICE='plughw:CARD=Device,DEV=0' \
+  bash scripts/poc/poc_60_unified_mix.sh           # physical mix
+# expect: output opens == 1; 0 source/sink underruns; 0 limiter;
+# pcm_holders == {aplay}; dialogue+SFX audibly coexist.
 sudo systemctl start magicmirror-runtime
 ```
+
+### 2b. Lip-sync calibration (`av_sync_ms`)
+Video leads embedded audio by a per-hardware pipeline latency —
+physically measured on the commissioned Pi at **250 ms** (PoC B2/C).
+The runtime holds video this long at clip start (and pre-arms queued
+transitions `transition_lead_ms` ahead) so predecoded audio catches
+the presentation point.
+
+- Calibrate on the target device in ~25 ms steps:
+  `POST /api/v1/audio/av_sync {"ms": 250}` — takes effect immediately
+  and persists to `.audio.json` (survives restarts).
+- `media.transition_lead_ms` defaults to `av_sync_ms`; override only
+  if queued-transition seams need a different lead than clip starts.
+- The install template seeds `av_sync_ms: 250` — per-hardware, not
+  universal. A different speaker path (e.g. HDMI audio) recalibrates.
 
 ### 3. Individual bus playback
 - Audio Lab → Sound Designer → pick asset + bus → **Test on Runtime**
@@ -144,10 +161,18 @@ sudo systemctl start magicmirror-runtime
   `audio_completed` events appear in the rehearsal log; instance
   telemetry shows bus, loop, gain.
 
-### 9. Hardware disconnection / recovery
-- Pull the USB audio device mid-experience → backend reports
-  unavailable; optional audio cues fail soft, video continues.
-  Reconnect → next cue plays.
+### 9. Output failure / recovery (controlled fault injection)
+- Kill the `aplay` child mid-experience (`pkill -f 'aplay.*-t raw'`)
+  → the mixer supervisor reopens the output inside the cooldown
+  (`output_reopens` increments in `/api/v1/health/audio`); cues keep
+  their logical position, video continues.
+- USB speaker unplug/replug (bounded, one cycle — not a stress test):
+  `audio_output` readiness goes degraded with `audio_output_missing`;
+  replug re-resolves the stable id and the next reopen recovers —
+  no restart.
+- Kill one ffmpeg decoder (`pkill -f 'ffmpeg.*-f wav'` on a specific
+  source) → that source fails, its cue completes as failed, other
+  buses and video are unaffected — no hang.
 
 ### 10. Emergency stop
 - Monitor → E-STOP → all buses silence immediately, `audio_stopped`

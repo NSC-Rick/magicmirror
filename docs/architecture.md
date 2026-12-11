@@ -136,27 +136,48 @@ target. Per-state timeouts (config) drive auto-departure from IDLE, etc.
   (`kind="sequence"`) is untouched; directed and sequence experiences
   coexist in the library.
 
-## Audio subsystem (v0.5)
+## Audio subsystem (v0.5 → unified mixer)
 
 - **AudioEngine** (`runtime/audio_engine.py`) owns six logical buses —
   `master | character_voice | character_media | ambience |
   sound_effects | music` — independent of physical speaker topology.
   Effective level = `master × bus × duck × instance-gain` then an
   output ceiling (conservative defaults: master 60%, ceiling 90%).
-- **Backends are pluggable.** `VlcAudioBackend` runs a libVLC
-  `MediaPlayer` per concurrent instance (same dependency as the video
-  pipeline; WAV/MP3/OGG/etc.; works on Pi 3 and Pi 5 via ALSA/VLC
-  device selection). `SimAudioBackend` is deterministic and injectable-
-  clock driven — used by tests, rehearsal and when no output exists;
-  it is always labeled `simulated`.
+  The engine is the single volume authority — the mixer only applies
+  the gains the engine pushes.
+- **Unified mixer backend** (`runtime/audio_mixer.py` +
+  `MixerAudioBackend`, commissioned PoC A). ONE `aplay` child owns the
+  resolved ALSA card for the process lifetime — every multi-client
+  route (concurrent libVLC aouts, dmix) was proven silent on the
+  commissioned hardware, so the retired `VlcAudioBackend`/dmix path
+  does not exist as a live option. Each source decodes via ffmpeg →
+  s16le/48 kHz stereo into a bounded prebuffered deque; a 20 ms NumPy
+  frame loop applies per-source gain, sums, soft-limits the mix and
+  writes the single output stream. Supervision reopens a dead `aplay`
+  inside a bounded cooldown; `pcm_holders()` counts cross-process PCM
+  owners (expected == 1).
+- **Embedded media audio (PoC B2)** — `runtime/av_link.py` + video-only
+  libVLC (`--no-audio` content players). When a clip with audio starts
+  its vout, ffprobe-measured `start_time`/`duration` seed a predecoded
+  `MixSource` on `character_media` that arms on the player's
+  `State.Playing` event; `audio.av_sync_ms` (commissioned 250 ms on
+  the reference Pi; `POST /audio/av_sync` recalibrates + persists)
+  holds the video while audio catches the presentation point.
+  Queued transitions early-arm the next source
+  `media.transition_lead_ms` before the outgoing clip's video ends
+  (PoC C TransSeq), keeping the tail dialogue alive across the seam.
+- **SimAudioBackend** is deterministic and injectable-clock driven —
+  used by tests, rehearsal and dev. On commissioned hardware a
+  simulated fallback is ALWAYS readiness-degraded with an explicit
+  `fallback_reason`; it never masquerades as production audio.
 - **Ducking** is policy-driven: trigger buses (default
   `character_voice`) or `dialogue`-flagged instances duck target buses
   by `amount_pct` with `attack_ms`/`release_ms` ramps stepped in
   `pump()` — no sleeps anywhere. Embedded video dialogue ducks via
   ref-counted `duck_hold`/`duck_release` taken by the media adapter
   when a cue carries `dialogue: true`. `character_media` bus level
-  drives the video player's volume so embedded audio mixes with
-  everything else.
+  becomes the MixSource gain in the mixer — same external semantics
+  (Studio slider, presets, ducking) on the single-owner path.
 - **Fades** are per-instance ramps (fade-in on play, `audio.fade`,
   `fade_out_ms` on stop). Concurrency is capped per bus
   (`BUS_CONCURRENCY`); overflow steals the lowest-priority instance or
@@ -374,11 +395,18 @@ persistence and autonomous recovery:
   reboot, never aggressive loops, never credential access. Persistent
   state (`netwatch.json`) is surfaced read-only by the runtime
   network provider — Runtime observes, the OS acts.
-- **Audio commissioning**: the audio engine resolves its output spec
-  through `hw_ids` with a USB-enumeration grace; an absent device
-  falls back to `default` and emits `audio_output_missing` rather
-  than crashing. Mixer state remains `.audio.json`; the single
-  volume-writer rule is unchanged.
+- **Audio commissioning**: the mixer resolves its output spec through
+  `hw_ids` with a USB-enumeration grace; an absent device degrades
+  readiness with `audio_output_missing` rather than crashing — and a
+  simulated fallback on commissioned hardware is degraded WITH the
+  `fallback_reason`, never presented as operational audio. Mixer
+  state (`master/buses/ducking/av_sync_ms`) persists in `.audio.json`;
+  the single volume-writer rule is unchanged.
+- **Graceful shutdown**: SIGTERM/systemd-stop marks the lifecycle
+  journal then runs a bounded `ctx.shutdown()` — cues safe-state,
+  ffmpeg/aplay children killed and reaped, video surface + players
+  released, arecord stopped — inside `TimeoutStopSec=15`. A restart
+  never inherits an orphaned PCM holder or zombie decoder.
 - **Experience readiness**: boot records an `experiences` component —
   every published definition in `.experiences.json` re-arms through
   `director.deploy()` and missing asset_ids degrade honestly. The

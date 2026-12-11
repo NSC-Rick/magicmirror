@@ -107,47 +107,68 @@ class AudioHealthProvider(DiagnosticProvider):
         active = [i for i in snap.get("instances") or []
                   if i.get("state") == "playing"]
         # Requirement: cue failures must be observable — 'playing'
-        # mixer instances with ZERO pcm fds means every aout failed
-        # (contention/rate drift). Aggregate count; masked when the
-        # media path also holds handles.
+        # mixer instances with ZERO pcm holders means the aplay child
+        # (the single PCM owner) died. Exact count now — video is
+        # video-only (--no-audio) so holders=={aplay}.
         if active and snap.get("pcm_fds") == 0:
             warnings.append(
                 f"{len(active)} audio instance(s) 'playing' but no "
-                "PCM playback handle — aout failed (contention?)")
+                "PCM playback holder — the aplay output child died")
 
-        # Defect #005 — the media playback path is a SECOND libvlc
-        # consumer that must pin the same device. Surface its selection
-        # result + the live clip's real audio-track count so 'silent'
-        # is distinguishable from 'no audio stream' or 'pin ignored'.
+        # Unified-mixer truth (PoC B2): the clip's dialogue lives in a
+        # predecoded MixSource, not a libVLC aout. 'Silent' is now
+        # distinguishable: clip with audio tracks but no linked source
+        # (attach failed), linked source never armed (gate stuck), or
+        # the single output stream dead (pcm_fds==0 above).
         media = getattr(self.runtime, "media", None)
         mb = getattr(media, "backend", None) if media else None
         media_apply = getattr(mb, "_audio_apply", None)
         tracker = getattr(media, "tracker", None) if media else None
         audio_tracks = getattr(tracker, "audio_tracks", None)
-        if media_apply:
-            if media_apply.get("requested") and \
-                    media_apply.get("applied") is False:
-                warnings.append(
-                    "media output pinning failed: "
-                    f"{media_apply.get('error')} — video audio on "
-                    "system default")
-            elif media_apply.get("requested") and \
-                    not media_apply.get("resolved"):
-                warnings.append(
-                    "media audio uncommissioned — video follows "
-                    "system default routing")
+        av = getattr(media, "_av", None) if media else None
+        av_snap = None
+        if av is not None:
+            try:
+                av_snap = av.snapshot()
+            except Exception:
+                av_snap = {"error": "av_link snapshot failed"}
         if tracker is not None and \
                 getattr(tracker, "status", None) in ("active",
                                                      "paused"):
             if audio_tracks == 0:
                 warnings.append("playing clip reports 0 audio tracks "
                                 "— file has no audio stream")
-            probe = (media_apply or {}).get("probe") or {}
-            if probe.get("tracks") and \
-                    probe.get("playback_open") is False:
+            elif audio_tracks and av_snap is not None and \
+                    not av_snap.get("attached"):
                 warnings.append(
-                    "clip playing with no PCM playback handle — "
-                    "audio output failed to open (contention?)")
+                    "clip has audio but no source is linked to the "
+                    "mixer — embedded-audio attach failed"
+                    + (f": {av_snap.get('attach_error')}"
+                       if av_snap.get("attach_error") else ""))
+            elif audio_tracks and av_snap is not None and \
+                    av_snap.get("attached") and \
+                    not av_snap.get("armed"):
+                warnings.append(
+                    "embedded-audio source linked but never armed — "
+                    "clip may be playing silent (gate stuck)")
+
+        # Mixer output truth — single aplay child for the process
+        # lifetime. reopens/underruns/limiter are the acceptance
+        # counters the PoC was commissioned on.
+        mix = snap.get("mixer") or {}
+        mstats = mix.get("stats") or {}
+        if mix and not simulated:
+            if mix.get("running") and not mix.get("output_open"):
+                warnings.append(
+                    "mixer running but output stream is DOWN — "
+                    f"last error: {mix.get('last_output_error')}")
+            if (mix.get("reopens") or 0) > 0:
+                warnings.append(
+                    f"audio output reopened {mix['reopens']} time(s) — "
+                    "aplay child was lost and rebuilt")
+            if mstats.get("errors"):
+                warnings.append(
+                    f"mixer errors: {mstats['errors'][-1]}")
 
         return {
             "info": {"backend": snap.get("backend"),
@@ -169,6 +190,15 @@ class AudioHealthProvider(DiagnosticProvider):
                     is not None),
                 "active_players": DC.metric(len(active)),
                 "buses": DC.metric(len(snap.get("buses") or {})),
+                "pcm_holders": DC.metric(snap.get("pcm_fds")),
+                "output_reopens": DC.metric(mix.get("reopens")),
+                "sink_underruns": DC.metric(
+                    mstats.get("sink_underruns")),
+                "src_underruns": DC.metric(
+                    mstats.get("src_underruns")),
+                "late_writes": DC.metric(mstats.get("late_writes")),
+                "limiter_events": DC.metric(
+                    mstats.get("limiter_events")),
             },
             "warnings": warnings,
             "events": events,
@@ -181,6 +211,12 @@ class AudioHealthProvider(DiagnosticProvider):
                 "instances": snap.get("instances"),
                 "media_audio": media_apply,
                 "media_audio_tracks": audio_tracks,
+                "av_link": av_snap,
+                "mixer": {"output_open": mix.get("output_open"),
+                          "reopens": mix.get("reopens"),
+                          "last_output_error":
+                              mix.get("last_output_error"),
+                          "stats": mstats} if mix else None,
             },
             "capabilities": ["output_resolution", "bus_mixer",
                              "persisted_state", "single_volume_writer"],

@@ -72,7 +72,7 @@ PY
 )
   if [ -n "$TOKEN" ]; then
     for ep in system/readiness system/lifecycle network/status \
-             status; do
+             status audio/status health/subsystems/audio; do
       try curl -sS -m 5 -H "Authorization: Bearer $TOKEN" \
         "http://127.0.0.1:$API_PORT/api/v1/$ep"
       echo

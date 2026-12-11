@@ -1507,15 +1507,22 @@ class TestPlaybackAudioDiagnostics:
 
 class TestAudioHealthMediaDetail:
     def test_media_audio_surfaced_and_warned(self, runtime_ctx):
+        """media_audio detail surfaces the predecoded route; a playing
+        clip WITH audio tracks but no linked MixSource warns — the
+        AvLink attach failed (the unified-mixer successor of the old
+        'aout pinning failed' signal)."""
         ctx = runtime_ctx
-        apply = {"requested": "plughw:CARD=X,DEV=0",
-                 "resolved": "plughw:CARD=X,DEV=0",
-                 "aout": "alsa", "applied": False, "error": "rc=1"}
-        ctx.media.backend._audio_apply = apply
-        prov = AudioHealthProvider(ctx)
-        rep = prov.collect()
-        assert rep["detail"]["media_audio"]["applied"] is False
-        assert any("pinning failed" in w for w in rep["warnings"])
+        ctx.media.backend._audio_apply = {
+            "requested": "plughw:CARD=X,DEV=0",
+            "resolved": "plughw:CARD=X,DEV=0",
+            "aout": "unified-mixer", "applied": True,
+            "method": "predecoded", "error": None}
+        ctx.media.tracker.status = C.PB_ACTIVE
+        ctx.media.tracker.audio_tracks = 1
+        rep = AudioHealthProvider(ctx).collect()
+        assert rep["detail"]["media_audio"]["method"] == "predecoded"
+        assert any("no source is linked" in w
+                   for w in rep["warnings"])
 
     def test_zero_audio_tracks_warned_when_playing(self, runtime_ctx):
         ctx = runtime_ctx

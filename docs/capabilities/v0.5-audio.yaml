@@ -7,17 +7,32 @@ domain: audio
 buses:
   - master            # global multiplier + mute
   - character_voice   # dialogue; default ducking trigger
-  - character_media   # embedded video audio (drives libVLC player volume)
+  - character_media   # embedded video audio (predecoded MixSource gain)
   - ambience          # soundscapes, loops; default duck target
   - sound_effects     # one-shots; concurrency 4
   - music             # background music; concurrency 1
 
 backend:
   contract: pluggable
-  real: libvlc   # one MediaPlayer per instance; WAV/MP3/OGG/FLAC/M4A
-  simulated: sim # deterministic, injectable clock, labeled simulated
-  selection: config.audio.backend = auto|vlc|simulated
-  output_device: config.audio.output_device (ALSA/VLC name, null=default)
+  real: mixer    # unified single-owner mixer — ONE aplay child owns the
+                 # resolved ALSA card; every source ffmpeg/wave-decoded
+                 # to s16le/48k/stereo into a bounded prebuffer; 20 ms
+                 # NumPy frame loop (runtime/audio_mixer.py). Commissioned
+                 # PoC A — concurrent-libVLC/dmix path retired (silent on
+                 # commissioned hardware).
+  simulated: sim # deterministic, injectable clock, labeled simulated;
+                 # auto-fallback is ALWAYS readiness-degraded with
+                 # fallback_reason — never masquerades as production audio
+  selection: config.audio.backend = auto|mixer|simulated
+  output_device: config.audio.output_device (stable plughw:CARD= spec,
+                 null=default)
+  retired_config: [audio.output_share, audio.output_rate]  # warn+ignore
+  supervision: aplay output reopen, bounded cooldown; pcm_holders()=={aplay}
+  media_audio: runtime/av_link.py — ffprobe start_time/duration →
+    predecoded MixSource on character_media, armed on player
+    State.Playing; audio.av_sync_ms compensates pipeline latency
+    (commissioned 250 ms); media.transition_lead_ms early-arms queued
+    transitions (defaults to av_sync_ms). Video is --no-audio.
 
 effective_volume:
   formula: master_pct * bus_pct * (1 - duck_pct/100) * gain_pct / 1e4
@@ -30,8 +45,11 @@ ducking:
   params: {amount_pct: 60, attack_ms: 150, release_ms: 400, enabled: true}
   holds: ref-counted duck_hold/duck_release (embedded video dialogue)
 
-concurrency: {character_voice: 1, character_media: 1, ambience: 2,
+concurrency: {character_voice: 1, character_media: 2, ambience: 2,
               sound_effects: 4, music: 1, master: 8}
+# character_media headroom 2: the early-armed next-clip source coexists
+# with the outgoing clip's tail during a transition seam — never two
+# audible at once (B stays gated until A finishes).
 overflow_policy: steal-lowest-priority | reject-lower-priority
 
 cue_types:
@@ -59,7 +77,7 @@ definition_fields:
 
 runtime_api: [GET /audio/status, POST /audio/play, /audio/stop,
               /audio/stop_all, /audio/volume, /audio/mute,
-              /audio/ducking, /audio/test]
+              /audio/ducking, /audio/av_sync, /audio/test]
 
 studio:
   audio_lab: /audio/ (mixer, ducking, sound designer, presets)
