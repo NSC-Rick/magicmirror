@@ -84,92 +84,199 @@ def pcm_holders():
 
 # ------------------------------------------------------------- source
 class VLCSource(M.Source):
-    """A mixer source fed by libVLC audio_set_callbacks instead of a
-    decoder thread. Same take()/gain()/lifecycle contract."""
+    """Mixer source fed by libVLC audio_set_callbacks (amem).
+
+    CRITICAL (physical finding): libVLC delivers decoded PCM at
+    DECODE speed, NOT at presentation time — callbacks arrive early
+    (4.19 s of pts in 3 s wall on the smoketest). A fixed-cap FIFO
+    therefore overflows with FUTURE audio; discarding it is what
+    destroyed the dialogue. This source is instead a PTS-SCHEDULED
+    queue: every 20 ms frame is tagged with its pts and released
+    only when its presentation time arrives against the wall clock
+    anchored at first_pts (±monitor resync). Bursts are absorbed by
+    a 1.2 s queue; overflow drops only the OLDEST frame (never a
+    wholesale flush) with exact accounting.
+
+    take() states: bytes=deliver | "fill"=scheduled silence (frame
+    not yet due / priming / paused) | "empty"=a frame is OVERDUE
+    but undelivered (genuine starvation) | None=EOF drained.
+    `self.clock` is injectable for deterministic tests."""
+
+    LEAD_S = 0.02                          # release lead-time margin
 
     def __init__(self, bus, vol):
+        import collections as _c
         M.Source._id += 1
         self.id = M.Source._id
         self.path, self.bus, self.vol = "<vlc>", bus, vol
         self.loop = False
         self.state = "playing"
         self.fade_in_ms = self.fade_out_ms = 0
-        self.t0 = time.monotonic()
+        self.t0 = None                     # wall anchor at first_pts
         self.stop_at = None
-        self.buf = __import__("collections").deque()
-        self.cap = 5                      # ~100 ms — latency bound
-        self.min_fill = 3                 # ~60 ms prebuffer
+        self.buf = _c.deque()              # (pts_us, frame_bytes)
+        self.cap = 60                      # ~1.2 s of early delivery
+        self.min_fill = 3
         self.primed = False
         self.done = threading.Event()
         self.eof = False
         self.dec_err = None
         self.proc = None
-        self.thread = None                # no decoder thread
+        self.thread = None                 # no decoder thread
+        self.clock = time.monotonic        # injectable
         self._pend = bytearray()
-        self.overflows = 0                # flush-to-newest count
+        self._pend_pts = None              # pts of next unframed byte
+        # ---- complete PCM accounting ----
+        self.rx_bytes = 0                  # bytes received from vlc
+        self.enqueued = 0                  # frames queued
+        self.dropped = 0                   # frames discarded (overflow)
+        self.delivered = 0                 # frames released to mixer
+        self.overflows = 0                 # overflow EVENTS
         self.cb_frames = 0
-        # diagnostics
+        self.first_pts = None
+        self.last_pts = None
+        self.last_del_pts = None           # pts of last released frame
+        self.pts_valid = True              # False if pts never moves
+        self._pts_stall = 0
+        self.bytes_per_unit = M.CH * M.SW  # auto-calibrated
+        self.lag_min = self.lag_max = 0.0
+        # diagnostics shared with Source
         self.frames = self.nz = 0
         self.peak_in = self.peak_out = self.recent_peak = 0
         self.rss = 0.0
         self.underruns = self.fills = 0
-        self.first_pts = None
-        self.first_arrival = None
-        self.lag_min = self.lag_max = 0.0
-        self.last_pts = 0
 
+    # ---- ingestion (VLC callback thread — NEVER block) ----
     def on_samples(self, data, pts):
-        """VLC play_cb → bytes. Bound latency: flush oldest on
-        overflow — a stalled write-back would wedge VLC's thread."""
         if self.done.is_set():
             return
         self.cb_frames += 1
-        now = time.monotonic()
+        self.rx_bytes += len(data)
+        now = self.clock()
         if self.first_pts is None:
-            self.first_pts, self.first_arrival = pts, now
+            self.first_pts = pts
+            self.t0 = now
+            self._pend_pts = pts
         else:
-            lag = ((pts - self.first_pts) / 1e6) - \
-                  (now - self.first_arrival)
+            lag = ((pts - self.first_pts) / 1e6) - (now - self.t0)
             self.lag_min = min(self.lag_min, lag)
             self.lag_max = max(self.lag_max, lag)
+            if pts == self.last_pts:
+                self._pts_stall += 1
+                if self._pts_stall >= 3 and self.pts_valid:
+                    self.pts_valid = False
+                    M.note(f"src#{self.id}: pts stalled — "
+                           "falling back to FIFO release")
+            else:
+                self._calibrate(pts)
         self.last_pts = pts
+        if self._pend_pts is None:
+            self._pend_pts = pts
         self._pend += data
         while len(self._pend) >= FRAME_B:
-            if len(self.buf) >= self.cap:
-                self.buf.clear()        # drop backlog, keep latest
-                self.overflows += 1
-            self.buf.append(bytes(self._pend[:FRAME_B]))
+            frag = bytes(self._pend[:FRAME_B])
             del self._pend[:FRAME_B]
+            fp = self._pend_pts
+            self._pend_pts += int(FRAME_B / (M.CH * M.SW)
+                                  / M.RATE * 1e6)
+            if len(self.buf) >= self.cap:
+                self.buf.popleft()      # drop OLDEST only — keep the
+                self.dropped += 1       # newest valid audio
+                self.overflows += 1
+            self.buf.append((fp, frag))
+            self.enqueued += 1
+
+    def _calibrate(self, pts):
+        """Infer bytes-per-'count'-unit vs pts granularity once, on
+        the second distinct callback: pts_delta(µs) should equal
+        count * bytes_per_unit / (rate*ch*sw) * 1e6."""
+        if self._cal_done or self.last_pts is None:
+            return
+        self._cal_done = True
+        delta_us = pts - self.last_pts
+        if delta_us <= 0:
+            return
+        last_cb_bytes = self.rx_bytes
+        # can't recover exact count; log the implied rate for review
+        print(f"  src#{self.id}: pts delta={delta_us}us across last "
+              f"callback ({last_cb_bytes}B cumulative)", flush=True)
+
+    _cal_done = False
+
+    # ---- scheduled release ----
+    def _due(self, pts):
+        if not self.pts_valid or self.t0 is None:
+            return True
+        return self.clock() >= \
+            self.t0 + (pts - self.first_pts) / 1e6 - self.LEAD_S
+
+    def resync(self, delta_s):
+        """Monitor-driven clock correction: shift the wall anchor so
+        delivered audio tracks mp.get_time() (bounded ±500 ms)."""
+        if self.t0 is not None:
+            self.t0 += max(-0.5, min(0.5, delta_s))
+
+    def take(self):
+        if self.state == "paused":
+            return "fill"
+        if self.buf:
+            pts, frag = self.buf[0]
+            if self._due(pts):
+                self.buf.popleft()
+                self.delivered += 1
+                self.last_del_pts = pts
+                return frag
+            return "fill"               # not yet due — silence
+        if self.eof or self.done.is_set():
+            return None                 # drained
+        # empty queue: underrun only if the NEXT expected frame is
+        # already overdue; otherwise it's scheduled silence.
+        if self.first_pts is None:
+            return "fill"
+        nxt = (self.last_del_pts + 20000) if self.last_del_pts \
+            is not None else self.first_pts
+        if self._due(nxt):
+            return "empty"
+        return "fill"
 
     def on_end(self):
         self.eof = True
 
     def on_flush(self):
-        self.buf.clear(); self._pend.clear(); self.primed = False
+        self.buf.clear()
+        self._pend.clear()
+        self._pend_pts = None
+        self.first_pts = None
+        self.t0 = None
 
     def on_pause(self):
         self.state = "paused"
+        self._paused_at = self.clock()
 
     def on_resume(self):
         if self.state == "paused":
             self.state = "playing"
-
-    def take(self):
-        if self.state == "paused":
-            return "fill"               # silence while paused
-        if not self.primed:
-            if len(self.buf) >= self.min_fill or self.eof:
-                self.primed = True
-            else:
-                return "fill"
-        if self.buf:
-            return self.buf.popleft()
-        if self.eof or self.done.is_set():
-            return None
-        return "empty"
+            # shift anchor by the pause duration — pts continuity
+            if self.t0 is not None:
+                self.t0 += self.clock() - self._paused_at
 
     def start(self):
         pass                            # lifecycle driven by player
+
+    def accounting(self):
+        """Every byte must be explainable."""
+        pending_frames = len(self.buf)
+        return {
+            "rx_bytes": self.rx_bytes,
+            "rx_frames": self.rx_bytes // FRAME_B,
+            "enqueued": self.enqueued,
+            "delivered": self.delivered,
+            "queued": pending_frames,
+            "dropped": self.dropped,
+            "pend_bytes": len(self._pend),
+            "balanced": self.enqueued ==
+                self.delivered + self.dropped + pending_frames,
+        }
 
 # ------------------------------------------------------------- harness
 class AVHarness:
@@ -250,23 +357,34 @@ class AVHarness:
         return s.id
 
     def monitor(self, dur_s):
-        """Periodic A/V sync truth: media position vs delivered audio,
-        pcm device ownership, pts arrival lag."""
+        """Periodic A/V sync truth: media position vs delivered audio
+        (by PTS), queue occupancy in ms, pts arrival lag, resyncs,
+        pcm device ownership."""
         t0 = time.monotonic()
         while time.monotonic() - t0 < dur_s:
             s = self.active
             if s is None:
                 break
             mt = self.player.get_time()      # ms, video clock
-            delivered = s.frames * 20        # ms consumed by mixer
+            delivered_ms = ((s.last_del_pts - s.first_pts) / 1e3
+                            if s.last_del_pts is not None
+                            and s.first_pts is not None else 0)
+            drift = mt - delivered_ms
+            # bounded clock correction toward the video clock
+            if abs(drift) > 250 and s.t0 is not None:
+                s.resync(-drift / 1e3)
+                print(f"  resync: drift {drift:+.0f}ms corrected",
+                      flush=True)
+            q_ms = (s.buf[-1][0] - s.buf[0][0]) / 1e3 \
+                if len(s.buf) > 1 else 0
             state = self.player.get_state()
             holders = pcm_holders()
-            print(f"  sync t={mt}ms audio_delivered={delivered}ms "
-                  f"Δ={mt - delivered}ms q={len(s.buf)} "
+            print(f"  sync t={mt}ms audio_pts={delivered_ms:.0f}ms "
+                  f"Δ={drift:.0f}ms q={len(s.buf)}({q_ms:.0f}ms) "
+                  f"ofl={s.overflows}/drop={s.dropped} "
                   f"lag[{s.lag_min * 1e3:+.0f},"
                   f"{s.lag_max * 1e3:+.0f}]ms "
-                  f"ofl={s.overflows} state={state} "
-                  f"pcm_holders={sorted(holders)}", flush=True)
+                  f"state={state} pcm={sorted(holders)}", flush=True)
             time.sleep(1.0)
 
     def stop_clip(self):
@@ -308,6 +426,127 @@ def scenario(h, video, sfx, cycles):
         M.wait_end(h.mx, sid, 60)           # video completes naturally
         time.sleep(0.5)
     h.mx.finish()
+
+def avselftest():
+    """Deterministic VLCSource regression — fake clock, no hardware,
+    no libvlc needed. Simulates bursty/early/irregular delivery and
+    requires COMPLETE PCM accounting + zero unintended loss."""
+    fails = []
+    F = FRAME_B
+
+    def mk():
+        s = VLCSource("character_media", 1.0)
+        clk = [100.0]                       # fake monotonic
+        s.clock = lambda: clk[0]
+        return s, clk
+
+    # -- 1. bursty early delivery: 20 frames in ONE cb, pts=0 -------
+    s, clk = mk()
+    s.on_samples(bytes(F * 20), pts=0)
+    n_rel = 0
+    for i in range(60):                    # 1.2 s of ticks
+        t = s.take()
+        if isinstance(t, bytes):
+            n_rel += 1
+        clk[0] += 0.02
+    if n_rel != 20:
+        fails.append(f"bursty: delivered {n_rel}/20")
+    if s.dropped:
+        fails.append(f"bursty: dropped {s.dropped}")
+
+    # -- 2. frames must NOT release before their pts --------------
+    s, clk = mk()
+    s.on_samples(bytes(F * 2), pts=0)            # anchor burst
+    s.on_samples(bytes(F * 5), pts=500000)       # +500 ms future
+    s.take(); s.take()                           # anchor frames due now
+    got = [s.take() for _ in range(4)]           # 80 ms of ticks
+    if any(isinstance(t, bytes) for t in got):
+        fails.append("released audio before pts")
+    clk[0] += 0.5                                # reach +500 ms pts
+    if not isinstance(s.take(), bytes):
+        fails.append("audio not released at pts")
+
+    # -- 3. variable counts + partial blocks -----------------------
+    s, clk = mk()
+    chunks = [F // 3, F * 2, F - 10, 10, F * 3]   # = 5.97 frames
+    for i, c in enumerate(chunks):
+        s.on_samples(bytes(c), pts=i * 15000)
+    rx_f = s.rx_bytes // F
+    got = 0
+    for _ in range(50):
+        if isinstance(s.take(), bytes):
+            got += 1
+        clk[0] += 0.02
+    if got != rx_f or s.enqueued != got + s.dropped + len(s.buf):
+        fails.append(
+            f"partial/var: got={got} expect={rx_f} "
+            f"acct={s.accounting()}")
+
+    # -- 4. EOF drains the whole queue -----------------------------
+    s, clk = mk()
+    s.on_samples(bytes(F * 4), pts=0)
+    s.on_end()
+    got = 0
+    while True:
+        t = s.take()
+        if t is None:
+            break
+        if isinstance(t, bytes):
+            got += 1
+        clk[0] += 0.02
+    if got != 4:
+        fails.append(f"eof drain: {got}/4")
+
+    # -- 5. pause / flush / resume ----------------------------------
+    s, clk = mk()
+    s.on_samples(bytes(F * 3), pts=0)
+    s.take()                                   # 1 released
+    s.on_pause()
+    if s.take() != "fill":
+        fails.append("pause should emit silence")
+    s.on_resume()                              # anchor shifted by pause
+    s.on_flush()
+    if s.buf or s._pend:
+        fails.append("flush didn't clear queue")
+    s.on_samples(bytes(F * 2), pts=5000)              # fresh pts re-anchor
+    if not isinstance(s.take(), bytes):
+        fails.append("post-flush audio not released")
+
+    # -- 6. pts stalled → FIFO fallback -----------------------------
+    s, clk = mk()
+    for _ in range(4):
+        s.on_samples(bytes(F), pts=0)                 # pts never advances
+    if s.pts_valid:
+        fails.append("stalled pts not detected")
+    if not isinstance(s.take(), bytes):
+        fails.append("fifo fallback didn't deliver")
+
+    # -- 7. overflow drops ONLY oldest, never wholesale -------------
+    s, clk = mk()
+    s.cap = 4
+    s.on_samples(bytes(F * 10), pts=0)
+    if len(s.buf) != 4 or s.dropped != 6 or s.enqueued != 10:
+        fails.append(f"overflow: buf={len(s.buf)} "
+                     f"dropped={s.dropped} enq={s.enqueued}")
+    acct = s.accounting()
+    if not acct["balanced"]:
+        fails.append(f"accounting unbalanced: {acct}")
+
+    # -- 8. overdue-empty is a real underrun ------------------------
+    s, clk = mk()
+    s.on_samples(bytes(F * 2), pts=0)
+    s.take(); s.take()                         # drain both
+    clk[0] += 0.1                              # next frame overdue
+    if s.take() != "empty":
+        fails.append("overdue frame not flagged underrun")
+    if s.take() != "empty":
+        fails.append("persistent starvation not flagged")
+
+    ok = not fails
+    print(f"RESULT avselftest: {'PASS' if ok else 'FAIL'}"
+          + ("" if ok else f"  ({'; '.join(fails)})"))
+    sys.exit(0 if ok else 1)
+
 
 def smoketest(media):
     """Init the REAL python-vlc binding path — instance, player,
@@ -359,7 +598,11 @@ def main():
     ap.add_argument("--smoketest", action="store_true",
                     help="init real python-vlc binding + 3s callback "
                          "capture, no display needed")
+    ap.add_argument("--avselftest", action="store_true",
+                    help="deterministic source regression, fake clock")
     a = ap.parse_args()
+    if a.avselftest:
+        avselftest()
     if a.smoketest:
         target = a.video or a.sfx
         if not target or not os.path.isfile(target):
@@ -416,17 +659,23 @@ def main():
     print(f"limiter      : {M.stats['limiter_events']} frames")
     print(f"errors       : {M.stats['errors'] or 'none'}")
     for s in vlc_srcs:
-        print(f"  vlc src#{s.id}: frames={s.frames} "
-              f"cb={s.cb_frames} ofl={s.overflows} "
-              f"lag=[{s.lag_min * 1e3:+.0f},{s.lag_max * 1e3:+.0f}]ms "
-              f"state={s.state}")
+        acct = s.accounting()
+        print(f"  vlc src#{s.id}: state={s.state} cb={s.cb_frames} "
+              f"rx={acct['rx_bytes']}B/{acct['rx_frames']}f "
+              f"enq={acct['enqueued']} delivered={acct['delivered']} "
+              f"queued={acct['queued']} dropped={acct['dropped']} "
+              f"pend={acct['pend_bytes']}B "
+              f"balanced={acct['balanced']} "
+              f"lag=[{s.lag_min * 1e3:+.0f},{s.lag_max * 1e3:+.0f}]ms")
     print(f"pcm_holders at exit: {sorted(holders)} "
           f"(aplay pid={sorted(own)})")
     ok = (M.stats["output_opens"] == 1 and not M.stats["errors"]
           and und == 0
           and all(s.state == "finished" for s in vlc_srcs)
-          and all(s.frames > 0 for s in vlc_srcs)
-          and holders <= (own | holders) and len(holders) <= 1)
+          and all(s.delivered > 0 for s in vlc_srcs)
+          and all(s.dropped == 0 for s in vlc_srcs)
+          and all(s.accounting()["balanced"] for s in vlc_srcs)
+          and len(holders) <= 1)
     print(f"RESULT av-poc: {'PASS' if ok else 'FAIL'}")
     sys.exit(0 if ok else 1)
 

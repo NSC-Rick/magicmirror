@@ -96,6 +96,9 @@ PY
 echo "   mixer selftest (fake sink):"
 "$PY" "$REPO/scripts/poc/mixer_poc.py" --selftest || {
   echo "selftest FAILED — aborting before hardware"; exit 1; }
+echo "   vlc-source regression (fake clock, no hardware):"
+"$PY" "$REPO/scripts/poc/av_poc.py" --avselftest || {
+  echo "avselftest FAILED — aborting"; exit 1; }
 echo "   vlc binding smoketest (real libvlc, --no-video):"
 timeout -s TERM -k 10 30 \
   "$PY" "$REPO/scripts/poc/av_poc.py" --smoketest --video "$VIDEO" \
