@@ -51,18 +51,60 @@ detect_env() {
 }
 detect_env || echo "WARN: no display session env found — vout may fail"
 
+export MM_AUDIO_DEVICE="$DEV"
+
 echo "== PoC B — synchronized audiovisual playback =="
 echo "   python: $PY ($("$PY" -V 2>&1))"
 echo "   video:  $VIDEO"
 echo "   sfx:    $SFX   dev: $DEV  cycles: $CYCLES  master: $MASTER"
-echo "   mixer selftest first (fake sink):"
+
+# --- dependency + API compatibility preflight (before ANY test) ---
+prefail=0
+for f in "$VIDEO" "$SFX"; do
+  [ -f "$f" ] || { echo "preflight FAIL: missing $f"; prefail=1; }
+done
+command -v aplay >/dev/null || \
+  { echo "preflight FAIL: aplay missing"; prefail=1; }
+"$PY" - <<'PY' || prefail=1
+import sys
+try:
+    import vlc
+except ImportError as e:
+    print(f"preflight FAIL: {e} — install into the PoC venv: "
+          f"pip install python-vlc")
+    sys.exit(1)
+try:
+    mp = vlc.Instance("--quiet").media_player_new()
+except Exception as e:
+    print(f"preflight FAIL: vlc init: {e}"); sys.exit(1)
+for fn in ("audio_set_callbacks", "audio_set_format",
+           "audio_set_delay"):
+    if not hasattr(mp, fn):
+        print(f"preflight FAIL: MediaPlayer lacks {fn} — "
+              f"python-vlc/libvlc too old")
+        sys.exit(1)
+print(f"preflight OK: python-vlc + libvlc "
+      f"{vlc.libvlc_get_version().decode()}")
+try:
+    import numpy
+    print(f"preflight: numpy {numpy.__version__}")
+except ImportError:
+    print("preflight WARN: no numpy — pure-python mixing (slower)")
+PY
+[ "$prefail" -ne 0 ] && { echo "preflight failed — aborting"; exit 1; }
+
+echo "   mixer selftest (fake sink):"
 "$PY" "$REPO/scripts/poc/mixer_poc.py" --selftest || {
   echo "selftest FAILED — aborting before hardware"; exit 1; }
+echo "   vlc binding smoketest (real libvlc, --no-video):"
+timeout -s TERM -k 10 30 \
+  "$PY" "$REPO/scripts/poc/av_poc.py" --smoketest --video "$VIDEO" \
+  || { echo "smoketest FAILED — aborting"; exit 1; }
 
 echo; echo "----- audiovisual run -----"
 timeout -s TERM -k 10 "$MAX_S" \
   "$PY" "$REPO/scripts/poc/av_poc.py" \
-  --video "$VIDEO" --sfx "$SFX" \
+  --video "$VIDEO" --sfx "$SFX" --device "$DEV" \
   --cycles "$CYCLES" --master "$MASTER" --max-s "$MAX_S"
 rc=$?
 [ "$rc" -eq 124 ] && echo "hit external timeout ($MAX_S s)"

@@ -173,16 +173,20 @@ class VLCSource(M.Source):
 
 # ------------------------------------------------------------- harness
 class AVHarness:
-    def __init__(self, vlc_mod, video, sfx, master):
+    def __init__(self, vlc_mod, video, sfx, master,
+                 device="plughw:CARD=Device_1,DEV=0",
+                 no_video=False):
         self.vlc = vlc_mod
         self.video, self.sfx = video, sfx
         args = ["--no-video-title-show", "--quiet"]
-        if os.environ.get("MM_FULLSCREEN", "1") != "0":
+        if no_video:
+            args.append("--no-video")
+        elif os.environ.get("MM_FULLSCREEN", "1") != "0":
             args.append("--fullscreen")
         self.inst = vlc_mod.Instance(*args)
         self.player = self.inst.media_player_new()
         self.mx = M.Mixer("alsa",
-                          os.environ.get(
+                          device or os.environ.get(
                               "MM_AUDIO_DEVICE",
                               "plughw:CARD=Device_1,DEV=0"),
                           master=master)
@@ -217,7 +221,10 @@ class AVHarness:
                     time.sleep(0.005)
         self._cbs = [PlayCb(play), PauseCb(pause), ResumeCb(resume),
                      FlushCb(flush), DrainCb(drain)]
-        self.player.audio_set_callbacks(*self._cbs)
+        # libvlc_audio_set_callbacks(mp, play, pause, resume, flush,
+        #                            drain, opaque) — opaque is the
+        # 6th arg; None → callbacks get NULL context (unused).
+        self.player.audio_set_callbacks(*self._cbs, None)
         self.player.audio_set_format("S16N", M.RATE, M.CH)
         em = self.player.event_manager()
         em.event_attach(self.vlc.EventType.MediaPlayerEndReached,
@@ -268,6 +275,18 @@ class AVHarness:
         except Exception:
             pass
 
+    def teardown(self):
+        """Unregister callbacks + stop — clean VLC lifecycle exit."""
+        try:
+            self.player.stop()
+        except Exception:
+            pass
+        try:
+            self.player.audio_set_callbacks(
+                None, None, None, None, None, None)
+        except Exception:
+            pass
+
 # ------------------------------------------------------------- scenario
 def scenario(h, video, sfx, cycles):
     for c in range(cycles):
@@ -290,16 +309,65 @@ def scenario(h, video, sfx, cycles):
         time.sleep(0.5)
     h.mx.finish()
 
+def smoketest(media):
+    """Init the REAL python-vlc binding path — instance, player,
+    audio_set_callbacks + audio_set_format — then 3s of decoded-
+    callback capture with --no-video. Verifies what commissioning
+    actually needs before any mixer/output work."""
+    import vlc
+    fails = []
+    try:
+        h = AVHarness(vlc, media, media, 0.5, no_video=True)
+    except Exception as e:
+        print(f"SMOKETEST FAIL: AVHarness init: {e}")
+        sys.exit(1)
+    print("  harness init OK — callbacks + format registered")
+    sid = h.play_clip(media)
+    s = h.mx.sources[sid]
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 3.0:
+        time.sleep(0.25)
+    cb = s.cb_frames
+    delivered = s.cb_frames and len(s.buf) + s.frames
+    state = h.player.get_state()
+    print(f"  3s capture: cb_frames={cb} buffered={len(s.buf)} "
+          f"pts_range=[{s.first_pts}..{s.last_pts}] state={state}")
+    if cb == 0:
+        fails.append("zero audio callbacks — check "
+                     "audio_set_callbacks/audio_set_format")
+    if s.first_pts == s.last_pts and cb > 1:
+        fails.append("pts not advancing")
+    h.teardown()
+    ok = not fails
+    print(f"RESULT smoketest: {'PASS' if ok else 'FAIL'}"
+          + ("" if ok else f" ({'; '.join(fails)})"))
+    sys.exit(0 if ok else 1)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--video", required=True)
-    ap.add_argument("--sfx", required=True)
+    ap.add_argument("--video")
+    ap.add_argument("--sfx")
     ap.add_argument("--cycles", type=int, default=1)
     ap.add_argument("--master", type=float, default=0.4)
     ap.add_argument("--max-s", type=float, default=180)
     ap.add_argument("--av-delay-ms", type=int, default=0,
                     help="mp.audio_set_delay compensation")
+    ap.add_argument("--device",
+                    default="plughw:CARD=Device_1,DEV=0",
+                    help="ALSA sink for the single output stream")
+    ap.add_argument("--smoketest", action="store_true",
+                    help="init real python-vlc binding + 3s callback "
+                         "capture, no display needed")
     a = ap.parse_args()
+    if a.smoketest:
+        target = a.video or a.sfx
+        if not target or not os.path.isfile(target):
+            print("smoketest needs --video or --sfx"); sys.exit(2)
+        smoketest(target)
+    if not a.video or not a.sfx:
+        print("required: --video and --sfx (or --smoketest)")
+        sys.exit(2)
     for f in (a.video, a.sfx):
         if not os.path.isfile(f):
             print(f"missing media: {f}"); sys.exit(2)
@@ -307,7 +375,8 @@ def main():
         print("aplay required"); sys.exit(2)
 
     import vlc
-    h = AVHarness(vlc, a.video, a.sfx, a.master)
+    h = AVHarness(vlc, a.video, a.sfx, a.master,
+                  device=a.device)
     if a.av_delay_ms:
         h.player.audio_set_delay(a.av_delay_ms * 1000)
         print(f"  av_delay set to {a.av_delay_ms}ms")
@@ -328,7 +397,7 @@ def main():
     scn.start()
     h.mx.run(a.max_s)
     scn.join(timeout=5)
-    h.stop_clip()
+    h.teardown()
 
     s_all = h.mx.history + list(h.mx.sources.values())
     vlc_srcs = [s for s in s_all if isinstance(s, VLCSource)]
