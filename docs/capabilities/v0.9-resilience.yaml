@@ -81,7 +81,7 @@ systemd:
     magicmirror-netwatch.service:    # OS-level Wi-Fi recovery (§7)
       role: bounded, escalating reconnection INDEPENDENT of runtime —
             NM autoconnect gets the grace window first
-      implementation: scripts/net_watchdog.sh daemon loop:
+      implementation: scripts/net_watchdog.sh daemon loop -
         grace 60s → tier1 `nmcli connection/device up` (max 3,
         cooldown 90s) → tier2 radio power-cycle (max 2, cooldown
         300s) → tier3 wifi-device reset (disconnect + managed
@@ -89,7 +89,7 @@ systemd:
         device/radio — ethernet and local experiences untouched;
         resets on recovery; NEVER reboots, NEVER loops aggressively
       state_file: $MM_HOME/media/netwatch.json — persistent across
-        reboots: state, offline_since, attempts, last_action,
+        reboots — state, offline_since, attempts, last_action,
         last_ip/ssid, last_connected_at, recoveries, escalations,
         transition history. Runtime's network health provider
         surfaces it read-only; watchdog never touches credentials
@@ -177,7 +177,7 @@ experience_restore:
     definition re-deploys (arms) through director.deploy() at startup
   never: auto-PLAY an experience on restart — dormant black state is
     the boot resting state; activation requires the configured trigger
-  readiness_component: "experiences" — count armed + missing-asset
+  readiness_component: experiences — count armed + missing-asset
     detection (scene cue asset_ids vs asset index), degraded not failed
 
 # Health providers registered in create_health_engine (v0.9)
@@ -204,3 +204,48 @@ events:                            # appended to the diag journal
   - display_commission_mismatch
   - audio_output_missing
   - readiness_changed
+
+# ─────────────────────────────────────────────────────────────────────
+# Media executor supervision (rc.2 — defect #003)
+# ─────────────────────────────────────────────────────────────────────
+# A blocked native libvlc call cannot be interrupted by Python. The
+# executor is supervised at two tiers; past the fatal bound the Runtime
+# self-terminates so systemd restarts a clean process. Recovery is
+# bounded: repeated stalls inside a window produce a hold, not a
+# crash-loop, and any warm_* stall disables boot warm-up thereafter.
+media_executor_supervision:
+  warning_tier:
+    config: media.executor_stall_s? (default executor stall_s=8s)
+    action: log + executor_stall event (unchanged, observational)
+  fatal_tier:
+    config: media.executor_fatal_s (default 25s)
+    action: PB_STALLED tracker status + finished play handle +
+      executor_fatal event -> lifecycle mark_exit(media_executor_
+      stall:<cmd>) -> os._exit(70) after 2s -> systemd Restart
+    rationale: blocked native calls outlive the interpreter; only a
+      fresh process recovers
+  bounded_recovery:
+    state: $MM_MEDIA/.media-recovery.json (stall history, warm_disabled)
+    hold: ">=media.recovery_max (3) stalls in media.recovery_window_s
+      (3600s) -> readiness 'media_recovery' degraded, no exit-loop"
+    warm_disable: any warm_* stall persists; warm-up sweep skipped on
+      subsequent boots
+  honesty_contract:
+    - PB_STALLED added to playback statuses; tracker reports stalled,
+      never playing, once the executor is dead
+    - play() rejects while fatal/stalled -> finished handle + error
+    - /api/v1/playback/play -> 503 media_executor_stalled when fatal
+    - tracker snapshot exposes vout_mapped; PLAYING implies mapped vout
+    - readiness_report exposes media_recovery + media_executor state
+  black_surface: magicmirror-black keeps the screen dark across the
+    restart gap (unchanged)
+
+# Defect #002 — service/script robustness (rc.2)
+service_script_invocation:
+  contract: all unit ExecStart/ExecStartPre invoke scripts via
+    /usr/bin/bash — immune to missing executable bits (status=203/EXEC)
+  scripts: scripts/*.sh + deployment/raspberry-pi/*.sh tracked mode
+    100755 in git
+  display_commission_session_detect: apply|verify|persist|status
+    auto-detect $XDG_RUNTIME_DIR/wayland-* (X11 fallback) when run over
+    SSH — no hand-set env, no null display fields

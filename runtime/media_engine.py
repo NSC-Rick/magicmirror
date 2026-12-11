@@ -165,6 +165,8 @@ class PlaybackTracker:
         self.started_at = None
         self.last_error = None
         self.hw_accel = None  # None=unknown, True/False when detectable
+        self.vout_mapped = False  # True only after a real frame mapped —
+                                 # distinguishes "active" from "on screen"
 
     def snapshot(self):
         pct = None
@@ -184,6 +186,7 @@ class PlaybackTracker:
             "last_error": self.last_error,
             "backend": self.backend,
             "hw_accel": self.hw_accel,
+            "vout_mapped": self.vout_mapped,
         }
 
 
@@ -272,20 +275,26 @@ class _VlcExecutor:
 
     A blocked libvlc call CANNOT be cancelled from Python — the executor
     wedges, the queue fills, callers get an immediate failure, and the
-    watchdog surfaces the stall. Process isolation is the only real
-    cure; it is documented as deferred (commissioning doc).
+    watchdog surfaces the stall. Past `fatal_s` the wedge is declared
+    UNRECOVERABLE: `on_fatal` fires so the Runtime can hand recovery to
+    process-level supervision (systemd restart) — the only real cure.
     """
 
     PRIO_CONTROL = 0     # stop/release/swap/abort-path preempt queued plays
     PRIO_NORMAL = 1      # plays, volume, fullscreen, geometry
 
-    def __init__(self, maxsize=64, stall_s=8.0, on_stall=None):
+    def __init__(self, maxsize=64, stall_s=8.0, fatal_s=None,
+                 on_stall=None, on_fatal=None):
         self._q = queue.PriorityQueue(maxsize=maxsize)
         self._seq = itertools.count()
         self._in_flight = None           # (cmd_name, monotonic_ts)
         self._stall_s = stall_s
+        self._fatal_s = fatal_s
         self._on_stall = on_stall
+        self._on_fatal = on_fatal
         self._stall_reported = False
+        self._fatal = False
+        self._fatal_cmd = None
         threading.Thread(target=self._run, daemon=True,
                          name="media-vlc-executor").start()
         threading.Thread(target=self._watchdog, daemon=True,
@@ -314,8 +323,8 @@ class _VlcExecutor:
     def _watchdog(self):
         while True:
             f = self._in_flight
-            stalled = bool(
-                f and time.monotonic() - f[1] > self._stall_s)
+            age = (time.monotonic() - f[1]) if f else 0.0
+            stalled = bool(f and age > self._stall_s)
             if stalled and not self._stall_reported:
                 self._stall_reported = True
                 log.error("vlc executor STALLED in '%s' — a native libvlc "
@@ -324,6 +333,18 @@ class _VlcExecutor:
                 if self._on_stall:
                     try:
                         self._on_stall(f[0])
+                    except Exception:
+                        pass
+            if (self._fatal_s and f and not self._fatal
+                    and age > self._fatal_s):
+                self._fatal = True
+                self._fatal_cmd = f[0]
+                log.critical("vlc executor FATAL: '%s' blocked >%.0fs — "
+                             "unrecoverable in-process; supervised "
+                             "restart required", f[0], self._fatal_s)
+                if self._on_fatal:
+                    try:
+                        self._on_fatal(f[0])
                     except Exception:
                         pass
             elif not stalled:
@@ -337,7 +358,9 @@ class _VlcExecutor:
                 "in_flight_ms":
                     round((time.monotonic() - f[1]) * 1000) if f else 0,
                 "stalled": bool(
-                    f and time.monotonic() - f[1] > self._stall_s)}
+                    f and time.monotonic() - f[1] > self._stall_s),
+                "fatal": self._fatal,
+                "fatal_cmd": self._fatal_cmd}
 
     def wait_idle(self, timeout=5.0):
         """Test helper — block until the queue drains. Never used on
@@ -420,10 +443,17 @@ class LibVlcBackend(PlayerBackend):
         self._warm_logged = set()      # slots already timing-reported
         self._warm_t0 = None           # monotonic — cold/warm trace metric
         self._used_slots = set()       # slots that have armed real media
+        self._exec_fatal = False       # unrecoverable executor deadlock
+        self._warm_disabled = False    # set when warm-up is the stall
+                                       # trigger (recovery bookkeeping)
         # THE executor — the only thread allowed to touch content players.
         for k, v in (config.display_env or {}).items():
             os.environ.setdefault(k, str(v))
-        self._exec = _VlcExecutor(on_stall=self._on_executor_stall)
+        mcfg = getattr(config, "media", {}) or {}
+        self._exec = _VlcExecutor(
+            fatal_s=float(mcfg.get("executor_fatal_s", 25.0)),
+            on_stall=self._on_executor_stall,
+            on_fatal=self._on_executor_fatal)
         # create BOTH slots up front — lazily creating the swap slot
         # inside a transition was part of the cold-start latency behind
         # the first-run black flash.
@@ -432,6 +462,18 @@ class LibVlcBackend(PlayerBackend):
 
     def _on_executor_stall(self, cmd):
         self._on_event("executor_stall",
+                       {"command": cmd, "backend": self.name})
+
+    def _on_executor_fatal(self, cmd):
+        """The executor has been blocked inside a native call past the
+        fatal bound — it will NEVER return. Honest status + event; the
+        Runtime (see main._on_player_event) decides recovery."""
+        self._exec_fatal = True
+        t = self._tracker
+        t.status = C.PB_STALLED
+        t.last_error = f"media executor deadlocked in '{cmd}'"
+        self._finish(t.last_error)
+        self._on_event("executor_fatal",
                        {"command": cmd, "backend": self.name})
 
     # -- player lifecycle ------------------------------------------------------
@@ -538,6 +580,8 @@ class LibVlcBackend(PlayerBackend):
                 t.status = C.PB_ACTIVE
                 self._schedule_geometry()
             elif name == "vout":
+                t.vout_mapped = True   # first frame actually mapped —
+                                       # the on-screen truth bit
                 self._schedule_geometry()
             elif name in ("paused", "stopped", "ended") and \
                     t.status in (C.PB_RECEIVED, C.PB_VALIDATED,
@@ -687,7 +731,10 @@ class LibVlcBackend(PlayerBackend):
     def warm_players(self, path):
         """Queue a boot warm-up decode on every content slot. Executor-
         side only; warm cycles never touch the playback tracker."""
-        if not path:
+        if not path or self._warm_disabled:
+            if self._warm_disabled:
+                log.warning("player warm-up skipped — disabled by "
+                            "media-recovery bookkeeping")
             return
         self._warm_src = str(path)
         self._exec.submit("warm_players", self._warm_players_now)
@@ -1121,6 +1168,15 @@ class LibVlcBackend(PlayerBackend):
             self._swap_timer = None
 
     def play(self, path, loop=False, media_type=None, meta=None, start_ms=None):
+        if self._exec_fatal:
+            # Executor deadlocked in a native call — a queued play would
+            # sit forever and report STARTING falsely. Reject honestly.
+            t = self._tracker
+            t.status = C.PB_STALLED
+            t.last_error = "media executor deadlocked — restart required"
+            handle = PlaybackHandle()
+            handle.finish(t.last_error)
+            return handle
         self.ensure_underlay()
         self._kill_bake_proc()
         self._cancel_swap_timer()
@@ -1160,6 +1216,9 @@ class LibVlcBackend(PlayerBackend):
         self._last_play = (str(path), loop, media_type, meta or {})
         t = self._tracker
         t.status = C.PB_STARTING
+        t.vout_mapped = False          # honesty: active ≠ on-screen —
+                                       # 'vout' flips this when the
+                                       # first frame actually maps
         t.position_ms = None
         t.duration_ms = None
         handle = PlaybackHandle()

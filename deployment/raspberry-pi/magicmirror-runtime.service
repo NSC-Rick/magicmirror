@@ -22,7 +22,7 @@ Environment=MM_HOME=__MM_HOME__
 # Restore the commissioned compositor transform BEFORE the Runtime
 # probes geometry — '-' prefix tolerates failure (uncommissioned or no
 # display tool is fine; Runtime verifies again in-process).
-ExecStartPre=-__REPO__/scripts/display_commission.sh apply
+ExecStartPre=-/usr/bin/bash __REPO__/scripts/display_commission.sh apply
 ExecStart=__REPO__/runtime/venv/bin/python -m runtime.main
 
 # --- supervision ---------------------------------------------------------

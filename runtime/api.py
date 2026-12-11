@@ -315,6 +315,15 @@ def create_api(runtime):
             label = p["path"]
         else:
             return fail(C.ERR_VALIDATION, "asset_id or path required")
+        es = getattr(runtime.media.backend, "executor_state",
+                     lambda: {})()
+        if es.get("fatal"):
+            # Queuing against a deadlocked executor would report
+            # 'starting' forever — reject so Studio sees the truth.
+            return fail("media_executor_stalled",
+                        f"media executor deadlocked in "
+                        f"'{es.get('fatal_cmd')}' — supervised restart "
+                        "in progress", 503)
         runtime.play_media(str(path), loop=bool(p.get("loop")),
                            media_type=p.get("media_type"),
                            label=label, asset_id=asset_id, meta=meta,

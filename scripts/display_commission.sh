@@ -27,6 +27,34 @@ MARK="# magicmirror-display"
 
 log() { echo "mm-display: $*"; }
 
+# --- Wayland session discovery ----------------------------------------
+# The systemd unit already exports WAYLAND_DISPLAY + XDG_RUNTIME_DIR;
+# SSH sessions don't. Auto-detect the graphical session's socket so
+# commissioning works from SSH without hand-set env (defect #002).
+detect_session_env() {
+  [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && \
+    return 0
+  local d s
+  for d in /run/user/*/; do
+    for s in "$d"wayland-*; do
+      if [ -S "$s" ]; then
+        export XDG_RUNTIME_DIR="${d%/}"
+        export WAYLAND_DISPLAY="$(basename "$s")"
+        return 0
+      fi
+    done
+  done
+  # X11 fallback
+  for s in /tmp/.X11-unix/X*; do
+    if [ -S "$s" ]; then
+      export DISPLAY=":${s##*X}"
+      return 0
+    fi
+  done
+  return 1
+}
+detect_session_env || true
+
 wlr() { command -v wlr-randr >/dev/null 2>&1 && echo wlr-randr; }
 xr()  { command -v xrandr    >/dev/null 2>&1 && echo xrandr; }
 

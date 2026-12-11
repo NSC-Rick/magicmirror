@@ -210,6 +210,12 @@ bash scripts/display_commission.sh verify   # exit 0 = matches
 bash scripts/appliance_diag.sh              # → $MM_HOME/diag-<ts>.txt
 ```
 
+All `display_commission.sh` verbs work over SSH: the script
+auto-detects the graphical session (`$XDG_RUNTIME_DIR/wayland-*`,
+X11 fallback) when `WAYLAND_DISPLAY` isn't already exported. Units
+invoke every script via `/usr/bin/bash`, so exec bits are belt-and-
+braces, not load-bearing.
+
 ### 6c. Exact deployment commands — commissioned Pi (v0.9 update)
 
 ```bash

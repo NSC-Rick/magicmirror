@@ -100,6 +100,47 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   before any change (idempotent, non-destructive); installs the
   netwatch unit; prints commissioning pointers.
 
+### Fixed — Physical Commissioning Defects (release candidate 2)
+
+- **Defect #003 — unrecoverable libVLC deadlock**: a native
+  `libvlc_media_player_stop` call inside the executor's warm-up
+  teardown (`warm_stop`) can block forever (confirmed on Pi 5 via
+  SIGUSR1 thread dump); every later play queued behind it — vout never
+  mapped — while API, heartbeat and health threads stayed alive and
+  Studio showed a false *playing* state.
+  - The media executor now has **two watchdog tiers**: the existing
+    warning tier (`stall_s`, 8s) plus a **fatal tier**
+    (`media.executor_fatal_s`, 25s). A native call blocked past the
+    fatal bound is unrecoverable in-process, so the Runtime records
+    the stall, marks the lifecycle journal
+    (`media_executor_stall:<cmd>`) and self-terminates — systemd's
+    `Restart=` policy brings up a clean process and the black guard
+    keeps the surface dark throughout. Python threads are never used
+    to interrupt blocked native calls.
+  - `PB_STALLED` playback status: the tracker reports *stalled* —
+    never *playing* — once the executor is dead, and a queued play
+    can no longer masquerade as `starting`.
+  - `play()` and `/api/v1/playback/play` now **reject** against a
+    deadlocked executor (503 `media_executor_stalled`) instead of
+    queueing behind a dead thread.
+  - Tracker snapshot exposes `vout_mapped`; "PLAYING" is meaningful
+    only after the vout actually maps.
+  - **Bounded autonomous recovery** (`runtime/media_recovery.py`):
+    `.media-recovery.json` persists stall history; ≥`recovery_max`
+    (3) stalls inside `recovery_window_s` (1h) → a *recovery hold*
+    surfaces on readiness instead of crash-looping; any `warm_*` stall
+    disables boot warm-up sweeps on subsequent starts (the proven
+    trigger). `media_recovery` + `media_executor` state are exposed on
+    `/api/v1/system/readiness`.
+- **Defect #002 — display commissioning on-Pi**: all appliance units
+  now invoke shell scripts through `/usr/bin/bash` (immune to missing
+  exec bits — `ExecStartPre status=203/EXEC` eliminated), all repo
+  scripts carry the executable bit, and
+  `scripts/display_commission.sh` auto-detects the Wayland
+  (`$XDG_RUNTIME_DIR/wayland-*`, X11 fallback) session when run over
+  SSH — `apply|verify|persist|status` no longer require hand-set env
+  or produce null output/resolution/scale fields.
+
 ### Added — Production Reports (Experience Designer)
 
 - **Printable reports** from any draft or published definition —

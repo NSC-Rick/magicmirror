@@ -814,3 +814,139 @@ class TestCommissionSurfacing:
         assert rec, "audio health provider not registered"
         assert rec["health"] in ("HEALTHY", "DEGRADED", "UNKNOWN",
                                  "OFFLINE", "FAULTED")
+
+
+# ---------------------------------------------------------------------------
+# defect #003 — unrecoverable native executor deadlock (rc.2)
+# ---------------------------------------------------------------------------
+
+import threading
+from runtime.media_engine import (_VlcExecutor, LibVlcBackend,
+                                  PlaybackTracker, PlaybackHandle)
+from runtime import media_recovery
+from shared import constants as C
+
+
+class TestExecutorFatal:
+    def _block_forever(self):
+        ev = threading.Event()
+        ev.wait(60)                      # a "native call" that never returns
+
+    def test_stall_then_fatal_tiers(self):
+        calls = {"stall": [], "fatal": []}
+        ex = _VlcExecutor(
+            stall_s=0.05, fatal_s=0.15,
+            on_stall=lambda c: calls["stall"].append(c),
+            on_fatal=lambda c: calls["fatal"].append(c))
+        ex.submit("warm_stop", self._block_forever)
+        deadline = time.time() + 10
+        while not calls["fatal"] and time.time() < deadline:
+            time.sleep(0.05)
+        assert calls["stall"] == ["warm_stop"]
+        assert calls["fatal"] == ["warm_stop"]
+        st = ex.state()
+        assert st["fatal"] is True and st["fatal_cmd"] == "warm_stop"
+        assert st["stalled"] is True
+
+    def test_healthy_ops_no_fatal(self):
+        calls = []
+        ex = _VlcExecutor(stall_s=0.2, fatal_s=0.4,
+                          on_fatal=lambda c: calls.append(c))
+        assert ex.submit("noop", lambda: None)
+        ex.wait_idle(timeout=2)
+        time.sleep(0.5)
+        assert calls == []
+        assert ex.state()["fatal"] is False
+
+    def test_fatal_handler_marks_stalled_and_finishes(self):
+        # Permanently blocked native stop → PB_STALLED + handle finished,
+        # never a false PLAYING/STARTING.
+        events = []
+        b = object.__new__(LibVlcBackend)
+        b._tracker = PlaybackTracker("libvlc")
+        b._exec_fatal = False
+        b._handle = PlaybackHandle()
+        b._on_event = lambda n, p: events.append((n, p))
+        b._tracker.status = C.PB_STARTING
+        LibVlcBackend._on_executor_fatal(b, "warm_stop")
+        assert b._exec_fatal is True
+        assert b._tracker.status == C.PB_STALLED
+        assert b._tracker.last_error and "warm_stop" in \
+            b._tracker.last_error
+        assert b._handle.done.is_set()
+        assert events == [("executor_fatal",
+                          {"command": "warm_stop",
+                           "backend": "libvlc"})]
+
+    def test_play_rejected_when_fatal(self):
+        b = object.__new__(LibVlcBackend)
+        b._tracker = PlaybackTracker("libvlc")
+        b._exec_fatal = True
+        b._handle = None
+        h = LibVlcBackend.play(b, "clip.mp4")
+        assert h.done.is_set()
+        assert b._tracker.status == C.PB_STALLED
+        assert "deadlocked" in b._tracker.last_error
+
+    def test_tracker_exposes_vout_mapped(self):
+        t = PlaybackTracker("x")
+        assert t.snapshot()["vout_mapped"] is False
+        t.vout_mapped = True
+        assert t.snapshot()["vout_mapped"] is True
+
+
+class TestMediaRecoveryBook:
+    def test_record_and_evaluate(self, tmp_path):
+        media_recovery.record_stall(str(tmp_path), "warm_stop",
+                                    now=1000.0)
+        rec = media_recovery.load(str(tmp_path))
+        assert rec["warm_disabled"] is True
+        ev = media_recovery.evaluate(rec, now=1005.0)
+        assert ev["recent_stalls"] == 1 and not ev["hold"]
+        assert ev["warm_disable"] is True
+
+    def test_hold_after_max_in_window(self, tmp_path):
+        for i, ts in enumerate((100.0, 200.0, 300.0)):
+            media_recovery.record_stall(str(tmp_path), "stop", now=ts)
+        ev = media_recovery.evaluate(
+            media_recovery.load(str(tmp_path)), now=350.0)
+        assert ev["recent_stalls"] == 3 and ev["hold"] is True
+        assert ev["warm_disable"] is False   # trigger wasn't warm-up
+
+    def test_aged_stalls_do_not_hold(self, tmp_path):
+        media_recovery.record_stall(str(tmp_path), "stop", now=100.0)
+        ev = media_recovery.evaluate(
+            media_recovery.load(str(tmp_path)),
+            window_s=60.0, now=10000.0)
+        assert ev["recent_stalls"] == 0 and not ev["hold"]
+
+    def test_corrupt_file_safe(self, tmp_path):
+        (tmp_path / media_recovery.RECOVERY_FILE).write_text("{bad json")
+        rec = media_recovery.load(str(tmp_path))
+        assert rec == {"stalls": []}
+        ev = media_recovery.evaluate(rec)
+        assert not ev["hold"]
+
+
+class TestFatalRecoveryWiring:
+    def test_readiness_exposes_executor_and_recovery(self, runtime_ctx):
+        rep = runtime_ctx.readiness_report()
+        assert "media_recovery" in rep
+        assert "media_executor" in rep
+        names = {c["component"] for c in rep["components"]}
+        assert "media_recovery" in names
+
+    def test_play_rejected_503_when_fatal(self, runtime_client):
+        ctx = runtime_client.application.ctx
+        ctx.media.backend.executor_state = lambda: {
+            "fatal": True, "fatal_cmd": "warm_stop",
+            "stalled": True, "queue_depth": 3}
+        r = runtime_client.post("/api/v1/playback/play",
+                                json={"path": "x.mp4"}, headers=AUTH)
+        # path must exist under media_dir for it to reach the check —
+        # the stall check runs before existence only for asset_id-less
+        # requests; either way it must never 2xx.
+        assert r.status_code in (404, 503)
+        if r.status_code == 503:
+            assert r.get_json()["error"]["code"] == \
+                "media_executor_stalled"

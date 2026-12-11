@@ -32,6 +32,7 @@ from .readiness import Readiness
 from . import appliance as appliance_mod
 from . import diagnostics
 from . import display_commission
+from . import media_recovery
 from . import esp32 as esp32_mod
 
 log = logging.getLogger("runtime")
@@ -77,6 +78,7 @@ class RuntimeContext:
         self.media = self._init_critical(
             "media_engine",
             lambda: MediaEngine(config, on_event=self._on_player_event))
+        self._media_recovery_check()
         disp_ok = self.media.display_size and \
             self.display_os.get("verified") is not False
         det = f"{self.media.display_size or 'undetected'}"
@@ -274,6 +276,67 @@ class RuntimeContext:
             "appliance_mode", status="ok", critical=False,
             detail=appliance_mod.read_mode(config.media_dir))
 
+    # -- media executor recovery (v0.9.0-rc.2) ----------------------------------
+
+    def _media_recovery_check(self):
+        """Boot-time stall bookkeeping: apply prior-crash policy before
+        any playback. A warm_* stall disables boot warm-up; >= recovery_
+        max stalls in the window puts the subsystem on a recovery hold
+        (readiness degraded, operator attention) instead of crash-looping.
+        """
+        mcfg = dict(getattr(self.config, "media", {}) or {})
+        rec = media_recovery.load(self.config.media_dir)
+        ev = media_recovery.evaluate(
+            rec,
+            window_s=float(mcfg.get("recovery_window_s", 3600)),
+            max_n=int(mcfg.get("recovery_max", 3)))
+        self.media_recovery = ev
+        backend = getattr(self.media, "backend", None)
+        if ev["warm_disable"] and backend is not None:
+            backend._warm_disabled = True
+        if ev["hold"]:
+            self.readiness.record(
+                "media_recovery", status="degraded", critical=False,
+                detail=(f"{ev['recent_stalls']} executor stalls in "
+                        "window — recovery hold; inspect "
+                        "logs/appliance_diag.sh"))
+            log.error("media recovery HOLD: %d executor stalls in "
+                      "window — warm_up=%s",
+                      ev["recent_stalls"], ev["warm_disable"])
+        else:
+            self.readiness.record(
+                "media_recovery", status="ok", critical=False,
+                detail=(f"{ev['recent_stalls']} stalls in window"
+                        + (", warm-up disabled"
+                           if ev["warm_disable"] else "")))
+
+    def _media_executor_fatal(self, snapshot):
+        """Unrecoverable executor deadlock: record the stall, mark the
+        lifecycle journal with the real reason, then self-terminate so
+        systemd restarts a clean process (the black guard keeps the
+        surface dark). os._exit bypasses atexit — native teardown calls
+        may themselves wedge on the same lock."""
+        snap = snapshot or {}
+        cmd = snap.get("command") or "unknown"
+        log.critical("media executor fatal ('%s') — supervised restart "
+                     "in 2s", cmd)
+        try:
+            self.readiness.record(
+                "media_engine", status="failed", critical=True,
+                detail=f"executor deadlocked in '{cmd}'")
+            media_recovery.record_stall(self.config.media_dir, cmd)
+            self.events.log("media_executor_fatal",
+                            f"executor deadlocked in '{cmd}' — "
+                            "runtime restarting",
+                            device_id=self.config.device_id,
+                            data={"command": cmd,
+                                  "backend": snap.get("backend")})
+            self.lifecycle.mark_exit(f"media_executor_stall:{cmd}")
+        except Exception:
+            pass
+        import os as _os, threading as _th
+        _th.Timer(2.0, _os._exit, args=(70,)).start()
+
     # -- init helpers (v0.9 readiness) -----------------------------------------
 
     def _init_critical(self, name, factory):
@@ -319,6 +382,10 @@ class RuntimeContext:
     def readiness_report(self):
         r = self.readiness.report()
         r["appliance"] = appliance_mod.status(self.config.media_dir)
+        r["media_recovery"] = getattr(self, "media_recovery", None)
+        es = getattr(getattr(self.media, "backend", None),
+                     "executor_state", None)
+        r["media_executor"] = es() if es else None
         return r
 
     # -- state / player events -------------------------------------------------
@@ -333,7 +400,10 @@ class RuntimeContext:
     def _on_player_event(self, name, snapshot):
         etype = {"playing": "playback_started", "ended": "playback_completed",
                  "stopped": "playback_stopped", "error": "playback_failed",
-                 "executor_stall": "media_executor_stall"}.get(name)
+                 "executor_stall": "media_executor_stall",
+                 "executor_fatal": "media_executor_fatal"}.get(name)
+        if name == "executor_fatal":
+            self._media_executor_fatal(snapshot)
         if etype:
             self.events.log(etype, f"{name}: {snapshot.get('asset_name')}",
                             device_id=self.config.device_id,

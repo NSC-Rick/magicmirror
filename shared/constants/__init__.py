@@ -461,10 +461,12 @@ PB_PAUSED = "paused"
 PB_COMPLETED = "completed"
 PB_STOPPED = "stopped"
 PB_FAILED = "failed"
+PB_STALLED = "stalled"   # media executor deadlocked in a native call —
+                          # unrecoverable in-process (v0.9.0-rc.2)
 
 PLAYBACK_STATUSES = [
     PB_RECEIVED, PB_VALIDATED, PB_STARTING, PB_ACTIVE, PB_PAUSED,
-    PB_COMPLETED, PB_STOPPED, PB_FAILED,
+    PB_COMPLETED, PB_STOPPED, PB_FAILED, PB_STALLED,
 ]
 
 # Seamless media transitions (v0.6.8) — dual-player handoff + frame hold.

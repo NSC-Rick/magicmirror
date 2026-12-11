@@ -106,6 +106,15 @@ DEFAULTS = {
         "enabled": True,            # SHDE connectivity monitoring
         "wifi_signal": True,        # poll signal on wifi devices
     },
+    # Sprint 9 — media executor supervision (rc.2). A libvlc call that
+    # blocks past executor_fatal_s is unrecoverable in-process; the
+    # Runtime self-terminates for a supervised restart. recovery_max
+    # stalls inside recovery_window_s → recovery hold (no crash-loop).
+    "media": {
+        "executor_fatal_s": 25.0,
+        "recovery_window_s": 3600,
+        "recovery_max": 3,
+    },
 }
 
 ENV_MAP = {
