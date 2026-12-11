@@ -13,6 +13,7 @@ StartLimitBurst=5
 [Service]
 Type=simple
 Environment=MM_HOME=__MM_HOME__
+Environment=MM_MEDIA_DIR=__MM_MEDIA_DIR__
 ExecStart=/usr/bin/bash __REPO__/scripts/net_watchdog.sh
 Restart=always
 RestartSec=10

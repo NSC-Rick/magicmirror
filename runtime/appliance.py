@@ -55,6 +55,21 @@ def write_mode(media_dir, mode, by="operator", note=""):
     return state
 
 
+_GUARD_STATE = Path("/tmp/mm-black-guard.json")
+
+
+def black_guard_state():
+    """Live black-guard state (rc.3) — written by black_guard.sh to
+    tmpfs so it stays readable even when the data dir is broken.
+    Freshness matters more than persistence: >60s old = stale."""
+    try:
+        d = json.loads(_GUARD_STATE.read_text())
+    except (OSError, ValueError):
+        return None
+    d["stale"] = (time.time() - (d.get("updated_at") or 0)) > 60
+    return d
+
+
 def status(media_dir):
     """Full appliance-state dict for diagnostics."""
     f = mode_file(media_dir)
@@ -66,4 +81,5 @@ def status(media_dir):
             "file": str(f),
             "updated_at": state.get("updated_at"),
             "updated_by": state.get("updated_by"),
-            "note": state.get("note")}
+            "note": state.get("note"),
+            "black_guard": black_guard_state()}

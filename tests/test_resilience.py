@@ -10,6 +10,8 @@ transitions), appliance-mode state, the new SHDE providers
 
 import json
 import os
+from pathlib import Path
+import os
 import time
 from types import SimpleNamespace
 
@@ -950,3 +952,142 @@ class TestFatalRecoveryWiring:
         if r.status_code == 503:
             assert r.get_json()["error"]["code"] == \
                 "media_executor_stalled"
+
+
+# ---------------------------------------------------------------------------
+# defect #006 — data-directory contract + bounded guard retries (rc.3)
+# ---------------------------------------------------------------------------
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+REPO = Path(__file__).resolve().parent.parent
+BASH = shutil.which("bash")
+_needs_bash = pytest.mark.skipif(not BASH, reason="bash unavailable")
+
+
+def _posix(p):
+    """Git-Bash-safe path (backslashes -> slashes)."""
+    return str(p).replace("\\", "/")
+
+
+def _bash(script, env=None):
+    e = dict(os.environ)
+    e.update({k: _posix(v) for k, v in (env or {}).items()})
+    return subprocess.run([BASH, "-c", script], capture_output=True,
+                          text=True, env=e, cwd=str(REPO), timeout=60)
+
+
+@_needs_bash
+class TestMmPathsContract:
+    """scripts/mm_paths.sh — MM_HOME/MM_MEDIA_DIR must derive from the
+    SERVICE user's passwd entry, never ambient $HOME (sudo-safe)."""
+
+    def test_sudo_resolves_service_user_not_root(self):
+        r = _bash('source scripts/mm_paths.sh; '
+                  'echo "$(mm_user)|$(mm_home)"',
+                  env={"SUDO_USER": "rick", "HOME": "/root",
+                       "USER": "root", "MM_HOME": "", "MM_MEDIA_DIR": ""})
+        user, home = r.stdout.strip().split("|")
+        assert user == "rick"
+        # the whole point of defect #006 — never /root:
+        assert not home.startswith("/root")
+        assert home.endswith("/magicmirror-data")
+
+    def test_explicit_mm_home_honored(self):
+        r = _bash('source scripts/mm_paths.sh; echo "$(mm_media_dir)"',
+                  env={"MM_HOME": "/mnt/ssd/mm", "MM_MEDIA_DIR": ""})
+        assert r.stdout.strip() == "/mnt/ssd/mm/media"
+
+    def test_explicit_media_dir_for_external_storage(self):
+        r = _bash('source scripts/mm_paths.sh; echo "$(mm_media_dir)"',
+                  env={"MM_HOME": "/x/y",
+                       "MM_MEDIA_DIR": "/mnt/external/mm-media"})
+        assert r.stdout.strip() == "/mnt/external/mm-media"
+
+    def test_no_script_uses_ambient_home(self):
+        for f in list((REPO / "scripts").glob("*.sh")) + \
+                 list((REPO / "deployment/raspberry-pi").glob("*.sh")):
+            assert '$HOME/magicmirror-data' not in f.read_text(), f
+
+    def test_units_carry_media_dir_and_no_hardcoded_home(self):
+        for u in ("magicmirror-runtime", "magicmirror-black",
+                  "magicmirror-netwatch"):
+            t = (REPO / "deployment/raspberry-pi" /
+                 f"{u}.service").read_text()
+            assert "MM_MEDIA_DIR=__MM_MEDIA_DIR__" in t, u
+            assert "/home/rick" not in t, u
+
+
+@_needs_bash
+class TestBlackGuardBounded:
+    SRC = 'source scripts/black_guard.sh; '
+
+    def test_state_file_written(self, tmp_path):
+        st = tmp_path / "guard.json"
+        r = _bash(self.SRC + 'write_state "idle"; cat "$STATE_FILE"',
+                  env={"MM_BLACK_STATE": str(st),
+                       "MM_MEDIA_DIR": str(tmp_path)})
+        assert r.returncode == 0
+        d = json.loads(r.stdout.strip())
+        assert d["state"] == "idle"
+        assert d["mm_media_dir"] == _posix(tmp_path)
+
+    def test_unwritable_media_dir_degrades_not_dies(self, tmp_path):
+        # media dir whose parent is a FILE — mkdir -p fails on every
+        # platform. Fallback keeps the guard functional.
+        blocker = tmp_path / "notadir"
+        blocker.write_text("x")
+        st = tmp_path / "guard.json"
+        fb = tmp_path / "fallback.png"
+        r = _bash(self.SRC +
+                  'ensure_image; echo "rc=$? img=$(current_image)"',
+                  env={"MM_MEDIA_DIR": str(blocker / "media"),
+                       "MM_BLACK_IMAGE": str(blocker / "media/.black.png"),
+                       "MM_BLACK_IMAGE_FALLBACK": str(fb),
+                       "MM_BLACK_STATE": str(st)})
+        assert "rc=0" in r.stdout                    # degraded but working
+        assert _posix(fb) in r.stdout                # fallback image used
+        d = json.loads(st.read_text())
+        assert d["state"] == "degraded"
+        assert "unwritable" in d["last_error"]
+
+    def test_image_retries_bounded(self, tmp_path):
+        # BOTH image paths impossible → backoff: second call must not
+        # retry immediately (no ffmpeg storm, no journal flood).
+        blocker = tmp_path / "notadir"
+        blocker.write_text("x")
+        st = tmp_path / "guard.json"
+        r = _bash(
+            self.SRC +
+            'IMAGE_FALLBACK="/proc/definitely/nope.png"; '
+            'ensure_image || true; '
+            't1=$img_next_try; '
+            'ensure_image || true; '
+            'echo "fails=$img_fails next_try_unchanged='
+            '$([ "$img_next_try" = "$t1" ] && echo yes || echo no)"',
+            env={"MM_MEDIA_DIR": str(blocker / "media"),
+                 "MM_BLACK_IMAGE": str(blocker / "media/.black.png"),
+                 "MM_BLACK_STATE": str(st)})
+        assert "fails=1" in r.stdout          # second call: backoff, no
+        assert "next_try_unchanged=yes" in r.stdout  # new attempt
+        d = json.loads(st.read_text())
+        assert d["state"] == "degraded"
+
+    def test_builtin_png_fallback_needs_no_tools(self, tmp_path):
+        # PATH stripped of convert/ffmpeg → builtin printf PNG still
+        # produces a file the guard can loop.
+        out = tmp_path / "black.png"
+        r = _bash(self.SRC +
+                  'command -v() { return 1; }; '
+                  'create_black_png "$1" && [ -s "$1" ] && echo ok',
+                  env={})
+        # invoke with arg: rewrite call as function arg
+        r = _bash(f'source scripts/black_guard.sh; '
+                  f'command() {{ builtin command "$@"; }}; '
+                  f'PATH=/nonexistent; create_black_png "{out}"; '
+                  f'[ -s "{out}" ] && echo ok')
+        assert "ok" in r.stdout and out.stat().st_size > 50

@@ -22,8 +22,12 @@
 set -u
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 
-MM_HOME="${MM_HOME:-$HOME/magicmirror-data}"
-MM_MEDIA_DIR="${MM_MEDIA_DIR:-$MM_HOME/media}"
+_NW_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+# shellcheck source=mm_paths.sh — MM_HOME/MM_MEDIA_DIR contract
+. "$_NW_DIR/mm_paths.sh"
+
+MM_HOME="$(mm_home)"
+MM_MEDIA_DIR="$(mm_media_dir)"
 STATE_FILE="$MM_MEDIA_DIR/netwatch.json"
 LOG_TAG="mm-netwatch"
 

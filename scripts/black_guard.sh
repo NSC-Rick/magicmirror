@@ -17,48 +17,141 @@
 # media init) and requires two consecutive failures before showing, so
 # routine restarts can't flicker the desktop.
 #
+# Data-dir contract (defect #006): MM_HOME/MM_MEDIA_DIR come from the
+# unit's Environment= (substituted sudo-safe at install). If the media
+# dir is unwritable the guard DEGRADES rather than dies — the black
+# image falls back to /tmp (always writable by the service user) so the
+# desktop stays concealed, and the failure is reported in the state
+# file instead of an ffmpeg retry storm. Image creation retries are
+# bounded: exponential backoff, capped at 5 min, logged on transitions.
+#
+# Live state: /tmp/mm-black-guard.json (tmpfs — must be writable even
+# when the data dir is broken) → surfaced via SHDE/appliance_diag.
+#
 # Admin escape:   sudo systemctl stop magicmirror-black
 # Suspend once:   touch /tmp/mm-black-suspend   (delete to resume)
 
 set -u
 
+_UNIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+# shellcheck source=mm_paths.sh
+. "$_UNIT_DIR/mm_paths.sh"
+
 UNIT="${MM_BLACK_UNIT:-magicmirror-runtime}"
-MM_HOME="${MM_HOME:-$HOME/magicmirror-data}"
-HEARTBEAT="${MM_HOME}/media/.runtime-heartbeat"
-IMAGE="${MM_BLACK_IMAGE:-${MM_HOME}/media/.black.png}"
+MM_HOME="$(mm_home)"
+MM_MEDIA_DIR="$(mm_media_dir)"
+HEARTBEAT="${MM_MEDIA_DIR}/.runtime-heartbeat"
+IMAGE="${MM_BLACK_IMAGE:-${MM_MEDIA_DIR}/.black.png}"
+IMAGE_FALLBACK="${MM_BLACK_IMAGE_FALLBACK:-/tmp/mm-black.png}"
 STALE_S="${MM_BLACK_STALE_S:-45}"
 POLL_S="${MM_BLACK_POLL_S:-2}"
 START_GRACE_S=12        # unit active < this long = still starting up
 SUSPEND_FILE=/tmp/mm-black-suspend
+STATE_FILE="${MM_BLACK_STATE:-/tmp/mm-black-guard.json}"
+IMG_BACKOFF_MAX=300     # image-retry backoff ceiling (s)
 
 VLC_PID=""
 miss=0
+img_fails=0
+img_next_try=0
+img_warned=0
+last_state=""
 
 log() { echo "[black-guard] $*"; }
 
+write_state() {
+  # Cheap live-status export: state, image actually in use, last error.
+  local state="$1" err="${2:-}" now
+  now=$(date +%s 2>/dev/null || echo 0)
+  [ "$state|$err" = "$last_state" ] && [ "$state" != "degraded" ] && \
+    return 0
+  last_state="$state|$err"
+  printf '{"state":"%s","unit":"%s","runtime_alive":%s,"image":"%s","mm_media_dir":"%s","guard_pid":%s,"image_failures":%s,"last_error":"%s","updated_at":%s}\n' \
+    "$state" "$UNIT" \
+    "$([ -n "$VLC_PID" ] && echo true || echo false)" \
+    "$(current_image 2>/dev/null || echo "$IMAGE")" \
+    "$MM_MEDIA_DIR" "$$" "$img_fails" \
+    "${err//\"/}" "$now" > "$STATE_FILE.tmp" 2>/dev/null && \
+    mv "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null || true
+}
+
+current_image() {
+  [ -f "$IMAGE" ] && { echo "$IMAGE"; return; }
+  [ -f "$IMAGE_FALLBACK" ] && echo "$IMAGE_FALLBACK"
+}
+
 ensure_image() {
-  [ -f "$IMAGE" ] && return 0
-  mkdir -p "$(dirname "$IMAGE")"
+  # Bounded retry with exponential backoff — a persistent failure is
+  # reported once per transition, then re-attempted at most every
+  # IMG_BACKOFF_MAX seconds (defect #006: no ffmpeg retry storm).
+  [ -f "$IMAGE" ] || [ -f "$IMAGE_FALLBACK" ] && return 0
+  local now; now=$(date +%s)
+  [ "$now" -lt "$img_next_try" ] && return 1
+  if mkdir -p "$MM_MEDIA_DIR" 2>/dev/null && \
+     [ -w "$MM_MEDIA_DIR" ] && \
+     create_black_png "$IMAGE"; then
+    img_fails=0; img_next_try=0; img_warned=0
+    return 0
+  fi
+  # data dir unavailable → /tmp fallback keeps the guard functional
+  if create_black_png "$IMAGE_FALLBACK"; then
+    img_fails=0; img_next_try=0
+    if [ "$img_warned" -eq 0 ]; then
+      img_warned=1
+      log "WARNING: $MM_MEDIA_DIR unavailable — black image at " \
+        "$IMAGE_FALLBACK (degraded; check data dir permissions)"
+      write_state "degraded" "media dir unwritable: $MM_MEDIA_DIR"
+    fi
+    return 0
+  fi
+  img_fails=$((img_fails + 1))
+  local delay=$((POLL_S * (1 << (img_fails > 8 ? 8 : img_fails))))
+  [ "$delay" -gt "$IMG_BACKOFF_MAX" ] && delay=$IMG_BACKOFF_MAX
+  img_next_try=$((now + delay))
+  if [ "$img_warned" -eq 0 ]; then
+    img_warned=1
+    log "WARNING: cannot create black image ($IMAGE or " \
+      "$IMAGE_FALLBACK) — retrying in ${delay}s"
+    write_state "degraded" "cannot create black image"
+  fi
+  return 1
+}
+
+create_black_png() {
+  local out="$1"
   if command -v convert >/dev/null 2>&1; then
-    convert -size 1920x1080 xc:black "$IMAGE" 2>/dev/null && return 0
+    convert -size 1920x1080 xc:black "$out" 2>/dev/null && return 0
   fi
   if command -v ffmpeg >/dev/null 2>&1; then
     ffmpeg -y -loglevel error -f lavfi -i color=c=black:s=1920x1080 \
-      -frames:v 1 "$IMAGE" && return 0
+      -frames:v 1 "$out" 2>/dev/null && return 0
   fi
-  log "WARNING: cannot create black image at $IMAGE"
-  return 1
+  # last resort: 1×1 black PNG, no tools needed
+  printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00'\
+'\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc'\
+'\x60\x60\x60\x00\x00\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND'\
+'\xaeB\x60\x82' > "$out" 2>/dev/null
 }
 
 show_black() {
   [ -n "$VLC_PID" ] && kill -0 "$VLC_PID" 2>/dev/null && return 0
+  local img
   ensure_image || return 1
-  command -v cvlc >/dev/null 2>&1 || { log "no cvlc — cannot guard"; return 1; }
+  img="$(current_image)"
+  command -v cvlc >/dev/null 2>&1 || {
+    if [ "$img_warned" -lt 2 ]; then
+      img_warned=2
+      log "no cvlc — cannot guard"
+      write_state "degraded" "cvlc missing"
+    fi
+    return 1
+  }
   # image demux + loop: one persistent fullscreen black surface
   cvlc -q -I dummy --fullscreen --loop --no-video-title-show \
-       --image-duration=-1 "$IMAGE" >/dev/null 2>&1 &
+       --image-duration=-1 "$img" >/dev/null 2>&1 &
   VLC_PID=$!
-  log "black surface UP (pid $VLC_PID) — runtime down"
+  log "black surface UP (pid $VLC_PID, image $img) — runtime down"
+  write_state "guarding"
 }
 
 hide_black() {
@@ -68,6 +161,7 @@ hide_black() {
     VLC_PID=""
     log "black surface DOWN — runtime healthy"
   fi
+  write_state "idle"
 }
 
 unit_state() {
@@ -101,23 +195,30 @@ runtime_alive() {
 }
 
 cleanup() { hide_black; exit 0; }
-trap cleanup TERM INT
 
-log "starting — watching $UNIT (stale>${STALE_S}s, poll ${POLL_S}s)"
-while true; do
-  if [ -f "$SUSPEND_FILE" ]; then
-    hide_black
-    miss=0
-  elif runtime_alive; then
-    if [ $miss -gt 0 ] || [ -n "$VLC_PID" ]; then
+main() {
+  trap cleanup TERM INT
+  log "starting — watching $UNIT (stale>${STALE_S}s, poll ${POLL_S}s)"
+  write_state "starting"
+  while true; do
+    if [ -f "$SUSPEND_FILE" ]; then
       hide_black
+      miss=0
+    elif runtime_alive; then
+      if [ $miss -gt 0 ] || [ -n "$VLC_PID" ]; then
+        hide_black
+      fi
+      miss=0
+    else
+      miss=$((miss + 1))
+      if [ $miss -ge 2 ] && [ -z "$VLC_PID" ]; then
+        show_black || true
+      fi
     fi
-    miss=0
-  else
-    miss=$((miss + 1))
-    if [ $miss -ge 2 ] && [ -z "$VLC_PID" ]; then
-      show_black || true
-    fi
-  fi
-  sleep "$POLL_S"
-done
+    sleep "$POLL_S"
+  done
+}
+
+# Functions are testable via `source` — the daemon loop only runs when
+# the script itself is executed.
+[ "${BASH_SOURCE[0]:-$0}" = "$0" ] && main "$@"

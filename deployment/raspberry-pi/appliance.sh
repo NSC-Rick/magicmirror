@@ -20,8 +20,26 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-MM_HOME="${MM_HOME:-$HOME/magicmirror-data}"
-MODE_FILE="$MM_HOME/.appliance.json"
+# shellcheck source=../../scripts/mm_paths.sh — MM_HOME/MM_MEDIA_DIR
+# contract: service-user passwd home, never ambient $HOME under sudo
+# (defect #006: sudo → $HOME=/root → broken unit substitutions).
+. "$REPO_DIR/scripts/mm_paths.sh"
+
+MM_USER="$(mm_user)"
+MM_HOME="$(mm_home)"
+MM_MEDIA_DIR="$(mm_media_dir)"
+# Honor an existing config.yaml media_dir (e.g. externally mounted
+# storage) unless the operator set MM_MEDIA_DIR explicitly — the unit
+# env is authoritative for the Runtime once installed.
+if [ -z "${MM_MEDIA_DIR:-}" ] && \
+   [ -f "$REPO_DIR/runtime/config.yaml" ]; then
+  _cfg_md=$(sed -n 's/^media_dir:[[:space:]]*//p' \
+            "$REPO_DIR/runtime/config.yaml" | head -1 | \
+            sed "s/[\"']//g; s/[[:space:]]*$//")
+  [ -n "$_cfg_md" ] && MM_MEDIA_DIR="$_cfg_md"
+fi
+MODE_FILE="$MM_MEDIA_DIR/.appliance.json"   # Runtime reads
+                                           # <media_dir>/.appliance.json
 SUDO=""
 [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 
@@ -33,7 +51,9 @@ BLACK_UNIT=/etc/systemd/system/$BLACK_SVC.service
 NETWATCH_UNIT=/etc/systemd/system/$NETWATCH_SVC.service
 
 write_mode() {
-  mkdir -p "$MM_HOME"
+  $SUDO mkdir -p "$MM_MEDIA_DIR"
+  [ -n "$SUDO" ] && $SUDO chown "$MM_USER:$MM_USER" "$MM_MEDIA_DIR" \
+    2>/dev/null || true
   python3 - "$MODE_FILE" "$1" <<'PY' 2>/dev/null || true
 import json, sys, time
 path, mode = sys.argv[1], sys.argv[2]
@@ -45,28 +65,52 @@ d.update({"mode": mode, "updated_at": time.time(),
           "updated_by": "appliance.sh"})
 open(path, "w").write(json.dumps(d, indent=2))
 PY
+  [ -n "$SUDO" ] && $SUDO chown "$MM_USER:$MM_USER" "$MODE_FILE" \
+    2>/dev/null || true
 }
 
 install_units() {
-  local restart_sec="${MM_RESTART_SEC:-5}"
-  sed "s|__REPO__|$REPO_DIR|g; s|__USER__|${SUDO_USER:-$USER}|g; s|__MM_HOME__|$MM_HOME|g" \
-    "$REPO_DIR/deployment/raspberry-pi/$RUNTIME_SVC.service" | \
-    $SUDO tee "$RUNTIME_UNIT" > /dev/null
-  sed "s|__REPO__|$REPO_DIR|g; s|__USER__|${SUDO_USER:-$USER}|g; s|__MM_HOME__|$MM_HOME|g" \
-    "$REPO_DIR/deployment/raspberry-pi/$BLACK_SVC.service" | \
-    $SUDO tee "$BLACK_UNIT" > /dev/null
-  sed "s|__REPO__|$REPO_DIR|g; s|__MM_HOME__|$MM_HOME|g" \
-    "$REPO_DIR/deployment/raspberry-pi/$NETWATCH_SVC.service" | \
-    $SUDO tee "$NETWATCH_UNIT" > /dev/null
+  local sub
+  sub="s|__REPO__|$REPO_DIR|g; s|__USER__|$MM_USER|g; "
+  sub+="s|__MM_HOME__|$MM_HOME|g; s|__MM_MEDIA_DIR__|$MM_MEDIA_DIR|g"
+  for svc in "$RUNTIME_SVC" "$BLACK_SVC" "$NETWATCH_SVC"; do
+    sed "$sub" \
+      "$REPO_DIR/deployment/raspberry-pi/$svc.service" | \
+      $SUDO tee "/etc/systemd/system/$svc.service" > /dev/null
+  done
   $SUDO systemctl daemon-reload
+}
+
+validate_dirs() {
+  # Data-dir contract, enforced before units go live: media dir must
+  # exist and be writable BY THE SERVICE USER (not by root — a
+  # root-owned dir here is exactly defect #006).
+  $SUDO mkdir -p "$MM_MEDIA_DIR" || {
+    echo "ERROR: cannot create $MM_MEDIA_DIR" >&2; return 1; }
+  [ -n "$SUDO" ] && \
+    $SUDO chown "$MM_USER:$MM_USER" "$MM_HOME" "$MM_MEDIA_DIR" \
+      2>/dev/null || true
+  if ! mm_dir_writable "$MM_MEDIA_DIR"; then
+    echo "ERROR: $MM_MEDIA_DIR is not writable by $MM_USER." >&2
+    echo "  Check mount status and ownership, then re-run." >&2
+    return 1
+  fi
+  echo "  data dir: $MM_MEDIA_DIR (user $MM_USER) — writable"
 }
 
 cmd_enable() {
   echo "Enabling appliance mode…"
+  echo "  user: $MM_USER   home: $MM_HOME   media: $MM_MEDIA_DIR"
+  validate_dirs || exit 1
   install_units
   $SUDO systemctl enable --now "$BLACK_SVC"
   $SUDO systemctl enable --now "$NETWATCH_SVC"
   $SUDO systemctl enable --now "$RUNTIME_SVC"
+  # unit files may have changed on upgrade — restart anything already
+  # active so new definitions (paths, env) take effect now.
+  for svc in "$RUNTIME_SVC" "$BLACK_SVC" "$NETWATCH_SVC"; do
+    $SUDO systemctl try-restart "$svc" 2>/dev/null || true
+  done
   write_mode appliance
   echo "Appliance mode ON — runtime + guard + network watchdog enabled."
   echo "  Runtime autostarts and self-recovers; the black guard hides"
@@ -95,15 +139,18 @@ cmd_status() {
       "$(systemctl is-active "$u" 2>/dev/null || echo '?')"
   done
   echo
-  HB="$MM_HOME/media/.runtime-heartbeat"
+  if [ -f /tmp/mm-black-guard.json ]; then
+    echo "black guard: $(cat /tmp/mm-black-guard.json)"
+  fi
+  HB="$MM_MEDIA_DIR/.runtime-heartbeat"
   if [ -f "$HB" ]; then
     age=$(( $(date +%s) - $(stat -c %Y "$HB") ))
     echo "heartbeat: ${age}s ago  ($HB)"
   else
     echo "heartbeat: MISSING ($HB)"
   fi
-  if [ -f "$MM_HOME/media/.lifecycle.json" ]; then
-    python3 - "$MM_HOME/media/.lifecycle.json" <<'PY' 2>/dev/null || true
+  if [ -f "$MM_MEDIA_DIR/.lifecycle.json" ]; then
+    python3 - "$MM_MEDIA_DIR/.lifecycle.json" <<'PY' 2>/dev/null || true
 import json, sys
 d = json.load(open(sys.argv[1]))
 print(f"restarts: {d.get('restarts', 0)}")

@@ -12,10 +12,16 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-MM_HOME="${MM_HOME:-$HOME/magicmirror-data}"
+# shellcheck source=../../scripts/mm_paths.sh — MM_HOME/MM_MEDIA_DIR
+# contract: service-user passwd home, never ambient $HOME under sudo.
+. "$REPO_DIR/scripts/mm_paths.sh"
+
+MM_USER="$(mm_user)"
+MM_HOME="$(mm_home)"
+MM_MEDIA_DIR="$(mm_media_dir)"
 echo "=== Magic Mirror Runtime install ==="
 echo "Repo:  $REPO_DIR"
-echo "Data:  $MM_HOME"
+echo "Data:  $MM_HOME  (user $MM_USER, media $MM_MEDIA_DIR)"
 
 # Appliance scripts must be executable — the systemd units call them.
 chmod +x "$REPO_DIR"/scripts/*.sh \
@@ -25,16 +31,28 @@ chmod +x "$REPO_DIR"/scripts/*.sh \
 # Idempotent install: commissioned settings live in $MM_HOME/*.json and
 # runtime/config.yaml. Snapshot everything we might touch BEFORE making
 # changes; nothing is ever overwritten with defaults.
-mkdir -p "$MM_HOME/media" "$MM_HOME/logs"
+mkdir -p "$MM_MEDIA_DIR" "$MM_HOME/logs"
+# Dirs must be writable by the SERVICE user — if the installer ran
+# under sudo they'd otherwise be root-owned (defect #006).
+if [ "$(id -u)" -eq 0 ] && [ "$MM_USER" != "root" ]; then
+  chown -R "$MM_USER:$MM_USER" "$MM_HOME" 2>/dev/null || true
+fi
+mm_dir_writable "$MM_MEDIA_DIR" || {
+  echo "ERROR: $MM_MEDIA_DIR is not writable by $MM_USER." >&2
+  echo "  Check mount status/ownership, then re-run." >&2
+  exit 1
+}
 BACKUP_DIR="$MM_HOME/backups/install-$(date +%Y%m%d-%H%M%S)"
 backed_up=0
 for f in "$REPO_DIR/runtime/config.yaml" \
-         "$MM_HOME/.display-os.json" "$MM_HOME/netwatch.json" \
-         "$MM_HOME/media/.display.json" "$MM_HOME/media/.audio.json" \
-         "$MM_HOME/media/.interaction.json" \
-         "$MM_HOME/media/.speech.json" \
-         "$MM_HOME/media/.experiences.json" \
-         "$MM_HOME/media/.lifecycle.json"; do
+         "$MM_MEDIA_DIR/.display-os.json" "$MM_MEDIA_DIR/netwatch.json" \
+         "$MM_MEDIA_DIR/.appliance.json" \
+         "$MM_MEDIA_DIR/.display.json" "$MM_MEDIA_DIR/.audio.json" \
+         "$MM_MEDIA_DIR/.interaction.json" \
+         "$MM_MEDIA_DIR/.speech.json" \
+         "$MM_MEDIA_DIR/.experiences.json" \
+         "$MM_MEDIA_DIR/.lifecycle.json" \
+         "$MM_MEDIA_DIR/.media-recovery.json"; do
   if [ -f "$f" ]; then
     mkdir -p "$BACKUP_DIR"
     cp -p "$f" "$BACKUP_DIR/$(basename "$(dirname "$f")")-$(basename "$f")"
@@ -71,7 +89,7 @@ device_name: Magic Mirror
 host: 0.0.0.0
 port: 8080
 api_token: "$TOKEN"
-media_dir: $MM_HOME/media
+media_dir: $MM_MEDIA_DIR
 orientation: landscape
 player: auto
 volume: 60

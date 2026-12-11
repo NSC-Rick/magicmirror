@@ -17,7 +17,9 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-MM_HOME="${MM_HOME:-$HOME/magicmirror-data}"
+# shellcheck source=../../scripts/mm_paths.sh — data-dir contract
+. "$REPO_DIR/scripts/mm_paths.sh"
+MM_HOME="$(mm_home)"
 MODELS_DIR="$MM_HOME/models"
 VENV="$REPO_DIR/runtime/venv"
 PIP="$VENV/bin/pip"

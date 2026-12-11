@@ -249,3 +249,37 @@ service_script_invocation:
   display_commission_session_detect: apply|verify|persist|status
     auto-detect $XDG_RUNTIME_DIR/wayland-* (X11 fallback) when run over
     SSH — no hand-set env, no null display fields
+
+# ─────────────────────────────────────────────────────────────────────
+# Data-directory contract + black-guard supervision (rc.3 — defect #006)
+# ─────────────────────────────────────────────────────────────────────
+# Root cause: MM_HOME derived from ambient $HOME is /root under sudo;
+# it was baked into every unit. Contract: service-user passwd home via
+# getent, explicit overrides for relocated/external storage, media-dir
+# writability validated as the SERVICE user at install time.
+data_directory_contract:
+  resolver: scripts/mm_paths.sh — sourced by every appliance script
+  mm_user: SUDO_USER then USER — never derived from $HOME
+  mm_home: getent passwd <mm_user> home + /magicmirror-data —
+    override MM_HOME for a relocated root
+  mm_media_dir: $MM_HOME/media — override MM_MEDIA_DIR for externally
+    mounted storage; baked into all three units as an explicit
+    Environment, authoritative over config.yaml
+  install_validation: media dir must exist + be writable by mm_user;
+    chown performed when installer runs under sudo; failure is a
+    hard error before units go live
+  upgrade: appliance.sh enable try-restarts active units after
+    rewriting definitions — path/env changes apply immediately
+black_guard_supervision:
+  image_retry: bounded — exponential backoff capped at 300s, logged
+    on transitions only; never an ffmpeg-per-poll storm
+  degraded_mode: unwritable media dir → image falls back to /tmp
+    (still conceals the desktop); builtin 1x1 PNG if neither
+    ImageMagick nor ffmpeg is present
+  readiness_surface: /tmp/mm-black-guard.json (tmpfs — writable even
+    with a broken data dir) — state, image, media dir, failures,
+    last_error; exposed via appliance.black_guard in /system/readiness,
+    appliance.sh status, and appliance_diag unit-env audit
+path_audit_fixes:
+  - ".appliance.json moved to media_dir (where Runtime reads it)"
+  - "install.sh backs up media-dir paths (was $MM_HOME — one level off)"

@@ -18,6 +18,7 @@ User=__USER__
 WorkingDirectory=__REPO__
 Environment=MM_CONFIG=__REPO__/runtime/config.yaml
 Environment=MM_HOME=__MM_HOME__
+Environment=MM_MEDIA_DIR=__MM_MEDIA_DIR__
 
 # Restore the commissioned compositor transform BEFORE the Runtime
 # probes geometry — '-' prefix tolerates failure (uncommissioned or no

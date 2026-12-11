@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Magic Mirror — compositor display commissioning (v0.9).
 #
-# Authoritative record: $MM_HOME/.display-os.json
+# Authoritative record: $MM_MEDIA_DIR/.display-os.json
 #   {output, transform, rotation_degrees, native_width, native_height}
 # Runtime media transforms (.display.json: scaling_mode, scale_percent,
 # offsets) are a SEPARATE layer — this script never touches them.
@@ -20,8 +20,12 @@
 set -u
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 
-MM_HOME="${MM_HOME:-$HOME/magicmirror-data}"
-MM_MEDIA_DIR="${MM_MEDIA_DIR:-$MM_HOME/media}"
+_DC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+# shellcheck source=mm_paths.sh — MM_HOME/MM_MEDIA_DIR contract
+. "$_DC_DIR/mm_paths.sh"
+
+MM_HOME="$(mm_home)"
+MM_MEDIA_DIR="$(mm_media_dir)"
 OS_FILE="$MM_MEDIA_DIR/.display-os.json"
 MARK="# magicmirror-display"
 

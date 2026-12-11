@@ -141,6 +141,45 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   SSH — `apply|verify|persist|status` no longer require hand-set env
   or produce null output/resolution/scale fields.
 
+### Fixed — Physical Commissioning Defects (release candidate 3)
+
+- **Defect #006 — black guard `/root` data path + unbounded retry**:
+  `appliance.sh` derived `MM_HOME` from ambient `$HOME` — under
+  `sudo` that is `/root`, so the substituted units baked
+  `MM_HOME=/root/magicmirror-data` into all three services. The
+  non-root black guard then failed `mkdir /root` and retried ffmpeg
+  every poll cycle, flooding the journal and never producing its
+  black image. The same substitution silently sent netwatch state and
+  `ExecStartPre` display commissioning to `/root` too.
+  - **Shared data-dir contract** (`scripts/mm_paths.sh`, sourced by
+    every script): `MM_USER` ← `SUDO_USER|USER`; `MM_HOME` ← the
+    *service user's* passwd home via `getent`, never ambient `$HOME`;
+    `MM_MEDIA_DIR` ← `$MM_HOME/media`. Both vars remain explicitly
+    overridable — externally mounted media dirs are supported and no
+    path is hardcoded.
+  - All three units now carry an explicit `MM_MEDIA_DIR` (the env var
+    `config.py` actually reads) alongside `MM_HOME`; `appliance.sh`
+    honors an existing `config.yaml media_dir` when substituting.
+  - **Bounded image retries**: `ensure_image` backs off exponentially
+    (≤5 min cap), logs once per state transition, and falls back to a
+    `/tmp` image — plus a built-in 1×1 PNG when neither ImageMagick
+    nor ffmpeg exists — so the guard still conceals the desktop with
+    a broken data dir instead of crashing into a retry storm.
+  - **Operational readiness surfaced**: the guard writes live state to
+    `/tmp/mm-black-guard.json` (state, image in use, media dir,
+    failures, last error) — read into `/system/readiness` via
+    `appliance.black_guard`, `appliance.sh status` and
+    `appliance_diag.sh`, which now also audits each unit's baked-in
+    `Environment=` paths.
+  - **Path audit corrections**: `appliance.sh` now writes
+    `.appliance.json` into the media dir where the Runtime actually
+    reads it (was `$MM_HOME/` — one level off); `install.sh` backs up
+    `.display-os.json`/`netwatch.json` from the media dir (same bug),
+    validates media-dir writability *as the service user*, and
+    chowns data dirs when run under sudo.
+  - `appliance.sh enable` `try-restart`s already-active units after
+    rewriting unit files so upgraded definitions take effect.
+
 ### Added — Production Reports (Experience Designer)
 
 - **Printable reports** from any draft or published definition —

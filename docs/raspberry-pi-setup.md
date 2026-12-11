@@ -186,6 +186,31 @@ curl -H "Authorization: Bearer $TOKEN" \
   http://localhost:8080/api/v1/network/status     # connectivity snapshot
 ```
 
+### 6a. Data-directory contract (v0.9.0-rc.3)
+
+One contract for Runtime, black guard, netwatch, commissioning and
+installers — implemented by `scripts/mm_paths.sh`, sourced everywhere:
+
+| Variable | Default | Override for… |
+|---|---|---|
+| `MM_USER` | `SUDO_USER`, else `USER` | a different service account |
+| `MM_HOME` | `<MM_USER's passwd home>/magicmirror-data` via `getent` — **never ambient `$HOME`** (`sudo` makes that `/root`) | a relocated data root |
+| `MM_MEDIA_DIR` | `$MM_HOME/media` | **externally mounted storage** — the media dir need not live under `MM_HOME` |
+
+`appliance.sh enable` bakes the resolved paths into all three units
+(`Environment=MM_HOME=… MM_MEDIA_DIR=…`) and restarts active units so
+new definitions take effect on upgrade. It also validates that the
+media dir is writable *by the service user* — a root-owned dir is
+rejected with an actionable error. To relocate media onto a mounted
+drive: set `MM_MEDIA_DIR=/mnt/ssd/mm-media` on the `appliance.sh
+enable` invocation (or `media_dir:` in `config.yaml` beforehand —
+the installer honors it).
+
+Black guard live state (operational readiness, not just systemd
+liveness): `/tmp/mm-black-guard.json` — surfaced via
+`appliance.sh status`, `appliance_diag.sh` and
+`/api/v1/system/readiness` → `appliance.black_guard`.
+
 ### 6b. Commissioning persistence (v0.9)
 
 Commission once; every layer persists and restores:
@@ -200,6 +225,9 @@ Commission once; every layer persists and restores:
 | Speech config + rules | `~/magicmirror-data/media/.speech.json` | Studio Speech page |
 | Armed experiences | `~/magicmirror-data/media/.experiences.json` | Deploy API — re-armed at boot, never auto-played |
 | Network recovery state | `~/magicmirror-data/media/netwatch.json` | netwatch daemon |
+| Appliance mode | `~/magicmirror-data/media/.appliance.json` | `appliance.sh` |
+| Media executor stalls | `~/magicmirror-data/media/.media-recovery.json` | Runtime self-recovery |
+| Black guard live state | `/tmp/mm-black-guard.json` (tmpfs) | `black_guard.sh` — always writable even if the data dir breaks |
 
 ```bash
 # commission the compositor rotation (physical, once):

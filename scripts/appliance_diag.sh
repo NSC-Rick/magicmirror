@@ -6,8 +6,12 @@
 #   MM_HOME=/path bash scripts/appliance_diag.sh
 set -u
 
-MM_HOME="${MM_HOME:-$HOME/magicmirror-data}"
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=mm_paths.sh — MM_HOME/MM_MEDIA_DIR contract
+. "$REPO_DIR/scripts/mm_paths.sh"
+
+MM_HOME="$(mm_home)"
+MM_MEDIA_DIR="$(mm_media_dir)"
 OUT="${MM_DIAG_OUT:-$MM_HOME/diag-$(date +%Y%m%d-%H%M%S).txt}"
 API_PORT="${MM_API_PORT:-8080}"
 
@@ -30,7 +34,15 @@ redact() {
   date; hostnamectl 2>/dev/null | head -4
   echo "uptime: $(uptime -p 2>/dev/null || uptime)"
   echo "boot id: $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
-  echo "repo: $REPO_DIR  mm_home: $MM_HOME"
+  echo "repo: $REPO_DIR"
+  echo "mm_home: $MM_HOME  media_dir: $MM_MEDIA_DIR"
+  echo "mm_user: $(mm_user)  invoked_as: ${SUDO_USER:-$USER}"
+  # contract audit — every unit's baked-in paths must agree:
+  for u in magicmirror-runtime magicmirror-black magicmirror-netwatch; do
+    echo "--- $u Environment:"
+    systemctl show "$u" -p Environment --value 2>/dev/null | \
+      tr ' ' '\n' | grep -E 'MM_|^$' || echo "(unit not installed)"
+  done
 
   sec "systemd units"
   for u in magicmirror-runtime magicmirror-black magicmirror-netwatch; do
@@ -40,9 +52,9 @@ redact() {
   done
 
   sec "lifecycle + heartbeat"
-  [ -f "$MM_HOME/media/.lifecycle.json" ] && \
-    cat "$MM_HOME/media/.lifecycle.json" || echo "no lifecycle journal"
-  HB="$MM_HOME/media/.runtime-heartbeat"
+  [ -f "$MM_MEDIA_DIR/.lifecycle.json" ] && \
+    cat "$MM_MEDIA_DIR/.lifecycle.json" || echo "no lifecycle journal"
+  HB="$MM_MEDIA_DIR/.runtime-heartbeat"
   [ -f "$HB" ] && \
     echo "heartbeat age: $(( $(date +%s) - $(stat -c %Y "$HB") ))s" \
       || echo "heartbeat: MISSING"
@@ -68,33 +80,38 @@ PY
     echo "no api_token in config.yaml — API sections skipped"
   fi
 
+  sec "black guard"
+  [ -f /tmp/mm-black-guard.json ] && \
+    cat /tmp/mm-black-guard.json || \
+    echo "no guard state file (guard not running?)"
+
   sec "display"
-  [ -f "$MM_HOME/media/.display-os.json" ] && \
-    echo ".display-os.json:" && cat "$MM_HOME/media/.display-os.json"
-  [ -f "$MM_HOME/media/.display.json" ] && \
+  [ -f "$MM_MEDIA_DIR/.display-os.json" ] && \
+    echo ".display-os.json:" && cat "$MM_MEDIA_DIR/.display-os.json"
+  [ -f "$MM_MEDIA_DIR/.display.json" ] && \
     echo ".display.json (media transforms):" && \
-    cat "$MM_HOME/media/.display.json"
+    cat "$MM_MEDIA_DIR/.display.json"
   try bash "$REPO_DIR/scripts/display_commission.sh" status
 
   sec "audio"
   try aplay -l
   try pactl list short sinks
-  [ -f "$MM_HOME/media/.audio.json" ] && cat "$MM_HOME/media/.audio.json"
+  [ -f "$MM_MEDIA_DIR/.audio.json" ] && cat "$MM_MEDIA_DIR/.audio.json"
 
   sec "microphone"
   try arecord -l
-  [ -f "$MM_HOME/media/.interaction.json" ] && \
-    cat "$MM_HOME/media/.interaction.json"
+  [ -f "$MM_MEDIA_DIR/.interaction.json" ] && \
+    cat "$MM_MEDIA_DIR/.interaction.json"
 
   sec "network"
   try nmcli -t -f DEVICE,TYPE,STATE,CONNECTION dev status
   try nmcli dev show
-  [ -f "$MM_HOME/media/netwatch.json" ] && \
-    cat "$MM_HOME/media/netwatch.json"
+  [ -f "$MM_MEDIA_DIR/netwatch.json" ] && \
+    cat "$MM_MEDIA_DIR/netwatch.json"
 
   sec "experiences"
-  [ -f "$MM_HOME/media/.experiences.json" ] && \
-    python3 - "$MM_HOME/media/.experiences.json" <<'PY' 2>/dev/null
+  [ -f "$MM_MEDIA_DIR/.experiences.json" ] && \
+    python3 - "$MM_MEDIA_DIR/.experiences.json" <<'PY' 2>/dev/null
 import json, sys
 try:
     d = json.loads(open(sys.argv[1]).read())
@@ -107,8 +124,8 @@ PY
 
   sec "health.db recent faults"
   if command -v sqlite3 >/dev/null && \
-     [ -f "$MM_HOME/media/health.db" ]; then
-    sqlite3 "$MM_HOME/media/health.db" \
+     [ -f "$MM_MEDIA_DIR/health.db" ]; then
+    sqlite3 "$MM_MEDIA_DIR/health.db" \
       "SELECT datetime(at,'unixepoch'),code,severity,message \
        FROM events ORDER BY at DESC LIMIT 25;" 2>/dev/null || \
       echo "(events table query failed)"

@@ -15,6 +15,7 @@ Type=simple
 User=__USER__
 WorkingDirectory=__REPO__
 Environment=MM_HOME=__MM_HOME__
+Environment=MM_MEDIA_DIR=__MM_MEDIA_DIR__
 Environment=MM_BLACK_UNIT=magicmirror-runtime
 Environment=MM_BLACK_STALE_S=45
 Environment=MM_BLACK_POLL_S=2
