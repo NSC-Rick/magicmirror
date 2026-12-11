@@ -329,8 +329,13 @@ class AvLink:
         """Player reports Playing for the active generation — release
         the PCM gate, then apply the calibrated video hold. When a
         TransSeq owns this item's arm (queued transition), it decides
-        arm timing — B2 arm-on-playing would overlap A's dialogue."""
-        if self.src is None or self.armed:
+        arm timing — B2 arm-on-playing would overlap A's dialogue.
+        libVLC re-emits Playing on resume-from-pause; that path
+        ungates the source without re-arming or re-holding."""
+        if self.src is None:
+            return
+        if self.armed:
+            self._resume_inst()
             return
         if self._seq_pending:
             return
@@ -352,6 +357,28 @@ class AvLink:
                     log.warning("av-sync hold failed: %s", e)
         log.info("av arm gen=%s offset=%sms comp=%dms", self.gen,
                  self.arm_offset_ms, self.comp_ms)
+
+    def on_pause(self):
+        """OPERATOR pause — gate the source so buffered dialogue is
+        held, not emitted or discarded, while video is frozen. The
+        engine/backend pause preserves the MixSource deque — resume
+        continues from the same logical position, no AV drift
+        (comp-hold/end-hold pauses are filtered before this runs —
+        those are compensation pauses where audio MUST keep flowing)."""
+        if self.inst is None:
+            return
+        try:
+            self.engine.pause(inst_id=self.inst.id)
+        except Exception:
+            pass
+
+    def _resume_inst(self):
+        if self.inst is None:
+            return
+        try:
+            self.engine.resume(inst_id=self.inst.id)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ release
     def _release_next(self):

@@ -1901,6 +1901,13 @@ class MediaEngine:
                 self._av.on_playing()
             elif name == "next_item":
                 self._av_on_next_item()
+            elif name == "paused":
+                # Operator pause only — an end-hold or av-sync comp-hold
+                # pause MUST let the dialogue keep flowing (that hold IS
+                # the sync compensation). Backend flags distinguish.
+                if not getattr(self.backend, "_holding", False) and \
+                        not getattr(self.backend, "_comp_holding", False):
+                    self._av.on_pause()
             elif name in ("stopped", "ended", "error"):
                 self._av_release(name)
         # Manual playback reaching its end returns the surface to the safe

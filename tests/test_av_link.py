@@ -216,6 +216,46 @@ def test_media_instance_is_a_real_bus_citizen(tmp_path, monkeypatch):
     eng.shutdown()
 
 
+def test_pause_gates_source_resume_preserves(tmp_path, monkeypatch):
+    """Safeguard: an OPERATOR pause holds the MixSource — buffered
+    dialogue is preserved (not emitted, not discarded) and resume
+    continues from the same logical position, no AV drift."""
+    p = _wav(tmp_path / "clip.wav")
+    eng = _engine()
+    link = _link(eng)
+    monkeypatch.setattr(link._am, "audio_stream_present",
+                        lambda path: True)
+    inst = link.attach(p, gen=1, media_type="video")
+    link.on_playing()
+    link.on_pause()
+    assert eng._instances[inst.id].state == "paused"
+    assert link.src.state == "paused"
+    link.on_playing()                        # libVLC 'playing' = resume
+    assert eng._instances[inst.id].state == "playing"
+    assert link.src.state == "playing"
+    assert link.armed is True
+    assert link.backend.holds == [250]       # no re-hold on resume
+    link.release(reason="test")
+    eng.shutdown()
+
+
+def test_pause_resume_repeated_no_drift(tmp_path, monkeypatch):
+    p = _wav(tmp_path / "clip.wav")
+    eng = _engine()
+    link = _link(eng)
+    monkeypatch.setattr(link._am, "audio_stream_present",
+                        lambda path: True)
+    inst = link.attach(p, gen=1, media_type="video")
+    link.on_playing()
+    for _ in range(4):
+        link.on_pause()
+        link.on_playing()
+    assert eng._instances[inst.id].state == "playing"
+    assert link.backend.holds == [250]       # comp applied exactly once
+    link.release(reason="test")
+    eng.shutdown()
+
+
 def test_unarmed_source_does_not_complete(tmp_path, monkeypatch):
     """A source gated forever (video never started) is NOT reported
     done — release is the termination path, not timeout."""
