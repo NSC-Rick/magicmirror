@@ -227,6 +227,8 @@ Commission once; every layer persists and restores:
 | Network recovery state | `~/magicmirror-data/media/netwatch.json` | netwatch daemon |
 | Appliance mode | `~/magicmirror-data/media/.appliance.json` | `appliance.sh` |
 | Media executor stalls | `~/magicmirror-data/media/.media-recovery.json` | Runtime self-recovery |
+| Player warm-up | `media.player_warmup` (default **off** — a proven executor-wedge trigger); effective state in `media_recovery` readiness detail (`warm-up=on/off(config)/off(recovery)`) | rc.9 |
+| Fatal recovery | watchdog arms unconditional `os._exit(70)` at fatal declaration (`executor_term_grace_s`, 10s cap) — bookkeeping can never gate termination; `journalctl` shows `FATAL` → `grace expired` → systemd `Restart=` → new MainPID, `NRestarts`++ | rc.9 |
 | Black guard live state | `/tmp/mm-black-guard.json` (tmpfs) | `black_guard.sh` — always writable even if the data dir breaks |
 
 ```bash

@@ -218,12 +218,26 @@ media_executor_supervision:
     config: media.executor_stall_s? (default executor stall_s=8s)
     action: log + executor_stall event (unchanged, observational)
   fatal_tier:
-    config: media.executor_fatal_s (default 25s)
-    action: PB_STALLED tracker status + finished play handle +
-      executor_fatal event -> lifecycle mark_exit(media_executor_
-      stall:<cmd>) -> os._exit(70) after 2s -> systemd Restart
+    config: media.executor_fatal_s (default 25s) +
+      media.executor_term_grace_s (default 10s)
+    action: at fatal declaration the watchdog arms an UNCONDITIONAL
+      os._exit(70) Timer (hard grace cap) BEFORE the recovery
+      callback runs; then PB_STALLED + finished handle +
+      executor_fatal event -> per-item bookkeeping (readiness,
+      recovery journal, event log, lifecycle mark_exit; each
+      independently logged, never gating) -> immediate os._exit(70)
+      -> systemd Restart
     rationale: blocked native calls outlive the interpreter; only a
-      fresh process recovers
+      fresh process recovers. rc.9 fix — the exit used to be
+      scheduled AFTER bookkeeping, so a blocked bookkeeping call
+      meant termination was never armed (defect #003 follow-up).
+  warmup_policy:
+    config: media.player_warmup (default FALSE since rc.9)
+    semantics: speculative boot decode disabled — it repeatedly
+      wedged the executor in native teardown; seamless transitions
+      do not depend on it; explicit opt-in logs a loud warning;
+      recovery journal (warm_* stall) forces it off regardless and
+      is evaluated BEFORE MediaEngine init
   bounded_recovery:
     state: $MM_MEDIA/.media-recovery.json (stall history, warm_disabled)
     hold: ">=media.recovery_max (3) stalls in media.recovery_window_s

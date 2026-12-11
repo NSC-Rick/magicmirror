@@ -272,6 +272,19 @@ class PlayerBackend(ABC):
 # libvlc backend — persistent surface, full lifecycle
 # ---------------------------------------------------------------------------
 
+def _executor_self_terminate(cmd, grace_s):
+    """Hard-cap termination armed at fatal declaration — fires even
+    when the recovery path itself wedged (the rc.9 defect: a blocked
+    callback meant os._exit was never armed). os._exit bypasses
+    atexit/locks/native teardown; supervised restart does the rest."""
+    try:
+        log.critical("executor fatal grace (%.0fs) expired — "
+                     "os._exit(70) for supervised restart ('%s')",
+                     grace_s, cmd)
+    finally:
+        os._exit(70)
+
+
 class _VlcExecutor:
     """The ONLY thread allowed to make content-player libVLC calls
     (v0.6.10). HTTP, director, timer and audio threads submit command
@@ -283,20 +296,27 @@ class _VlcExecutor:
     A blocked libvlc call CANNOT be cancelled from Python — the executor
     wedges, the queue fills, callers get an immediate failure, and the
     watchdog surfaces the stall. Past `fatal_s` the wedge is declared
-    UNRECOVERABLE: `on_fatal` fires so the Runtime can hand recovery to
-    process-level supervision (systemd restart) — the only real cure.
+    UNRECOVERABLE: termination is armed FIRST (hard `fatal_grace_s`
+    cap → os._exit), then `on_fatal` fires for best-effort bookkeeping
+    — process-level supervision (systemd restart) is the only cure.
     """
+
 
     PRIO_CONTROL = 0     # stop/release/swap/abort-path preempt queued plays
     PRIO_NORMAL = 1      # plays, volume, fullscreen, geometry
 
     def __init__(self, maxsize=64, stall_s=8.0, fatal_s=None,
-                 on_stall=None, on_fatal=None):
+                 on_stall=None, on_fatal=None, fatal_grace_s=10.0):
         self._q = queue.PriorityQueue(maxsize=maxsize)
         self._seq = itertools.count()
         self._in_flight = None           # (cmd_name, monotonic_ts)
         self._stall_s = stall_s
         self._fatal_s = fatal_s
+        # Hard cap between fatal declaration and unconditional
+        # os._exit — the recovery callback gets this window for
+        # bookkeeping; if it wedges (the rc.9 defect) termination
+        # still happens.
+        self._fatal_grace_s = fatal_grace_s
         self._on_stall = on_stall
         self._on_fatal = on_fatal
         self._stall_reported = False
@@ -347,13 +367,28 @@ class _VlcExecutor:
                 self._fatal = True
                 self._fatal_cmd = f[0]
                 log.critical("vlc executor FATAL: '%s' blocked >%.0fs — "
-                             "unrecoverable in-process; supervised "
-                             "restart required", f[0], self._fatal_s)
+                             "unrecoverable in-process; %s",
+                             f[0], self._fatal_s,
+                             f"terminating in {self._fatal_grace_s:.0f}s"
+                             " unless recovery exits sooner"
+                             if self._fatal_grace_s else
+                             "termination delegated to recovery")
+                # ARM TERMINATION FIRST — unconditional and independent
+                # of every callback, lock, file write and native call
+                # below it (rc.9 defect #003: the fatal bookkeeping
+                # path itself blocked → os._exit was never armed →
+                # supervision could never restart the process).
+                if self._fatal_grace_s:
+                    threading.Timer(
+                        self._fatal_grace_s,
+                        _executor_self_terminate,
+                        args=(f[0], self._fatal_grace_s)).start()
                 if self._on_fatal:
                     try:
                         self._on_fatal(f[0])
                     except Exception:
-                        pass
+                        log.exception("executor fatal callback failed "
+                                      "— termination already armed")
             elif not stalled:
                 self._stall_reported = False
             time.sleep(1.0)
@@ -497,6 +532,8 @@ class LibVlcBackend(PlayerBackend):
         mcfg = getattr(config, "media", {}) or {}
         self._exec = _VlcExecutor(
             fatal_s=float(mcfg.get("executor_fatal_s", 25.0)),
+            fatal_grace_s=float(
+                mcfg.get("executor_term_grace_s", 10.0)),
             on_stall=self._on_executor_stall,
             on_fatal=self._on_executor_fatal)
         # create BOTH slots up front — lazily creating the swap slot
@@ -1788,9 +1825,31 @@ class MediaEngine:
         # window mapped, before any playback can expose the desktop.
         self.backend.set_underlay_source(self.black_frame)
         self.backend.ensure_underlay()
-        # Warm the content player slots behind the underlay — first
-        # execution transitions must not pay cold codec/vout init.
-        self.backend.warm_players(self.black_frame)
+        # Speculative warm-up — OFF by default (rc.9 defect #003): the
+        # warm cycle plays+stops a black frame on each slot at boot and
+        # repeatedly wedged the executor in native teardown before any
+        # user playback. Reliability takes precedence over first-frame
+        # latency — seamless transitions do not depend on it (the swap
+        # architecture is unchanged; the first run just pays cold codec
+        # cost). Explicit opt-in via media.player_warmup=true is logged
+        # LOUDLY — never silently re-enabled; a prior warm_* stall in
+        # the recovery journal disables it regardless of config.
+        mcfg = dict(getattr(config, "media", {}) or {})
+        warmup_cfg = bool(mcfg.get("player_warmup", False))
+        warmup_rec = bool(mcfg.get("warm_disabled_recovery"))
+        self._warmup = {"configured": warmup_cfg,
+                        "recovery_disabled": warmup_rec}
+        if warmup_cfg and warmup_rec:
+            log.warning("player warm-up requested but a prior warm-up "
+                        "stall disables it — staying off")
+        elif warmup_cfg:
+            log.warning("speculative player warm-up ENABLED "
+                        "(media.player_warmup=true) — a documented "
+                        "executor-deadlock trigger")
+            self.backend.warm_players(self.black_frame)
+        else:
+            log.info("player warm-up disabled "
+                     "(media.player_warmup=false)")
         log.info("media engine: backend=%s display=%s cfg=%s",
                  self.backend.name, self.display_size, self.display_cfg)
 

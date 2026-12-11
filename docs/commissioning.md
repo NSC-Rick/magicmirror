@@ -295,6 +295,33 @@ The real cure is process isolation (playback in a supervised
 subprocess the runtime can kill + respawn); deferred until the
 executor architecture proves out physically.
 
+## v0.9.0-rc.9 — Supervised fatal recovery demonstration
+
+Speculative warm-up is **off** (`media.player_warmup: false`, rc.9 —
+the proven wedge trigger). Fatal stalls now arm an unconditional
+`os._exit(70)` at declaration — `media.executor_term_grace_s` (10s)
+is the bookkeeping window, not a gate.
+
+**Controlled fault-injection on the Pi** — temporarily lower the
+fatal bound so a wedge is quick to observe, then induce a real one:
+inject a play on the *warm-up-disabled* system is harder; simplest
+realistic demo is repeated USB-speaker disconnect mid-play to wedge
+a native call, or a synthetic stall via a long-running native op.
+Verify the recovery arc:
+
+```bash
+# 1. watch the unit during an induced stall:
+sudo journalctl -u magicmirror-runtime -f &
+systemctl show magicmirror-runtime -p MainPID -p NRestarts
+# expect on FATAL: 'vlc executor FATAL' → bookkeeping logs →
+#   'os._exit(70)' or 'fatal grace expired' → systemd restarts →
+#   NEW MainPID and NRestarts++ within ~15s of the stall
+# 2. black guard keeps the surface dark through the gap:
+cat /tmp/mm-black-guard.json     # state transitions, runtime_alive
+# 3. repeated stalls (3/hr) → readiness 'media_recovery' degraded
+#    hold instead of a crash-loop — cat .media-recovery.json
+```
+
 ## v0.6.9 — Playback concurrency hardening (Pi 5)
 
 v0.6.8's seamless swap worked visually but physical polling wedged the

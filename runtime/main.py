@@ -7,6 +7,7 @@ engine, ESP32 coprocessor and REST API.
 
 import json
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -97,6 +98,20 @@ class RuntimeContext:
                     else "degraded"),
             detail=(f"requested {res['spec'] or 'auto'} → "
                     f"{res['resolved'] or 'default'}"))
+        # Recovery policy BEFORE MediaEngine init — a prior warm_*
+        # stall must gate THIS boot's warm-up decision; waiting until
+        # after init let the cycle queue anyway (rc.9 defect #003).
+        self._media_recovery_eval = media_recovery.evaluate(
+            media_recovery.load(self.config.media_dir),
+            window_s=float(
+                dict(getattr(config, "media", {}) or {})
+                .get("recovery_window_s", 3600)),
+            max_n=int(dict(getattr(config, "media", {}) or {})
+                      .get("recovery_max", 3)))
+        mcfg_boot = dict(getattr(config, "media", {}) or {})
+        mcfg_boot["warm_disabled_recovery"] = \
+            self._media_recovery_eval.get("warm_disable")
+        config.media = mcfg_boot
         self.media = self._init_critical(
             "media_engine",
             lambda: MediaEngine(config, on_event=self._on_player_event))
@@ -303,57 +318,82 @@ class RuntimeContext:
         (readiness degraded, operator attention) instead of crash-looping.
         """
         mcfg = dict(getattr(self.config, "media", {}) or {})
-        rec = media_recovery.load(self.config.media_dir)
-        ev = media_recovery.evaluate(
-            rec,
-            window_s=float(mcfg.get("recovery_window_s", 3600)),
-            max_n=int(mcfg.get("recovery_max", 3)))
+        ev = getattr(self, "_media_recovery_eval", None)
+        if ev is None:
+            ev = media_recovery.evaluate(
+                media_recovery.load(self.config.media_dir),
+                window_s=float(mcfg.get("recovery_window_s", 3600)),
+                max_n=int(mcfg.get("recovery_max", 3)))
+        # effective warm-up state — report what actually ran (rc.9:
+        # warm-up defaults OFF; recovery history forces it off
+        # regardless of config).
+        ev["warmup_configured"] = bool(mcfg.get("player_warmup"))
+        ev["warmup_effective"] = (
+            ev["warmup_configured"] and not ev["warm_disable"])
         self.media_recovery = ev
         backend = getattr(self.media, "backend", None)
         if ev["warm_disable"] and backend is not None:
             backend._warm_disabled = True
+        warm_det = ("warm-up=" +
+                    ("on" if ev["warmup_effective"]
+                     else ("off(config)" if not ev["warmup_configured"]
+                           else "off(recovery)")))
         if ev["hold"]:
             self.readiness.record(
                 "media_recovery", status="degraded", critical=False,
                 detail=(f"{ev['recent_stalls']} executor stalls in "
-                        "window — recovery hold; inspect "
-                        "logs/appliance_diag.sh"))
+                        f"window — recovery hold; inspect "
+                        f"logs/appliance_diag.sh; {warm_det}"))
             log.error("media recovery HOLD: %d executor stalls in "
                       "window — warm_up=%s",
                       ev["recent_stalls"], ev["warm_disable"])
         else:
             self.readiness.record(
                 "media_recovery", status="ok", critical=False,
-                detail=(f"{ev['recent_stalls']} stalls in window"
-                        + (", warm-up disabled"
-                           if ev["warm_disable"] else "")))
+                detail=(f"{ev['recent_stalls']} stalls in window; "
+                        f"{warm_det}"))
 
     def _media_executor_fatal(self, snapshot):
-        """Unrecoverable executor deadlock: record the stall, mark the
-        lifecycle journal with the real reason, then self-terminate so
-        systemd restarts a clean process (the black guard keeps the
-        surface dark). os._exit bypasses atexit — native teardown calls
-        may themselves wedge on the same lock."""
+        """Unrecoverable executor deadlock: best-effort bookkeeping,
+        then os._exit(70) so systemd restarts a clean process (the
+        black guard keeps the surface dark).
+
+        Termination ordering is INVERTED vs rc.2–rc.8: the executor
+        already armed an unconditional hard-cap os._exit BEFORE this
+        callback ran — so each bookkeeping step here is independently
+        logged (never silently swallowed) and can never prevent or
+        delay process termination. os._exit bypasses atexit — native
+        teardown may itself wedge on the same lock."""
         snap = snapshot or {}
         cmd = snap.get("command") or "unknown"
-        log.critical("media executor fatal ('%s') — supervised restart "
-                     "in 2s", cmd)
-        try:
-            self.readiness.record(
-                "media_engine", status="failed", critical=True,
-                detail=f"executor deadlocked in '{cmd}'")
-            media_recovery.record_stall(self.config.media_dir, cmd)
-            self.events.log("media_executor_fatal",
-                            f"executor deadlocked in '{cmd}' — "
-                            "runtime restarting",
-                            device_id=self.config.device_id,
-                            data={"command": cmd,
-                                  "backend": snap.get("backend")})
-            self.lifecycle.mark_exit(f"media_executor_stall:{cmd}")
-        except Exception:
-            pass
-        import os as _os, threading as _th
-        _th.Timer(2.0, _os._exit, args=(70,)).start()
+        log.critical("media executor fatal ('%s') — bookkeeping then "
+                     "os._exit(70); watchdog grace is the backstop",
+                     cmd)
+        for name, fn in (
+                ("readiness",
+                 lambda: self.readiness.record(
+                     "media_engine", status="failed", critical=True,
+                     detail=f"executor deadlocked in '{cmd}'")),
+                ("recovery_journal",
+                 lambda: media_recovery.record_stall(
+                     self.config.media_dir, cmd)),
+                ("event_log",
+                 lambda: self.events.log(
+                     "media_executor_fatal",
+                     f"executor deadlocked in '{cmd}' — "
+                     "runtime restarting",
+                     device_id=self.config.device_id,
+                     data={"command": cmd,
+                           "backend": snap.get("backend")})),
+                ("lifecycle",
+                 lambda: self.lifecycle.mark_exit(
+                     f"media_executor_stall:{cmd}"))):
+            try:
+                fn()
+            except Exception:
+                log.exception("fatal bookkeeping '%s' failed — "
+                              "termination unaffected", name)
+        os._exit(70)
 
     # -- init helpers (v0.9 readiness) -----------------------------------------
 

@@ -112,8 +112,15 @@ DEFAULTS = {
     # stalls inside recovery_window_s → recovery hold (no crash-loop).
     "media": {
         "executor_fatal_s": 25.0,
+        # hard cap: unconditional os._exit this long after a fatal
+        # stall is declared — recovery bookkeeping runs inside this
+        # window and can never prevent termination (rc.9 defect #003).
+        "executor_term_grace_s": 10.0,
         "recovery_window_s": 3600,
         "recovery_max": 3,
+        # speculative player warm-up — OFF: repeatedly wedged the
+        # executor in native teardown before first user playback.
+        "player_warmup": False,
     },
 }
 

@@ -838,8 +838,10 @@ class TestExecutorFatal:
 
     def test_stall_then_fatal_tiers(self):
         calls = {"stall": [], "fatal": []}
+        # fatal_grace_s=None — in-process tests must NOT arm the real
+        # os._exit timer (it would kill the pytest process).
         ex = _VlcExecutor(
-            stall_s=0.05, fatal_s=0.15,
+            stall_s=0.05, fatal_s=0.15, fatal_grace_s=None,
             on_stall=lambda c: calls["stall"].append(c),
             on_fatal=lambda c: calls["fatal"].append(c))
         ex.submit("warm_stop", self._block_forever)
@@ -854,7 +856,7 @@ class TestExecutorFatal:
 
     def test_healthy_ops_no_fatal(self):
         calls = []
-        ex = _VlcExecutor(stall_s=0.2, fatal_s=0.4,
+        ex = _VlcExecutor(stall_s=0.2, fatal_s=0.4, fatal_grace_s=None,
                           on_fatal=lambda c: calls.append(c))
         assert ex.submit("noop", lambda: None)
         ex.wait_idle(timeout=2)
@@ -897,6 +899,104 @@ class TestExecutorFatal:
         assert t.snapshot()["vout_mapped"] is False
         t.vout_mapped = True
         assert t.snapshot()["vout_mapped"] is True
+
+
+class TestWarmupGate:
+    """rc.9 defect #003 — speculative warm-up is off by default and
+    recovery history can force it off regardless of config."""
+
+    def test_warmup_off_by_default(self):
+        from runtime.config import DEFAULTS
+        assert DEFAULTS["media"]["player_warmup"] is False
+        assert DEFAULTS["media"]["executor_term_grace_s"] > 0
+
+    def test_warm_players_noop_when_recovery_disabled(self):
+        b = object.__new__(LibVlcBackend)
+        b._warm_disabled = True
+        submitted = []
+        b._exec = type("E", (), {
+            "submit": lambda s, n, f, *a, **k:
+                submitted.append(n)})()
+        LibVlcBackend.warm_players(b, "frame.png")
+        assert submitted == []
+
+
+class TestExecutorFatalTermination:
+    """rc.9 defect #003 — REAL subprocess termination: a wedged fatal
+    recovery path must never prevent process exit. os._exit is armed
+    at fatal declaration, BEFORE the callback runs."""
+
+    def _spawn_executor(self, tmp_path, mode, grace_s=1.0):
+        """Subprocess: executor + a permanently blocked 'native call'.
+        mode 'block' — the on_fatal callback itself wedges (the rc.9
+        defect); 'clean' — it returns promptly; 'none' — no callback.
+        """
+        import sys as _sys
+        marker = (tmp_path / "fatal.txt").as_posix()
+        repo = Path(__file__).resolve().parent.parent.as_posix()
+        cb = {
+            "block":
+                "def on_fatal(cmd):\n"
+                f"    open('{marker}','w').write(cmd)\n"
+                "    time.sleep(999)  # bookkeeping wedged — grace "
+                "must still kill\n",
+            "clean":
+                "def on_fatal(cmd):\n"
+                f"    open('{marker}','w').write(cmd)\n",
+            "none": "on_fatal = None\n",
+        }[mode]
+        script = (
+            "import sys,time\n"
+            f"sys.path.insert(0, '{repo}')\n"
+            "from runtime.media_engine import _VlcExecutor\n"
+            f"{cb}"
+            "ex=_VlcExecutor(stall_s=0.2,fatal_s=0.4,"
+            f"fatal_grace_s={grace_s},on_fatal=on_fatal)\n"
+            "ex.submit('hang', lambda: time.sleep(999))\n"
+            "time.sleep(60)\n")
+        return subprocess.Popen(
+            [_sys.executable, "-c", script],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), \
+            marker
+
+    def test_wedged_callback_still_terminates(self, tmp_path):
+        # THE rc.9 defect: fatal fired, the callback path blocked, and
+        # os._exit was never armed → process stayed alive forever.
+        # Now the hard-cap kill is armed BEFORE the callback — the
+        # process MUST exit 70 at the grace deadline regardless.
+        import sys
+        proc, marker = self._spawn_executor(tmp_path, "block",
+                                            grace_s=1.0)
+        rc = proc.wait(timeout=30)
+        assert rc == 70
+        assert Path(marker).read_text() == "hang"   # bookkeeping ran
+
+    def test_clean_callback_terminates(self, tmp_path):
+        proc, marker = self._spawn_executor(tmp_path, "clean",
+                                            grace_s=1.0)
+        rc = proc.wait(timeout=30)
+        assert rc == 70
+        assert Path(marker).read_text() == "hang"
+
+    def test_no_callback_terminates(self, tmp_path):
+        # fatal must terminate even with NO recovery callback wired —
+        # optional callbacks can never be load-bearing for exit.
+        proc, marker = self._spawn_executor(tmp_path, "none",
+                                            grace_s=1.0)
+        rc = proc.wait(timeout=30)
+        assert rc == 70
+        assert not Path(marker).exists()
+
+    def test_fatal_detected_within_deadline(self, tmp_path):
+        # detection+termination inside fatal_s + grace + margin
+        import sys
+        t0 = time.time()
+        proc, _m = self._spawn_executor(tmp_path, "none",
+                                        grace_s=0.5)
+        rc = proc.wait(timeout=30)
+        elapsed = time.time() - t0
+        assert rc == 70
+        assert elapsed < 10.0       # 0.4s fatal + 0.5s grace + slack
 
 
 class TestMediaRecoveryBook:

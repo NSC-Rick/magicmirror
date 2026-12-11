@@ -64,6 +64,18 @@ lifecycle:
 network:
   enabled: true            # connectivity observation (SHDE feed)
 
+# Media executor supervision + warm-up (v0.9.0-rc.9)
+media:
+  executor_fatal_s: 25        # native call blocked this long = fatal
+  executor_term_grace_s: 10   # bookkeeping window before os._exit —
+                              # hard cap; termination cannot be gated
+  # speculative boot warm-up — OFF: repeatedly wedged the executor in
+  # native teardown before first user playback; seamless transitions
+  # do not depend on it.
+  # player_warmup: false
+  # recovery_window_s: 3600   # stall-history window (circuit breaker)
+  # recovery_max: 3           # stalls in window → recovery hold
+
 # ESP32 coprocessor: simulated (default) | none
 esp32:
   transport: simulated

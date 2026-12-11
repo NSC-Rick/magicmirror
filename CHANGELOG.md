@@ -308,6 +308,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Isolation script: per-stream media files (`MM_MEDIA1..4`) so
     mixing is audibly distinguishable + the same silent aplay
     endpoint probe the runtime runs.
+- **Defect #003 — warm-up wedge + failed supervised recovery
+  (rc.9)**: two confirmed faults from the rc.8 boot trace.
+  - **Speculative warm-up OFF by default** (`media.player_warmup:
+    false`): the boot warm cycle's `warm_stop` →
+    `libvlc_media_player_stop` wedged permanently before any user
+    playback — it was the proven trigger, and it queued BEFORE the
+    recovery journal could disable it. Seamless transitions do not
+    depend on warm-up; explicit opt-in logs loudly; a prior warm_*
+    stall still forces it off via the recovery journal (now
+    evaluated BEFORE MediaEngine init).
+  - **Fatal recovery repaired**: the watchdog now arms an
+    UNCONDITIONAL `os._exit(70)` Timer (`executor_term_grace_s`,
+    default 10s) at fatal declaration — BEFORE the recovery callback
+    runs. rc.2–rc.8 scheduled exit AFTER bookkeeping, so a blocked
+    bookkeeping call (readiness/event lock, recovery journal,
+    lifecycle mark_exit) meant termination was never armed — the
+    process stayed alive and systemd never restarted it. Each
+    bookkeeping step is now independently logged (no silent
+    swallow), and `_media_executor_fatal` exits immediately after
+    bookkeeping completes; the watchdog grace is the hard backstop.
+    The 503 "supervised restart in progress" is now only possible
+    after the kill is actually armed.
+  - **Fault-injection coverage**: real subprocess tests — wedged
+    callback, clean callback, no callback — all must exit code 70;
+    fatal detection inside fatal_s+grace+margin.
 
 ### Added — Production Reports (Experience Designer)
 
