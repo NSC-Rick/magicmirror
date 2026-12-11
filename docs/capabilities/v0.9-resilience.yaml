@@ -310,10 +310,14 @@ audio_output_contract:
     shared via config.audio['resolved_output_device'] +
     ['output_resolution']"
   shared_endpoint: "output_share (default true) promotes the resolved
-    card spec to dmix:CARD=...,DEV=... — software mixing so
-    concurrent libVLC streams coexist instead of EBUSY on exclusive
-    hw access; stock ALSA dmix def, NO asound.conf; info['device']
-    keeps the raw hardware id"
+    card spec to dmix:CARD=...,DEV=...,RATE=<output_rate> — software
+    mixing so concurrent libVLC streams coexist instead of EBUSY on
+    exclusive hw access; stock ALSA dmix def, NO asound.conf;
+    output_rate (default 48000) pins the dmix slave clock — without
+    it the first stream fixes the rate and a mixed-rate second
+    stream drifts silent while reporting 'playing' (rc.9 defect
+    #005: 44.1k MP3 cue vs 48k video); info['device'] keeps the
+    raw hardware id"
   media_backend: "--aout=alsa + --alsa-audio-device=<endpoint> at
     vlc.Instance construction (the cvlc-proven path); per-media
     aout/alsa-audio-device options as second binding point; no
@@ -324,7 +328,9 @@ audio_output_contract:
       muted, volume, pcm_fds, playback_open}} + audio_tracks"
     pcm_truth: "playing with tracks but zero /dev/snd/pcmC*D*p fds =
       aout failed; two consecutive zero readings mark the slot —
-      next play rebuilds the player once (bounded)"
+      next play rebuilds the player once (bounded); AudioEngine
+      snapshot also reports pcm_fds so a silently-failed cue is
+      visible in health (drifted/silent streams still emit 'Ended')"
     health: "media_audio detail + pin-failure / 0-track /
       no-PCM-handle warnings"
     readiness: "audio_output component (ok/degraded), not config-parse"

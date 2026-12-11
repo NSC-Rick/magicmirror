@@ -20,6 +20,13 @@
 # Device defaults to the commissioned audio.output_device in
 # runtime/config.yaml. Wayland/XDG env auto-detected as in
 # display_commission.sh.
+#
+# RATE pinning (rc.10): bare 'dmix:CARD=…,DEV=0' lets the FIRST
+# client fix the slave rate; a different-rate second stream then
+# fails to negotiate and drifts silent while reporting 'playing'
+# (defect #005 rc.9 repro: 44.1k MP3 cue vs 48k video). Pin
+# RATE=48000 — 'dmix:CARD=Device_1,DEV=0,RATE=48000' — so every
+# client presents identical params and VLC resamples normally.
 
 set -u
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -148,6 +155,8 @@ if [ "$STREAMS" -gt 1 ] 2>/dev/null; then
     "${DEV:-<default>} =="
   echo "   dmix:CARD=… must hold a PCM fd on EVERY stream;"
   echo "   plughw:… exclusive access fails EBUSY on stream 2+."
+  echo "   use DIFFERENT files, ideally mixed rates (48k video +" \
+    "44.1k MP3) to prove RATE=48000 resampling."
   echo "   media: s1=$M1 s2=$M2"
   for i in $(seq 1 "$STREAMS"); do
     case $i in

@@ -737,7 +737,7 @@ class TestAudioProvider:
         # output_share defaults on → re-routed id is the shared
         # dmix endpoint, not the raw exclusive-access spec.
         assert rt.audio.backend._device == \
-            "dmix:CARD=Device,DEV=0"
+            "dmix:CARD=Device,DEV=0,RATE=48000"
 
     def test_simulated_backend(self, tmp_path):
         rt = _rt_audio(tmp_path, {**SNAP_OK, "simulated": True})
@@ -1220,11 +1220,13 @@ class TestAudioOutputResolution:
                             lambda s: (True, "opened"))
         res = audio_mod.resolve_output_device(
             {"output_device": "hw:3,0", "device_wait_s": 5})
-        assert res["resolved"] == "dmix:CARD=Device_1,DEV=0"
+        assert res["resolved"] == \
+            "dmix:CARD=Device_1,DEV=0,RATE=48000"
         assert res["info"]["device"] == "plughw:CARD=Device_1,DEV=0"
         assert res["info"]["endpoint"] == \
-            "dmix:CARD=Device_1,DEV=0"
+            "dmix:CARD=Device_1,DEV=0,RATE=48000"
         assert res["info"]["endpoint_probe"] == "opened"
+        assert res["info"]["rate"] == 48000
 
     def test_endpoint_probe_failure_falls_back(self, monkeypatch):
         # a dmix endpoint that cannot be opened must not silently
@@ -1253,13 +1255,17 @@ class TestAudioOutputResolution:
 
     def test_shared_endpoint_promotion(self):
         f = audio_mod.to_shared_endpoint
+        assert f("plughw:CARD=Device_1,DEV=0", rate=48000) == \
+            "dmix:CARD=Device_1,DEV=0,RATE=48000"
+        assert f("hw:CARD=Device_1,DEV=0", rate=44100) == \
+            "dmix:CARD=Device_1,DEV=0,RATE=44100"
         assert f("plughw:CARD=Device_1,DEV=0") == \
-            "dmix:CARD=Device_1,DEV=0"
-        assert f("hw:CARD=Device_1,DEV=0") == \
-            "dmix:CARD=Device_1,DEV=0"
-        # already-shared / abstract specs pass through
-        assert f("dmix:CARD=Device_1,DEV=0") == \
-            "dmix:CARD=Device_1,DEV=0"
+            "dmix:CARD=Device_1,DEV=0"          # no rate → unpinned
+        # already-shared specs: RATE pinned only when absent
+        assert f("dmix:CARD=Device_1,DEV=0", rate=48000) == \
+            "dmix:CARD=Device_1,DEV=0,RATE=48000"
+        assert f("dmix:CARD=Device_1,DEV=0,RATE=44100",
+                 rate=48000) == "dmix:CARD=Device_1,DEV=0,RATE=44100"
         assert f("default") == "default"
         assert f(None) is None
         assert f("pulse") == "pulse"

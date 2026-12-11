@@ -90,24 +90,30 @@ hardware**. Simulated paths are covered by `tests/test_audio.py`.
   name; `null` = system default). Restart runtime; `/audio/status`
   shows `backend: libvlc`.
 - `audio.output_share: true` (default) promotes the resolved spec to
-  the shared endpoint `dmix:CARD=…,DEV=…` — concurrent libVLC
-  streams mix in software; a raw `plughw:`/`hw:` device is EXCLUSIVE
-  and later streams fail `Device or resource busy`. Set `false` only
-  for a dedicated single-stream output. (ALSA caveat: `dmix` does
-  not resample — all streams must agree on the established slave
-  rate; and `snd_pcm_pause` is unsupported, which is benign —
-  libvlc pauses still hold video.)
+  the shared endpoint `dmix:CARD=…,DEV=…,RATE=<output_rate>` —
+  concurrent libVLC streams mix in software; a raw `plughw:`/`hw:`
+  device is EXCLUSIVE and later streams fail `Device or resource
+  busy`. Set `false` only for a dedicated single-stream output.
+- `audio.output_rate` (default `48000`) pins the dmix slave clock —
+  **required**: bare `dmix:` lets the first stream fix the rate and a
+  different-rate concurrent stream (e.g. a 44.1 kHz MP3 cue against
+  a 48 kHz video) fails to negotiate and drifts silent while still
+  reporting `playing`. RATE= makes every client present identical
+  params so VLC's own resampler handles mixed sources. (Caveat:
+  `snd_pcm_pause` is unsupported on dmix — benign; libvlc pauses
+  still hold video.)
 
 ### 2a. Shared-endpoint hardware validation (before runtime deploy)
 ```bash
 sudo systemctl stop magicmirror-runtime
 sudo -u rick env MM_STREAMS=2 \
-  MM_AUDIO_DEVICE='dmix:CARD=Device_1,DEV=0' \
-  MM_MEDIA1=<dialogue-clip.mp4> MM_MEDIA2=<ambience-clip.mp4> \
+  MM_AUDIO_DEVICE='dmix:CARD=Device_1,DEV=0,RATE=48000' \
+  MM_MEDIA1=<video-clip.mp4> MM_MEDIA2=<mp3-sfx-or-ambience.mp3> \
   MM_NO_VIDEO=1 \
   bash scripts/audio_isolation_test.sh <media-file> 10
 # expect: BOTH streams report pcm_fds=[...] and audible output;
-# different files prove distinguishable mixing.
+# different files prove distinguishable mixing — ideally mixed
+# sample rates (48k video + 44.1k MP3) to exercise RATE pinning.
 # With plughw:… the second stream fails 'Device or resource busy' —
 # that contrast proves dmix is doing the mixing.
 sudo systemctl start magicmirror-runtime

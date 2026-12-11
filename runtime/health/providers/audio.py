@@ -44,11 +44,15 @@ class AudioHealthProvider(DiagnosticProvider):
                 from ...hw_ids import resolve_playback
                 rid, _ = resolve_playback(res["spec"])
                 if rid:
-                    from ...audio_engine import to_shared_endpoint
+                    from ...audio_engine import (to_shared_endpoint,
+                                                 DEFAULT_SHARED_RATE)
                     share = (self.engine.config or {}).get(
                         "output_share", True) if getattr(
                             self.engine, "config", None) else True
-                    rid = to_shared_endpoint(rid) if share else rid
+                    rate = int((res.get("info") or {}).get("rate")
+                               or DEFAULT_SHARED_RATE)
+                    rid = to_shared_endpoint(rid, rate=rate) \
+                        if share else rid
             except Exception:
                 rid = None
             if rid != self._last_resolved:
@@ -123,6 +127,14 @@ class AudioHealthProvider(DiagnosticProvider):
 
         active = [i for i in snap.get("instances") or []
                   if i.get("state") == "playing"]
+        # Requirement: cue failures must be observable — 'playing'
+        # mixer instances with ZERO pcm fds means every aout failed
+        # (contention/rate drift). Aggregate count; masked when the
+        # media path also holds handles.
+        if active and snap.get("pcm_fds") == 0:
+            warnings.append(
+                f"{len(active)} audio instance(s) 'playing' but no "
+                "PCM playback handle — aout failed (contention?)")
 
         # Defect #005 — the media playback path is a SECOND libvlc
         # consumer that must pin the same device. Surface its selection

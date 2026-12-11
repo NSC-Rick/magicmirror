@@ -333,6 +333,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - **Fault-injection coverage**: real subprocess tests — wedged
     callback, clean callback, no callback — all must exit code 70;
     fatal detection inside fatal_s+grace+margin.
+- **Defect #005 — mixed-rate stream silent (rc.10)**: the rc.9
+  minimal repro — video + one `audio.play` MP3 cue → bells
+  inaudible AND all subsequent playback silent until restart —
+  was dmix slave-rate contention, NOT routing (`audio.play` does
+  reach AudioEngine → its own vlc.Instance; the libvlc log lines
+  that looked like MediaEngine don't distinguish instances).
+  Bare `dmix:` negotiates slave rate/format at FIRST open: the
+  48 kHz video aout establishes it; a concurrent 44.1 kHz MP3
+  can't match → VLC resamples into drift ("Playback too early:
+  down-sampling", "way too early: playing silence") → inaudible.
+  The dmix shm session persists while ANY client holds it, so
+  every later aout inherits contested state → silence until
+  restart. **`audio.output_rate` (default 48000) pins `RATE=` in
+  the endpoint spec** (`dmix:CARD=…,DEV=0,RATE=48000`) — every
+  client presents identical params and VLC's own resampler
+  handles mixed sources; still zero OS-level ALSA config. Honest
+  reporting added: AudioEngine snapshot now exposes `pcm_fds` and
+  the health card warns when instances are 'playing' with zero
+  PCM handles (a drifted stream still reports 'Ended').
 
 ### Added — Production Reports (Experience Designer)
 

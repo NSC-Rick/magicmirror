@@ -735,12 +735,31 @@ class AudioEngine:
                    inst=inst)
 
     # -------------------------------------------------------------- info
+    @staticmethod
+    def _pcm_playback_fds():
+        """Open PCM playback handles in this process — aggregate truth
+        that SOME aout acquired hardware; with zero handles while
+        instances report playing, every aout failed (rc.9 defect
+        #005: 'Ended' completion lies — the cue was silent)."""
+        import os
+        try:
+            return [os.readlink(f"/proc/self/fd/{f}")
+                    for f in os.listdir("/proc/self/fd")
+                    if os.path.exists(f"/proc/self/fd/{f}") and
+                    os.readlink(f"/proc/self/fd/{f}").startswith(
+                        "/dev/snd/pcmC") and
+                    os.readlink(f"/proc/self/fd/{f}").endswith("p")]
+        except OSError:
+            return None
+
     def snapshot(self):
+        fds = self._pcm_playback_fds()
         return {
             "backend": self.backend.name,
             "simulated": self.simulated,
             "available": self.backend.available(),
             "aout": getattr(self.backend, "_aout", "auto"),
+            "pcm_fds": None if fds is None else len(fds),
             "output_devices": self.backend.output_devices(),
             "master": dict(self.master),
             "ceiling": self.ceiling,
@@ -794,8 +813,13 @@ class AudioEngine:
 # shared software mixer.
 _MIXABLE_HEADS = ("hw", "plughw", "dmix", "sysdefault", "front")
 
+# Fixed slave rate for the shared dmix endpoint — every client must
+# present the SAME rate or the contested shm drifts clocks into
+# 'playing silence' (rc.9 defect #005). Config-overridable.
+DEFAULT_SHARED_RATE = 48000
 
-def to_shared_endpoint(spec):
+
+def to_shared_endpoint(spec, rate=None):
     """Promote a direct ALSA card spec to the shared software-mixing
     endpoint ``dmix:<params>``.
 
@@ -807,23 +831,34 @@ def to_shared_endpoint(spec):
     NO asound.conf, no OS-level changes. All clients of the same
     card/device share one IPC-keyed mixer.
 
-    NOTE: the obvious ``plug:dmix:CARD=…`` form does NOT parse — ALSA
-    treats the nested 'dmix:CARD' segment as an unknown parameter
-    (validated on the Pi: 'Unknown PCM'). The native ``dmix:``
-    endpoint opens correctly; VLC negotiates the slave format/rate
-    itself. Caveats: dmix does not resample — concurrent streams must
-    agree on the established slave rate (first client fixes it); and
-    ``snd_pcm_pause`` is unsupported on dmix — benign, libvlc-level
-    pauses still hold the decode pipeline (frame hold unaffected).
+    The slave RATE is pinned in the spec (``RATE=<rate>``, default
+    48000): bare ``dmix:`` negotiates params at FIRST open, so a
+    second stream at a different rate (a 44.1k MP3 cue into a 48k
+    video session) contested the shm — VLC resampled but the clock
+    drifted into 'playing silence', and every LATER aout inherited
+    the poisoned session until process restart (rc.9 defect #005).
+    A pinned rate makes every client negotiate identically — VLC
+    resamples internally (the 'down-sampling' log is that resampler).
+
+    Caveats (Pi-validated): the obvious ``plug:dmix:CARD=…`` form does
+    NOT parse ('Unknown PCM'); ``snd_pcm_pause`` is unsupported on
+    dmix — benign, libvlc-level pauses still hold the decode pipeline.
 
     Abstract specs (``default``, already-``dmix:``, non-card) pass
-    through unchanged.
+    through unchanged; a ``dmix:`` spec without RATE gets one pinned.
     """
-    if not spec or spec == "default" or spec.startswith("dmix:"):
+    if not spec or spec == "default":
         return spec
     head, sep, params = spec.partition(":")
-    if sep and head in _MIXABLE_HEADS and "CARD=" in params:
-        return f"dmix:{params}"
+    if not sep:
+        return spec
+    if head == "dmix":
+        if "RATE=" not in params and rate:
+            return f"{spec},RATE={rate}"
+        return spec
+    if head in _MIXABLE_HEADS and "CARD=" in params:
+        return (f"dmix:{params},RATE={rate}" if rate
+                else f"dmix:{params}")
     return spec
 
 
@@ -835,12 +870,15 @@ def _probe_endpoint(spec, timeout_s=6.0):
     Returns (ok, note)."""
     import shutil
     import subprocess
+    import re
     if not spec or shutil.which("aplay") is None:
         return True, "skipped"
+    m = re.search(r"RATE=(\d+)", spec)
+    rate = m.group(1) if m else "48000"
     try:
         r = subprocess.run(
             ["aplay", "-D", spec, "-t", "raw", "-f", "S16_LE",
-             "-r", "48000", "-c", "2", "-d", "1", "/dev/zero"],
+             "-r", rate, "-c", "2", "-d", "1", "/dev/zero"],
             capture_output=True, timeout=timeout_s)
         if r.returncode == 0:
             return True, "opened"
@@ -886,7 +924,9 @@ def resolve_output_device(acfg):
         info["device"] = rid
         endpoint = rid
         if acfg.get("output_share", True):
-            endpoint = to_shared_endpoint(rid)
+            rate = int(acfg.get("output_rate") or DEFAULT_SHARED_RATE)
+            info["rate"] = rate
+            endpoint = to_shared_endpoint(rid, rate=rate)
             if endpoint != rid:
                 info["endpoint"] = endpoint
                 ok, note = _probe_endpoint(endpoint)

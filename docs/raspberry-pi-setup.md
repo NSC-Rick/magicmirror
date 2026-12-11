@@ -220,7 +220,7 @@ Commission once; every layer persists and restores:
 | Compositor rotation/mode | `~/magicmirror-data/media/.display-os.json` | `scripts/display_commission.sh persist` + labwc autostart |
 | Media transforms (scale/crop/offsets) | `~/magicmirror-data/media/.display.json` | Runtime + Studio display page |
 | Mixer state + volumes | `~/magicmirror-data/media/.audio.json` | AudioEngine persist_cb |
-| Audio output device | config `audio.output_device` — stable `plughw:CARD=` id; `output_share: true` (default) resolves it to the shared `dmix:CARD=` endpoint so concurrent streams mix | Studio Audio Lab |
+| Audio output device | config `audio.output_device` — stable `plughw:CARD=` id; `output_share: true` (default) resolves it to the shared `dmix:CARD=…,RATE=<output_rate>` endpoint (default 48000) so concurrent mixed-rate streams mix | Studio Audio Lab |
 | Mic device + sensitivity | `~/magicmirror-data/media/.interaction.json` | Studio Interaction page |
 | Speech config + rules | `~/magicmirror-data/media/.speech.json` | Studio Speech page |
 | Armed experiences | `~/magicmirror-data/media/.experiences.json` | Deploy API — re-armed at boot, never auto-played |
@@ -337,6 +337,7 @@ at startup and regenerated automatically — no manual cleanup needed.
 | Audio silent after boot | audio health card `output_resolution` — `resolved: null` means the commissioned card never enumerated; `aplay -l` to confirm the USB speaker, pick its `plughw:CARD=` id |
 | Pinned but still silent | `bash scripts/audio_isolation_test.sh <file> 10` — bare libVLC playback with the production device/env; then check `audio_output.probe` in `/api/v1/status` for tracks/selected/mute/pcm_fds |
 | Audio dies when experience starts | `Device or resource busy` in the journal = exclusive `plughw:` access colliding with a second stream — `output_share: true` (default) routes via `dmix:` so streams mix; validate with `MM_STREAMS=2` on the isolation script |
+| One stream plays, another silent | `down-sampling` / `playing silence` in the journal = dmix slave rate contested by a mixed-rate stream — `audio.output_rate` (default 48000) pins `RATE=` in the endpoint so all clients agree; validate with `MM_STREAMS=2` + mixed-rate files |
 | Playback reports fine, no sound | `audio_output.probe.playback_open` in `/api/v1/status` — `false` with tracks>0 means the aout failed to open; `failures` counts occurrences |
 | Mic dead after boot | interaction health `last_error` "not enumerated" = USB enumeration lost; `arecord -l`; commission the `plughw:CARD=` id, never bare `hw:N` |
 | Wi-Fi down forever | `cat ~/magicmirror-data/media/netwatch.json` — watchdog state/escalations; `journalctl -u magicmirror-netwatch`; verify the profile still exists via `nmcli connection show` |
