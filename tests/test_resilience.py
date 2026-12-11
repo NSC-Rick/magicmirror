@@ -1168,7 +1168,41 @@ class TestMediaAudioPinning:
         p = self._FakePlayer(rc=0)
         LibVlcBackend._pin_audio_output(b, p)
         assert b._audio_apply["applied"] is True
-        assert p.calls == [(None, "plughw:CARD=Device_1,DEV=0")]
+        # explicit module name — a NULL module pre-play silently
+        # no-ops (rc.4 follow-up finding)
+        assert p.calls == [("alsa", "plughw:CARD=Device_1,DEV=0")]
+
+    def test_pin_live_flag(self):
+        b = self._bare_backend()
+        p = self._FakePlayer(rc=0)
+        LibVlcBackend._pin_audio_output(b, p, live=True)
+        assert b._audio_apply["applied"] is True
+
+    def test_media_options_carry_deterministic_pin(self):
+        b = self._bare_backend()
+        opts = LibVlcBackend._audio_media_options(b)
+        assert opts == ["aout=alsa",
+                        "alsa-audio-device=plughw:CARD=Device_1,DEV=0"]
+
+    def test_media_options_empty_without_device(self):
+        b = self._bare_backend(device=None)
+        assert LibVlcBackend._audio_media_options(b) == []
+
+    def test_live_probe_pins_and_reports(self):
+        b = self._bare_backend()
+        p = type("P", (), {
+            "audio_output_device_set": lambda s, m, d: 0,
+            "audio_get_track_count": lambda s: 1,
+            "audio_get_track": lambda s: 1,
+            "audio_get_mute": lambda s: 0,
+            "audio_get_volume": lambda s: 82})()
+        b._players[0] = p
+        LibVlcBackend._audio_live_probe(b, 0)
+        assert b._audio_apply["applied"] is True
+        pr = b._audio_apply["probe"]
+        assert pr["tracks"] == 1 and pr["selected"] == 1
+        assert pr["muted"] is False and pr["volume"] == 82
+        assert b._tracker.audio_tracks == 1
 
     def test_pin_failure_recorded_not_raised(self):
         b = self._bare_backend()

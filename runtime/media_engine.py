@@ -411,7 +411,10 @@ class LibVlcBackend(PlayerBackend):
             "error": None}
         tracker.audio_output = self._audio_apply  # shared — mutations
                                                   # reach the snapshot
-        args = ["--no-video-title-show", "--quiet"]
+        # --verbose=1 (not --quiet): warnings/errors — incl. ALSA aout
+        # init failures — must reach the journal; 'silent with no PCM
+        # handle' was invisible until we could see aout errors.
+        args = ["--no-video-title-show", "--verbose=1"]
         if force_alsa:
             args.append("--aout=alsa")
         if display_cfg.get("hide_cursor", True):
@@ -516,6 +519,7 @@ class LibVlcBackend(PlayerBackend):
             return p
         p = self._inst.media_player_new()
         p.audio_set_volume(self.volume)
+        self._select_audio_output(p)
         self._pin_audio_output(p)
         self._players[idx] = p
         if idx == self._active:
@@ -524,23 +528,38 @@ class LibVlcBackend(PlayerBackend):
         log.info("libvlc media_player created (slot %d)", idx)
         return p
 
-    def _pin_audio_output(self, p):
-        """Pin the commissioned output on a fresh player — the SAME
-        device the mixer resolved. 'default'/unset follows session
-        routing; a concrete ALSA id requires the alsa aout or the pin
-        is silently ignored (defect #005)."""
+    def _select_audio_output(self, p):
+        """Select the audio OUTPUT MODULE on a fresh player — must run
+        pre-play so the aout created at play() is ALSA, not the PipeWire
+        session default (defect #005)."""
+        if self._aout != "alsa":
+            return
+        try:
+            p.audio_output_set("alsa")
+        except Exception as e:
+            self._audio_apply["error"] = f"aout select: {e}"
+            log.warning("media audio: cannot select alsa aout: %s", e)
+
+    def _pin_audio_output(self, p, live=False):
+        """Pin the commissioned output — the SAME device the mixer
+        resolved. The module is named EXPLICITLY: a NULL module before
+        playback targets no live aout and silently no-ops (rc.4
+        follow-up). Called at creation (pre-play) and re-applied right
+        after play() — the device set only reliably binds a LIVE aout
+        on libvlc 3.0."""
         dev = self._audio_device
         if not dev or dev == "default":
             return
         try:
-            rc = p.audio_output_device_set(None, dev)
+            rc = p.audio_output_device_set("alsa", dev)
             ok = rc in (0, None)
             self._audio_apply.update(
                 {"applied": bool(ok),
                  "error": None if ok else f"rc={rc}"})
             if ok:
-                log.info("media audio: output pinned to %r (aout=%s)",
-                         dev, self._aout)
+                log.info("media audio: output pinned to %r (aout=%s%s)",
+                         dev, self._aout,
+                         ", live" if live else "")
             else:
                 log.warning("media audio: pinning %r returned %s",
                             dev, rc)
@@ -549,6 +568,15 @@ class LibVlcBackend(PlayerBackend):
                                       "error": str(e)})
             log.warning("media audio: cannot pin output %r: %s",
                         dev, e)
+
+    def _audio_media_options(self):
+        """Per-media options — the DETERMINISTIC pin: the aout is
+        created with these present, so the device binds at aout init
+        rather than via a post-hoc switch that can no-op."""
+        dev = self._audio_device
+        if not dev or dev == "default":
+            return []
+        return ["aout=alsa", f"alsa-audio-device={dev}"]
 
     def _repin_audio_outputs(self):
         """Hot-plug recovery: the commissioned device re-enumerated —
@@ -559,21 +587,58 @@ class LibVlcBackend(PlayerBackend):
                 self._pin_audio_output(p)
         self._exec.submit("audio_repin", _do)
 
-    def _probe_audio_tracks(self, idx):
-        """Executor-side audio truth for the playing clip — the real
-        track count, reported on the tracker so 'silent' is
-        distinguishable from 'no audio stream in the file'."""
+    def _audio_live_probe(self, idx):
+        """Executor-side, on 'playing': aout just initialized — re-pin
+        on the LIVE output then record track/mute/volume truth."""
         p = self._players.get(idx)
         if p is None:
             return
+        self._pin_audio_output(p, live=True)
+        self._probe_audio_tracks(idx)
+
+    def _probe_audio_tracks(self, idx):
+        """Executor-side audio truth for the playing clip — real track
+        count, selected track, mute and volume. 'Device pinned' is not
+        proof of audible output; this records the next best thing."""
+        p = self._players.get(idx)
+        if p is None:
+            return
+        det = {"device": self._audio_device, "aout": self._aout}
         try:
             n = p.audio_get_track_count()
             self._tracker.audio_tracks = n
-            if n <= 0:
-                log.warning("media audio: clip reports %d audio "
-                            "track(s)", n)
+            det["tracks"] = n
         except Exception:
             self._tracker.audio_tracks = None
+            n = None
+        try:
+            det["selected"] = p.audio_get_track()
+        except Exception:
+            det["selected"] = None
+        try:
+            det["muted"] = bool(p.audio_get_mute())
+        except Exception:
+            det["muted"] = None
+        try:
+            det["volume"] = p.audio_get_volume()
+        except Exception:
+            det["volume"] = None
+        self._audio_apply["probe"] = det
+        if n is not None and n <= 0:
+            log.warning("media audio: clip reports %d audio track(s)",
+                        n)
+        elif det.get("selected") == -1:
+            log.warning("media audio: track selection DISABLED "
+                        "(selected=-1)")
+        elif det.get("muted"):
+            log.warning("media audio: player is MUTED")
+        else:
+            log.info(
+                "media audio: tracks=%s selected=%s muted=%s "
+                "vol=%s dev=%r aout=%s",
+                det.get("tracks"), det.get("selected"),
+                det.get("muted"), det.get("volume"),
+                self._audio_device, self._aout)
 
     # -- libvlc event wiring -------------------------------------------------
 
@@ -658,6 +723,11 @@ class LibVlcBackend(PlayerBackend):
             if name == "playing":
                 t.status = C.PB_ACTIVE
                 self._schedule_geometry()
+                # aout just initialized — re-pin on the LIVE output
+                # and probe tracks/mute (the honest audio truth).
+                self._exec.submit(
+                    "audio_pin+probe",
+                    lambda _i=idx: self._audio_live_probe(_i))
             elif name == "vout":
                 t.vout_mapped = True   # first frame actually mapped —
                                        # the on-screen truth bit
@@ -666,7 +736,7 @@ class LibVlcBackend(PlayerBackend):
                 # 'silent' is distinguishable from 'no audio stream'
                 self._exec.submit(
                     "audio_probe",
-                    lambda _i=idx: self._probe_audio_tracks(_i))
+                    lambda _i=idx: self._audio_live_probe(_i))
             elif name in ("paused", "stopped", "ended") and \
                     t.status in (C.PB_RECEIVED, C.PB_VALIDATED,
                                  C.PB_STARTING):
@@ -1226,8 +1296,15 @@ class LibVlcBackend(PlayerBackend):
         media = self._inst.media_new(spec["path"])
         for opt in spec["options"]:
             media.add_option(opt)
+        # deterministic pin — device binds when the aout is created
+        for opt in self._audio_media_options():
+            media.add_option(opt)
         p.set_media(media)
         p.play()
+        # live-aout pin — device selection only reliably binds once the
+        # aout exists (libvlc 3.0): pre-play calls with a NULL module
+        # can silently no-op.
+        self._pin_audio_output(p, live=True)
         if self._display_cfg.get("fullscreen", True):
             try:
                 p.set_fullscreen(True)

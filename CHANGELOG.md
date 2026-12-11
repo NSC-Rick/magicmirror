@@ -220,6 +220,32 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `runtime_alive` reports real Runtime liveness, and suspension is
   an explicit `suspended` state.
 
+### Fixed — Physical Commissioning Defects (release candidate 5)
+
+- **Defect #005 follow-up — pin reported success, still no PCM**:
+  `audio_output_device_set` was called with a NULL module **before**
+  `play()` — libvlc 3.0 can silently no-op there because no aout
+  exists yet. Successful pinning was not reaching the live output.
+  - Device selection is now applied at **three** lifecycle points:
+    per-player module select `audio_output_set("alsa")` + explicit-
+    module `audio_output_device_set("alsa", dev)` at creation;
+    deterministic per-media options `aout=alsa` +
+    `alsa-audio-device=<dev>` (binds at aout init); and a live-aout
+    re-pin after `play()` and on the `playing`/`vout` events.
+  - `--quiet` was suppressing the exact warnings needed ("cannot
+    open ALSA device") — instance now runs `--verbose=1`
+    (errors+warnings to the journal).
+  - `_audio_live_probe` records the real chain: track count,
+    selected track, mute, volume — a `-1` selection, mute or 0
+    tracks now produce explicit warnings, so "device pinned" is no
+    longer treated as proof of audible output.
+  - **Isolation harness** `scripts/audio_isolation_test.sh`: bare
+    libVLC playback with the production venv, device, session env
+    and user — no AudioEngine/Director/warm-up/executor. Prints
+    libvlc's device list, every selection step's rc, and post-play
+    track/mute/volume truth. Distinguishes an underlying
+    libVLC/ALSA fault from an application lifecycle defect.
+
 ### Added — Production Reports (Experience Designer)
 
 - **Printable reports** from any draft or published definition —

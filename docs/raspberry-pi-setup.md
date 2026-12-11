@@ -333,6 +333,7 @@ at startup and regenerated automatically — no manual cleanup needed.
 | Partial uploads playable | can't happen — uploads are checksummed + atomically renamed |
 | Orientation back to landscape after boot | `bash scripts/display_commission.sh status` — commissioned vs actual; re-run `persist --rotation 90`; check `~/.config/labwc/autostart` has the `# magicmirror-display` line |
 | Audio silent after boot | audio health card `output_resolution` — `resolved: null` means the commissioned card never enumerated; `aplay -l` to confirm the USB speaker, pick its `plughw:CARD=` id |
+| Pinned but still silent | `bash scripts/audio_isolation_test.sh <file> 10` — bare libVLC playback with the production device/env; then check `audio_output.probe` in `/api/v1/status` for tracks/selected/mute |
 | Mic dead after boot | interaction health `last_error` "not enumerated" = USB enumeration lost; `arecord -l`; commission the `plughw:CARD=` id, never bare `hw:N` |
 | Wi-Fi down forever | `cat ~/magicmirror-data/media/netwatch.json` — watchdog state/escalations; `journalctl -u magicmirror-netwatch`; verify the profile still exists via `nmcli connection show` |
 | Desktop flashed at boot | `journalctl -u magicmirror-black` — the guard polls unit state + heartbeat; a gap means the runtime unit failed early, check StartLimitBurst |
