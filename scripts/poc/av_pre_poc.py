@@ -20,7 +20,7 @@ one aplay stream, everything else is a source.
 Usage:
   av_pre_poc.py --video santa.mp4 --sfx bells.mp3 [--cycles 1]
 """
-import argparse, os, subprocess, sys, threading, time
+import argparse, math, os, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mixer_poc as M
@@ -39,6 +39,21 @@ def audio_start_offset(path):
         return max(0.0, float(v)) if v and v != "N/A" else 0.0
     except Exception:
         return 0.0
+
+
+def audio_duration_frames(path):
+    """Expected delivered PCM frames (duration*50) for accounting."""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=duration",
+             "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=5)
+        v = r.stdout.strip().split("\n")[0]
+        dur = float(v) if v and v != "N/A" else 0.0
+        return int(dur * 50) if dur else None
+    except Exception:
+        return None
 
 
 def pcm_holders():
@@ -100,7 +115,7 @@ class PredecodedSource(M.Source):
 
 class AVPreHarness:
     def __init__(self, vlc_mod, master, device,
-                 no_video=False):
+                 av_sync_ms=0, no_video=False):
         self.vlc = vlc_mod
         args = ["--no-video-title-show", "--quiet", "--no-audio"]
         if no_video:
@@ -110,20 +125,29 @@ class AVPreHarness:
         self.inst = vlc_mod.Instance(*args)
         self.player = self.inst.media_player_new()
         self.mx = M.Mixer("alsa", device, master=master)
+        self.av_sync_ms = av_sync_ms      # >0: delay VIDEO vs audio
         self.arm_offset_ms = 0.0
 
     def play_clip(self, path, vol=1.0, arm_timeout=3.0):
-        """Predecode audio + start video; arm the source the instant
-        the player reports Playing. Returns the source id."""
+        """Predecode audio + start video; co-start with configurable
+        AV compensation:
+          av_sync_ms > 0 → video PAUSED that long after Playing so
+            audio (already flowing) catches up — for video-ahead.
+          av_sync_ms < 0 → audio armed BEFORE the Playing
+            confirmation (early-arm) — for audio-ahead.
+        25 ms increments recommended by the commissioning spec."""
         off = audio_start_offset(path)
         s = PredecodedSource(path, "character_media", vol,
                              start_offset_s=off)
+        s.expected = audio_duration_frames(path)
         self.mx.sources[s.id] = s
         s.start()                        # decoder prebuffers now
         media = self.inst.media_new(path)
         self.player.set_media(media)
         t0 = time.monotonic()
         self.player.play()
+        if self.av_sync_ms < 0:          # early-arm: audio first
+            s.arm()
         # co-start: arm when vout/clock are live
         deadline = t0 + arm_timeout
         state = None
@@ -132,12 +156,23 @@ class AVPreHarness:
             if state == self.vlc.State.Playing:
                 break
             time.sleep(0.01)
-        s.arm()
+        if not s.armed:
+            s.arm()
         self.arm_offset_ms = (time.monotonic() - t0) * 1e3
+        if self.av_sync_ms > 0:
+            # hold the video briefly — audio keeps flowing,
+            # compensating pipeline latency without dropping samples
+            try:
+                self.player.set_pause(True)
+                time.sleep(self.av_sync_ms / 1000.0)
+                self.player.set_pause(False)
+            except Exception as e:
+                M.note(f"av-sync pause failed: {e}")
         print(f"  src#{s.id} START character_media "
               f"{os.path.basename(path)} (predecoded) "
               f"armed after {self.arm_offset_ms:.0f}ms "
-              f"state={state}", flush=True)
+              f"sync={self.av_sync_ms:+d}ms "
+              f"expect={s.expected}f state={state}", flush=True)
         return s.id
 
     def monitor(self, dur_s):
@@ -172,17 +207,17 @@ class AVPreHarness:
             M.note(f"teardown: {e}")
 
 
-def scenario(h, video, sfx, cycles):
+def scenario(h, video, sfx, cycles, video_vol, sfx_vol):
     for c in range(cycles):
         print(f"\n=== pre cycle {c + 1}/{cycles} ===", flush=True)
-        sid = h.play_clip(video)
+        sid = h.play_clip(video, vol=video_vol)
         h.active = h.mx.sources[sid]
         threading.Thread(target=h.monitor, args=(15,), daemon=True
                          ).start()
         time.sleep(1.5)
-        b = h.mx.play(sfx, "sfx", 0.65)
+        b = h.mx.play(sfx, "sfx", sfx_vol)
         time.sleep(1.0)
-        h.mx.set_vol(b, 0.90)
+        h.mx.set_vol(b, min(2.0, sfx_vol * 1.5))  # gain adjust demo
         time.sleep(0.8)
         h.mx.duck("sfx", 0.80, hold_s=1.2)
         time.sleep(1.5)
@@ -190,7 +225,7 @@ def scenario(h, video, sfx, cycles):
             h.mx.stop(b)
             M.wait_end(h.mx, b, 2)
         M.wait_end(h.mx, sid, 60)
-        h.stop = h.player.stop()
+        h.player.stop()
         time.sleep(0.5)
     h.mx.finish()
 
@@ -260,6 +295,14 @@ def main():
                     default="plughw:CARD=Device_1,DEV=0")
     ap.add_argument("--cycles", type=int, default=1)
     ap.add_argument("--master", type=float, default=0.4)
+    ap.add_argument("--video-vol", type=float, default=1.0,
+                    help="character_media source gain")
+    ap.add_argument("--sfx-vol", type=float, default=1.0,
+                    help="sfx source gain")
+    ap.add_argument("--av-sync-ms", type=int, default=0,
+                    help="+N delays video after Playing (video-ahead "
+                         "compensation), -N arms audio before Playing; "
+                         "25ms increments")
     ap.add_argument("--max-s", type=float, default=180)
     ap.add_argument("--preselftest", action="store_true")
     ap.add_argument("--smoketest", action="store_true",
@@ -277,7 +320,8 @@ def main():
         print("aplay required"); sys.exit(2)
 
     import vlc
-    h = AVPreHarness(vlc, a.master, a.device)
+    h = AVPreHarness(vlc, a.master, a.device,
+                     av_sync_ms=a.av_sync_ms)
     if a.smoketest:
         import traceback
         fails = []
@@ -353,7 +397,8 @@ def main():
     signal.signal(signal.SIGTERM, bye)
 
     scn = threading.Thread(target=scenario,
-                           args=(h, a.video, a.sfx, a.cycles),
+                           args=(h, a.video, a.sfx, a.cycles,
+                                 a.video_vol, a.sfx_vol),
                            daemon=True)
     scn.start()
     h.mx.run(a.max_s)
@@ -376,10 +421,15 @@ def main():
     print(f"limiter      : {M.stats['limiter_events']} frames")
     print(f"errors       : {M.stats['errors'] or 'none'}")
     for s in pre:
+        exp = getattr(s, "expected", None)
+        pct = (100.0 * s.frames / exp) if exp else 0.0
         print(f"  pre src#{s.id}: state={s.state} "
-              f"frames={s.frames} nz={s.nz} fills={s.fills} "
+              f"frames={s.frames}/{exp or '?'} ({pct:.0f}%) "
+              f"nz={s.nz} fills={s.fills} "
               f"undr={s.underruns} peak_out={s.peak_out} "
               f"offset={s.start_offset_s:.3f}s")
+    print(f"output level : peak={M.stats['out_peak']} "
+          f"({20 * math.log10(max(1, M.stats['out_peak']) / 32767.0):+.1f} dBFS)")
     print(f"pcm_holders at exit: {sorted(holders)}")
     ok = (M.stats["output_opens"] == 1 and not M.stats["errors"]
           and und == 0

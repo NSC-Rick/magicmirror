@@ -43,6 +43,8 @@ detect_env() {
 detect_env || echo "WARN: no display session env found"
 
 export MM_AUDIO_DEVICE="$DEV"
+export PYTHONUNBUFFERED=1           # smoketest died on buffered output
+export PYTHONFAULTHANDLER=1         # native crash → traceback
 
 echo "== PoC B2 — predecoded synchronized playback =="
 echo "   python: $PY ($("$PY" -V 2>&1))"
@@ -70,22 +72,30 @@ except Exception as e:
 PY
 [ "$prefail" -ne 0 ] && { echo "preflight failed"; exit 1; }
 
-"$PY" "$REPO/scripts/poc/mixer_poc.py" --selftest || {
-  echo "mixer selftest FAILED"; exit 1; }
-"$PY" "$REPO/scripts/poc/av_pre_poc.py" --preselftest || {
-  echo "preselftest FAILED"; exit 1; }
+"$PY" -X faulthandler "$REPO/scripts/poc/mixer_poc.py" \
+  --selftest || { echo "mixer selftest FAILED"; exit 1; }
+"$PY" -X faulthandler "$REPO/scripts/poc/av_pre_poc.py" \
+  --preselftest || { echo "preselftest FAILED"; exit 1; }
 echo "   predecode smoketest (real ffmpeg + vlc --no-audio):"
+_t0=$SECONDS
 timeout -s TERM -k 10 30 \
-  "$PY" "$REPO/scripts/poc/av_pre_poc.py" --smoketest \
-  --video "$VIDEO" --sfx "$SFX" || {
-  echo "smoketest FAILED"; exit 1; }
+  "$PY" -X faulthandler "$REPO/scripts/poc/av_pre_poc.py" \
+  --smoketest --video "$VIDEO" --sfx "$SFX"
+rc=$?
+echo "   smoketest rc=$rc elapsed=$((SECONDS - _t0))s"
+[ "$rc" -ne 0 ] && { echo "smoketest FAILED"; exit "$rc"; }
 
 echo; echo "----- audiovisual run -----"
+_t0=$SECONDS
 timeout -s TERM -k 10 "$MAX_S" \
-  "$PY" "$REPO/scripts/poc/av_pre_poc.py" \
+  "$PY" -X faulthandler "$REPO/scripts/poc/av_pre_poc.py" \
   --video "$VIDEO" --sfx "$SFX" --device "$DEV" \
-  --cycles "$CYCLES" --master "$MASTER" --max-s "$MAX_S"
+  --cycles "$CYCLES" --master "$MASTER" --max-s "$MAX_S" \
+  --video-vol "${MM_VIDEO_VOL:-1.0}" \
+  --sfx-vol "${MM_SFX_VOL:-1.0}" \
+  --av-sync-ms "${MM_AV_SYNC_MS:-0}"
 rc=$?
+echo "   av run rc=$rc elapsed=$((SECONDS - _t0))s"
 [ "$rc" -eq 124 ] && echo "hit external timeout ($MAX_S s)"
 echo "== PoC B2 complete (rc=$rc) =="
 exit "$rc"

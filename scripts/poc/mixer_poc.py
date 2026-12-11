@@ -184,6 +184,19 @@ class Source:
              "-ar", str(RATE), "-ac", str(CH), "-"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p = self.proc
+        # stderr MUST be drained continuously — an undrained pipe
+        # fills at ~64KB and blocks ffmpeg on write → decoder stalls
+        # forever (physical finding: source stuck 'playing' with
+        # accumulating underruns). Keep a bounded tail for errors.
+        self._err_tail = bytearray()
+        def _drain_err():
+            try:
+                for line in iter(p.stderr.readline, b""):
+                    self._err_tail += line
+                    del self._err_tail[:-8192]
+            except Exception:
+                pass
+        threading.Thread(target=_drain_err, daemon=True).start()
         try:
             while True:
                 if self.done.is_set():
@@ -194,7 +207,8 @@ class Source:
                 yield d
             rc = p.wait(timeout=5)
             if rc != 0:
-                err = p.stderr.read().decode("utf8", "replace")[:200]
+                err = bytes(self._err_tail).decode(
+                    "utf8", "replace")[:200]
                 raise RuntimeError(f"ffmpeg rc={rc}: {err}")
         finally:
             self.proc = None
