@@ -2092,6 +2092,13 @@ def _wait(pred, timeout=5.0, tick=0.05):
     return False
 
 
+def _played_for(backend, seconds):
+    """Honest elapsed-time simulation: backdate the live item's 'playing'
+    stamp so injected position events respect the position-ownership
+    bound (a real position can never exceed start + elapsed + slack)."""
+    backend._item_played_at = time.monotonic() - seconds
+
+
 def test_live_advance_does_not_orphan_or_kill_attach(
         monkeypatch, tmp_path):
     """B plays after A inside the one vout: NextItemSet must not demote
@@ -2193,6 +2200,7 @@ def test_superseded_end_hold_cannot_kill_next_item(
     assert _wait(lambda: eng._av.armed)
     # first pair = carryover (dropped); second lands A at 7700/8000 —
     # inside the end-hold window → the hold gets queued on the executor.
+    _played_for(eng.backend, 8.0)      # A has honestly played 8s
     mp.fire(6, 8000); mp.fire(7, 7700)
     mp.fire(6, 8000); mp.fire(7, 7700)
     assert _wait(lambda: eng.backend._holding)
@@ -2227,6 +2235,7 @@ def test_queued_synth_ended_dies_with_its_generation(
     eng.backend._exec.wait_idle()
     mp.fire(1)
     assert _wait(lambda: eng._av.armed)
+    _played_for(eng.backend, 8.0)      # A has honestly played 8s
     mp.fire(6, 8000); mp.fire(7, 7700)
     mp.fire(6, 8000); mp.fire(7, 7700)
     assert _wait(lambda: eng.backend._holding)
@@ -2325,6 +2334,7 @@ def test_probed_duration_hint_seeds_hold_without_length_event(
                                              # no 'length' event needed
     mp.fire(1)
     assert _wait(lambda: eng._av.armed)
+    _played_for(eng.backend, 8.0)      # A has honestly played 8s
     mp.fire(7, 400)      # first TimeChanged — carryover, dropped
     mp.fire(7, 7700)     # real position inside the hold window
     assert _wait(lambda: eng.backend._holding), \
@@ -2365,6 +2375,7 @@ def test_internal_play_end_never_blacks_surface(
     eng.backend._exec.wait_idle()
     mp.fire(1)
     assert _wait(lambda: eng._av.armed)
+    _played_for(eng.backend, 8.0)      # A has honestly played 8s
     mp.fire(6, 8000); mp.fire(7, 400)
     mp.fire(6, 8000); mp.fire(7, 7700)
     assert _wait(lambda: eng.backend._holding)
@@ -2446,6 +2457,7 @@ def test_scene_transition_keeps_held_frame_until_next_maps(
     mp.fire(1)
     assert _wait(lambda: eng._av.armed)
     # A reaches its end-hold and completes — frame stays.
+    _played_for(eng.backend, 8.0)      # A has honestly played 8s
     mp.fire(6, 8000); mp.fire(7, 400)
     mp.fire(6, 8000); mp.fire(7, 7700)
     assert _wait(lambda: eng.backend._holding)
@@ -2471,4 +2483,81 @@ def test_scene_transition_keeps_held_frame_until_next_maps(
     assert row.nz > 0
     assert not calls                       # never black between scenes
     assert not eng.backend._mlp.stopped    # one vout — never torn down
+    aeng.shutdown()
+
+
+def test_outgoing_positions_cannot_hold_next_item(
+        monkeypatch, tmp_path):
+    """The Scene-2 kill on 176ea5b: A holds + completes; B plays
+    (director-owned). libvlc then emits MULTIPLE stale TimeChanged
+    events carrying A's held tail position (~7491ms of A's ~7920ms
+    clip) AFTER B's 'playing'. B is ~250ms in — 7491 is physically
+    impossible for it — so every stale position is dropped by the
+    ownership bound and _maybe_hold never arms on B. The first-'time'
+    carryover drop only ever consumed ONE event; the impossibility
+    bound owns the rest — no event-count guessing."""
+    from runtime import audio_mixer as M
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    eng.backend._display_cfg["seamless_transitions"] = True
+    calls = []
+    monkeypatch.setattr(eng, "black", lambda *a, **k: calls.append(1))
+    monkeypatch.setattr(M, "cached_media_duration_ms", lambda p: 7920)
+    pa = _gate_b1_wav(tmp_path / "a.wav", dur_s=8.0)
+    pb = _gate_b1_wav(tmp_path / "b.wav", dur_s=1.5)
+    mp = eng.backend._inst.player.em
+    eng.play(pa, media_type="video", end_black=False)
+    eng.backend._exec.wait_idle()
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    # A honestly plays to its tail — hold + completion are legitimate.
+    _played_for(eng.backend, 8.0)
+    mp.fire(7, 100)       # first 'time' — the carryover drop
+    mp.fire(7, 7491)      # A's real tail position → legit end-hold
+    assert _wait(lambda: eng.backend._holding)
+    assert _wait(lambda: eng.tracker.status == "completed")
+    # Director issues B — held-follow early-arm + in-vout advance.
+    eng.play(pb, media_type="video", end_black=False)
+    eng.backend._exec.wait_idle()
+    mp.fire(1)                            # B's 'playing' — clock resets
+    assert _wait(lambda: eng._av.armed)
+    b_src = eng._av.src
+    # Outgoing-item clock residue: A's tail position keeps arriving
+    # after B's 'playing' — the single first-'time' drop cannot cover
+    # repeated residue; the impossibility bound drops every one.
+    mp.fire(7, 7491); mp.fire(7, 7491); mp.fire(7, 7500)
+    time.sleep(0.4)
+    assert not eng.backend._holding, \
+        "outgoing-item position residue armed an end-hold on B"
+    assert eng.backend._mp.paused in (None, 0), \
+        "stale residue paused B's player"
+    assert eng.tracker.status == "active"
+    assert eng.tracker.position_ms is None    # residue never landed
+    assert eng._av.src is b_src               # attach survived
+    # B's real positions land and drive the lifecycle normally.
+    mp.fire(7, 30); mp.fire(7, 250)
+    assert eng.tracker.position_ms == 250
+    assert not calls
+    aeng.shutdown()
+
+
+def test_position_bound_respects_item_start_offset(
+        monkeypatch, tmp_path):
+    """start_ms plumbs into the ownership bound: an item seeked to
+    5s legitimately reports positions near 5000+elapsed — the bound
+    must not reject them as stale."""
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    eng.backend._display_cfg["seamless_transitions"] = True
+    pa = _gate_b1_wav(tmp_path / "a.wav", dur_s=8.0)
+    mp = eng.backend._inst.player.em
+    eng.backend.play(pa, media_type="video", start_ms=5000)
+    eng.backend._exec.wait_idle()
+    assert eng.backend._item_start_ms == 5000
+    mp.fire(1)            # 'playing' — starts the elapsed clock
+    mp.fire(7, 4990)      # first 'time' — carryover drop
+    mp.fire(7, 5100)      # pos ≈ start + 100ms elapsed — legit
+    assert eng.tracker.position_ms == 5100
+    # But a residue beyond start + elapsed + slack still drops.
+    mp.fire(7, 9000)
+    time.sleep(0.2)
+    assert eng.tracker.position_ms == 5100
     aeng.shutdown()

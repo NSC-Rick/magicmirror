@@ -529,7 +529,12 @@ class LibVlcBackend(PlayerBackend):
         self._play_serial = 0
         self._last_drain = 0.0          # event-drain progress heartbeat
         self._item_played_at = 0.0      # 'playing' timestamp — the
-                                        # 'ended' impossibility check
+                                        # 'ended'/position impossibility
+                                        # checks' elapsed anchor
+        self._item_start_ms = 0         # live item's seek offset — the
+                                        # position bound's base
+        self._list_starts = []          # per-item start_ms, indexed by
+                                        # _item_pos
         self._seen_item_events = set()  # first 'time' after each item
                                      # change is libvlc position
                                      # carryover from the OUTGOING
@@ -705,6 +710,10 @@ class LibVlcBackend(PlayerBackend):
             self._tracker.position_ms = None
             self._tracker.duration_ms = None
             self._item_played_at = 0.0
+            ls = getattr(self, "_list_starts", None) or []
+            self._item_start_ms = (ls[self._item_pos]
+                                   if 0 <= self._item_pos < len(ls)
+                                   else 0)
             h = getattr(self, "_dur_hint", None)
             if h and h[0] == self._item_pos and h[1]:
                 self._dur_hint_ms = h[1]
@@ -817,6 +826,7 @@ class LibVlcBackend(PlayerBackend):
                 if dur is not None:
                     t.duration_ms = dur
             elif name == "time":
+                pos = int(value)
                 if name not in seen:
                     # libvlc's first TimeChanged for a new item reports
                     # the OLD item's position — a stale write here made
@@ -826,7 +836,27 @@ class LibVlcBackend(PlayerBackend):
                     log.debug("dropping first %s post-change "
                               "(value=%s)", name, value)
                     return
-                t.position_ms = int(value)
+                played = getattr(self, "_item_played_at", 0.0)
+                if not played:
+                    # A position with no 'playing' for THIS item — the
+                    # clock is still reporting the outgoing item.
+                    log.debug("dropping pre-playing position %sms",
+                              pos)
+                    return
+                base = getattr(self, "_item_start_ms", 0) or 0
+                elapsed = (time.monotonic() - played) * 1000.0
+                if pos - base > elapsed + C.POSITION_EVENT_SLACK_MS:
+                    # The live item cannot have reached `pos` in
+                    # `elapsed` ms of playback — outgoing-item clock
+                    # residue, not this item's position (ownership by
+                    # physical impossibility — the same proof shape as
+                    # _ended_is_stale; the Scene-2 kill was a 7491ms
+                    # residue landing 251ms after arm).
+                    log.info("dropping stale position %sms "
+                             "(elapsed %.0fms, start=%sms)",
+                             pos, elapsed, base)
+                    return
+                t.position_ms = pos
                 if self._geometry_pending:
                     self._schedule_geometry()
         except Exception:
@@ -869,7 +899,7 @@ class LibVlcBackend(PlayerBackend):
         call — it runs on the EXECUTOR thread (single owner), never on
         the libvlc event thread or the dispatcher."""
         t = self._tracker
-        if (self._holding or t.internal or t.loop
+        if (self._holding or self._comp_holding or t.internal or t.loop
                 or not self._seamless()
                 or self._item_pos < len(self._mrls) - 1
                 or t.status != C.PB_ACTIVE
@@ -1221,7 +1251,8 @@ class LibVlcBackend(PlayerBackend):
             options.append("image-duration=-1")
         if start_ms:
             options.append(f"start-time={max(0, start_ms) / 1000.0}")
-        spec = {"path": str(path), "options": options}
+        spec = {"path": str(path), "options": options,
+                "start_ms": start_ms or 0}
         cfg = self._display_cfg
         ox, oy = cfg.get("offset_x", 0), cfg.get("offset_y", 0)
         # Internal frames (black surface, test pattern) never carry
@@ -1327,7 +1358,8 @@ class LibVlcBackend(PlayerBackend):
         if start_ms:
             options.append(f"start-time={max(0, start_ms) / 1000.0}")
         spec = {"path": str(dst), "options": options,
-                "dur_hint": plan.get("dur_hint")}
+                "dur_hint": plan.get("dur_hint"),
+                "start_ms": start_ms or 0}
         self._exec.submit("play_baked",
                           lambda: self._exec_play(spec))
 
@@ -1346,12 +1378,18 @@ class LibVlcBackend(PlayerBackend):
         # advances — an item change inside the one vout, never a window
         # teardown. A cut during a multi-item queue abandons the queue
         # (fresh list); a stopped/ended list restarts the same way.
+        start = spec.get("start_ms") or 0
         live = (self._list is not None
                 and self._item_pos == len(self._mrls) - 1)
         advanced = False
         if live:
             if self._list.add_media(media) == 0:
                 self._mrls.append(media.get_mrl())
+                # Append BEFORE next() — the NextItemSet event this
+                # advance emits resolves the new item's start offset
+                # from this list.
+                self._list_starts.append(start)
+                self._item_start_ms = start
                 try:
                     if self._holding:
                         log.info("end-hold released — advancing over "
@@ -1359,6 +1397,7 @@ class LibVlcBackend(PlayerBackend):
                     self._mp.set_pause(0)   # release an end/comp hold —
                 except Exception:           # next() on a paused player
                     pass                    # may not advance
+                self._holding = False   # the seam owns the flag now
                 advanced = self._mlp.next() >= 0
                 if advanced:
                     # The superseded item's terminal event can lag the
@@ -1371,6 +1410,9 @@ class LibVlcBackend(PlayerBackend):
                     self._advance_pending = getattr(
                         self, "_advance_pending", 0) + 1
         if not advanced:
+            self._list_starts = [start]
+            self._item_start_ms = start
+            self._holding = False
             self._fresh_list(media)
         # Seed the item's duration from the container itself — bound to
         # THIS spec (no cross-play races) and NEVER a cold probe: a
@@ -1438,6 +1480,10 @@ class LibVlcBackend(PlayerBackend):
         self._list = ml
         self._item_pos = 0
         self._next_queued = len(specs) > 1
+        self._list_starts = [s.get("start_ms") or 0 for s in specs]
+        self._item_start_ms = self._list_starts[0] \
+            if self._list_starts else 0
+        self._holding = False
         self._mlp.set_media_list(ml)
         self._mlp.play()
         hint = specs[0].get("dur_hint") if specs else None
@@ -1476,7 +1522,10 @@ class LibVlcBackend(PlayerBackend):
         self._kill_bake_proc()
         self._cancel_comp_hold()
         self._warming = False          # real media owns the events now
-        self._holding = False
+        # _holding is NOT cleared here — it is the incoming play's
+        # responsibility (cleared in _exec_play once the advance or
+        # fresh list is committed) so the held-frame release log is
+        # honest and _maybe_hold stays inert through the arm window.
         self._last_filter = None
         self._offsets_skipped = None
         self._baked = None
@@ -1538,7 +1587,6 @@ class LibVlcBackend(PlayerBackend):
         self._kill_bake_proc()
         self._cancel_comp_hold()
         self._warming = False
-        self._holding = False
         self._last_filter = None
         self._offsets_skipped = None
         self._baked = None
@@ -1632,6 +1680,8 @@ class LibVlcBackend(PlayerBackend):
         self._mrls = []
         self._item_pos = 0
         self._item_played_at = 0.0
+        self._item_start_ms = 0
+        self._list_starts = []
         self._next_queued = False
         self._dur_hint = None
         self._dur_hint_ms = None

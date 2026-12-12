@@ -472,6 +472,12 @@ PLAYBACK_STATUSES = [
 # Seamless media transitions (v0.6.8) — dual-player handoff + frame hold.
 MEDIA_END_HOLD_EARLY_MS = 450    # pause this far before EOF to hold last frame
 MEDIA_END_HOLD_S = 1.5           # max wait for a follow-up play before black
+POSITION_EVENT_SLACK_MS = 800    # decode+event latency allowance on the
+                                 # position-ownership bound: a live item's
+                                 # reported position can never exceed its
+                                 # start offset + real elapsed playback —
+                                 # anything larger is the outgoing item's
+                                 # clock residue, not this item's truth
 MEDIA_SWAP_VOUT_GRACE_S = 0.8    # wait for incoming vout after 'playing'
                                  # before releasing the outgoing frame —
                                  # 'playing' precedes the mapped frame by
