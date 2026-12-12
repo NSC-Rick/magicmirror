@@ -526,6 +526,12 @@ class _FakeVlcEventManager:
 
 
 class _FakeVlcPlayer:
+    """Faithful state model — get_state()/get_media() report what real
+    libvlc would, so the backend's observable-state verification is
+    exercised identically in tests. Events injected via em.fire() do
+    NOT mutate state (they model libvlc's advisory notifications,
+    including stale ones); tests set .state explicitly to model the
+    underlying transition."""
     def __init__(self):
         self.media = None
         self.played = False
@@ -536,25 +542,38 @@ class _FakeVlcPlayer:
         self.aspect_ratio = "unset"
         self.scale = None
         self.paused = None
+        self.state = "idle"
         self.em = _FakeVlcEventManager()
 
     def event_manager(self):
         return self.em
 
+    def get_state(self):
+        return self.state
+
+    def get_media(self):
+        return self.media
+
     def set_pause(self, flag):
         self.paused = flag
+        self.state = "paused" if flag else "playing"
+        self.em.fire(2)          # libvlc emits MediaPlayerPaused on
+                                 # BOTH transitions — toggled, not one-way
 
     def audio_set_volume(self, v):
         self.volume = v
 
     def set_media(self, m):
         self.media = m
+        self.state = "idle"
 
     def play(self):
         self.played = True
+        self.state = "playing"
 
     def stop(self):
         self.stopped = True
+        self.state = "stopped"
         self.stop_thread = threading.current_thread().name
 
     def set_fullscreen(self, flag):
@@ -606,9 +625,17 @@ NEXT_ITEM_SET = 9            # fake EventType.MediaListPlayerNextItemSet
 
 class _FakeVlcMediaListPlayer:
     """One list player wrapping ONE media_player — the single-vout
-    model the production backend drives. next() advances the player's
-    media to the following item and fires NextItemSet (the real
-    MediaListPlayerNextItemSet event the backend counts)."""
+    model the production backend drives, with REAL libvlc event
+    semantics:
+    - play() fires NextItemSet for item 0 (initial item set — real
+      libvlc does this; event-counting drifts off-by-one on hardware)
+    - next() emits the outgoing item's terminal events SYNCHRONOUSLY
+      inside the call (callbacks during native ops) with the hostile
+      superset multiplicity: Stopped + NextItemSet
+    - set_media_list() on a live player implicitly stops — a Stopped
+      the old code had to count, verify now retires
+    - get_state() reports the sequence-level truth — item transitions
+      never flip it to Stopped, only real stops/ends do."""
     def __init__(self, mp):
         self.mp = mp
         self.ml = None
@@ -616,15 +643,24 @@ class _FakeVlcMediaListPlayer:
         self.played = False
         self.stopped = False
         self.released = False
+        self.state = "idle"
         self.em = _FakeVlcEventManager()
 
     def event_manager(self):
         return self.em
 
+    def get_state(self):
+        return self.state
+
     def get_media_player(self):
         return self.mp
 
     def set_media_list(self, ml):
+        if self.played:
+            # Replacing a live list stops it — the implicit terminal
+            # event real libvlc emits mid-transition.
+            self.mp.state = "stopped"
+            self.mp.em.fire(3)
         self.ml = ml
         self.item = 0
         if ml.medias:
@@ -632,22 +668,34 @@ class _FakeVlcMediaListPlayer:
 
     def play(self):
         self.played = True
+        self.state = "playing"
         self.mp.played = True
+        self.mp.state = "playing"
+        self.em.fire(NEXT_ITEM_SET)      # initial item — real libvlc
+                                         # emits this too (not just
+                                         # on item CHANGES)
 
     def next(self):
         if self.ml is None or self.item + 1 >= len(self.ml.medias):
             return -1
+        # The outgoing item's terminal event arrives SYNCHRONOUSLY
+        # inside the control call — before the new item's NextItemSet.
+        self.mp.em.fire(3)
         self.item += 1
         self.mp.set_media(self.ml.medias[self.item])
-        self.em.fire(NEXT_ITEM_SET)
-        return 0
+        self.mp.state = "playing"        # the sequence stays Playing
+        self.state = "playing"           # even from an Ended sequence,
+        self.em.fire(NEXT_ITEM_SET)      # next() resumes it — MLP-level
+        return 0                         # truth, per real libvlc
 
     def stop(self):
         self.stopped = True
+        self.state = "stopped"
         self.mp.stopped = True
+        self.mp.state = "stopped"
         self.mp.em.fire(3)   # real libvlc emits MediaPlayerStopped for
-                             # the stopped item — the backend consumes
-                             # it against the superseded-event ledger
+                             # the stopped item — verified against the
+                             # (now genuinely stopped) sequence state
 
 
 class _FakeVlcInstance:
@@ -690,6 +738,10 @@ def _fake_vlc_module():
             MediaPlayerEndReached=4, MediaPlayerEncounteredError=5,
             MediaPlayerLengthChanged=6, MediaPlayerTimeChanged=7,
             MediaPlayerVout=8, MediaListPlayerNextItemSet=NEXT_ITEM_SET),
+        State=types.SimpleNamespace(
+            Idle="idle", Opening="opening", Buffering="buffering",
+            Playing="playing", Paused="paused", Stopped="stopped",
+            Ended="ended", Error="error"),
     )
 
 
@@ -1375,12 +1427,18 @@ def test_libvlc_callback_never_blocks(monkeypatch, tmp_path):
     backend, tracker = _libvlc_backend(monkeypatch)
     gate = threading.Event()
     backend._on_event = lambda *a: gate.wait()   # simulate blocked fan-out
+    # Model a real end-of-clip: a live item that observably reached
+    # Ended — under verify-then-act the notification alone is advisory.
+    _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
+    backend._mp.state = "ended"
+    backend._inst.mlps[-1].state = "ended"
     t0 = time.time()
     backend._evt("ended")
     elapsed = time.time() - t0
     gate.set()
     assert elapsed < 0.5, f"_evt blocked {elapsed:.2f}s on the event thread"
-    assert tracker.status == "completed"      # tracker still updated inline
+    assert _wait(lambda: tracker.status == "completed"), \
+        "verified 'ended' never applied"
 
 
 def test_libvlc_events_delivered_in_order(monkeypatch, tmp_path):
@@ -1388,14 +1446,23 @@ def test_libvlc_events_delivered_in_order(monkeypatch, tmp_path):
     backend, _ = _libvlc_backend(monkeypatch)
     seen = []
     backend._on_event = lambda n, s: seen.append(n)
+    # Notifications are advisory — model a real clip lifecycle, then
+    # each verified apply is delivered FIFO, off the libvlc thread.
+    _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
+    # A fresh list's own NextItemSet is delivered first — real libvlc
+    # emits it for the list's initial item too. Let it drain.
+    assert _wait(lambda: seen == ["next_item"])
+    seen.clear()
     backend._evt("playing")
-    backend._evt("stopped")
+    assert _wait(lambda: seen == ["playing"])
+    backend._mp.state = "ended"
+    backend._inst.mlps[-1].state = "ended"
     backend._evt("ended")
-    for _ in range(200):
-        if len(seen) >= 3:
-            break
-        time.sleep(0.01)
-    assert seen[:3] == ["playing", "stopped", "ended"]
+    assert _wait(lambda: seen == ["playing", "ended"])
+    backend._mp.state = "stopped"
+    backend._inst.mlps[-1].state = "stopped"
+    backend._evt("stopped")
+    assert _wait(lambda: seen == ["playing", "ended", "stopped"])
 
 
 # ---------------------------------------------------------------------------
@@ -1453,6 +1520,8 @@ def test_stale_item_events_ignored(monkeypatch, tmp_path):
     _play(backend, c1, media_type="video")
     _play(backend, c2, media_type="video")
     backend._mp.em.fire(ET.MediaPlayerStopped)   # outgoing item's dying
+    backend._exec.wait_idle()                    # verify observes a live
+    time.sleep(0.2)                              # sequence → advisory drop
     assert tracker.status == "starting"          # untouched
 
 
@@ -1473,7 +1542,7 @@ def test_end_hold_pauses_and_completes(monkeypatch, tmp_path):
     assert backend._player.paused == 1
     assert tracker.status == "completed"
     assert backend._holding is True
-    assert delivered == ["ended"]           # completion reaches the engine
+    assert "ended" in delivered             # completion reaches the engine
 
 
 def test_end_hold_skipped_for_loop_and_short_clip(monkeypatch, tmp_path):
@@ -1910,41 +1979,55 @@ def test_stale_stop_does_not_clobber_arming_play(monkeypatch, tmp_path):
     backend, tracker = _libvlc_backend(monkeypatch)
     _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
     _fire(backend, EVT.PLAYING)
-    _fire(backend, EVT.ENDED)          # clip A ends → scene transition
-    assert tracker.status == C.PB_COMPLETED
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    # Model A's real end: player + sequence observably Ended.
+    backend._mp.state = "ended"
+    backend._inst.mlps[-1].state = "ended"
+    _fire(backend, EVT.ENDED)
+    assert _wait(lambda: tracker.status == C.PB_COMPLETED)
     backend.play(_clip(tmp_path, "b.mp4"), media_type="video")
     assert tracker.status == C.PB_STARTING
-    _fire(backend, EVT.STOPPED)        # outgoing media's dying event
-    assert tracker.status == C.PB_STARTING
+    _fire(backend, EVT.STOPPED)        # outgoing media's dying event —
+                                       # verify sees the sequence Playing
     backend._exec.wait_idle()
+    time.sleep(0.2)
+    assert tracker.status == C.PB_STARTING
     _fire(backend, EVT.PLAYING)        # the incoming clip's real events
-    assert tracker.status == C.PB_ACTIVE
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    backend._mp.state = "ended"
+    backend._inst.mlps[-1].state = "ended"
     _fire(backend, EVT.ENDED)
-    assert tracker.status == C.PB_COMPLETED
+    assert _wait(lambda: tracker.status == C.PB_COMPLETED)
 
 
 def test_stale_ended_does_not_complete_arming_play(monkeypatch, tmp_path):
     backend, tracker = _libvlc_backend(monkeypatch)
     _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
     _fire(backend, EVT.PLAYING)
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
     backend.play(_clip(tmp_path, "b.mp4"), media_type="video")
     assert tracker.status == C.PB_STARTING
-    _fire(backend, EVT.ENDED)
+    _fire(backend, EVT.ENDED)          # stale 'ended' — the player is
+                                       # observably Playing the new item
+    backend._exec.wait_idle()
+    time.sleep(0.2)
     assert tracker.status == C.PB_STARTING
 
 
 def test_legit_stop_and_pause_still_apply(monkeypatch, tmp_path):
     backend, tracker = _libvlc_backend(monkeypatch)
     _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
-    _fire(backend, EVT.STOPPED)      # the superseded underlay's terminal
-                                     # event — real libvlc emits it at
-                                     # the advance; settles the ledger
+    _fire(backend, EVT.STOPPED)      # supersession residue — verify sees
+                                     # the sequence observably Playing
+    backend._exec.wait_idle()
     _fire(backend, EVT.PLAYING)
-    _fire(backend, EVT.PAUSED)
-    assert tracker.status == C.PB_PAUSED
-    _fire(backend, EVT.STOPPED)      # the live item's own stop event —
-                                     # no superseded item is owed now
-    assert tracker.status == C.PB_STOPPED
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    backend._mp.set_pause(1)         # the real pause op — state + event
+    assert _wait(lambda: tracker.status == C.PB_PAUSED)
+    backend._mp.state = "stopped"    # model the player's own stop
+    backend._inst.mlps[-1].state = "stopped"
+    _fire(backend, EVT.STOPPED)
+    assert _wait(lambda: tracker.status == C.PB_STOPPED)
 
 
 def test_boot_warmup_decodes_player_without_tracker(
@@ -1998,7 +2081,7 @@ def test_advance_keeps_one_vout(monkeypatch, tmp_path):
     assert backend.item_index() == 1
     # and the incoming clip's own events now drive the tracker
     _fire(backend, EVT.PLAYING)
-    assert backend._tracker.status == "active"
+    assert _wait(lambda: backend._tracker.status == "active")
 
 
 def test_mid_list_item_end_is_not_completion(monkeypatch, tmp_path):
@@ -2011,14 +2094,20 @@ def test_mid_list_item_end_is_not_completion(monkeypatch, tmp_path):
     backend.play_list(specs)
     backend._exec.wait_idle()
     _fire(backend, EVT.PLAYING)
-    tracker.status = "active"
-    _fire(backend, EVT.ENDED)              # item A ends → advance to B
-    assert tracker.status == "active"      # not completed
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    backend._mp.state = "ended"            # item A's real EOF
+    _fire(backend, EVT.ENDED)
+    backend._exec.wait_idle()              # verified: Ended but NOT the
+    time.sleep(0.2)                        # last item → not completion
+    assert tracker.status == "active"
     # libvlc auto-advances the list → NextItemSet, then B's events
-    backend._inst.mlps[-1].em.fire(NEXT_ITEM_SET)
+    backend._inst.mlps[-1].next()
+    backend._exec.wait_idle()
     _fire(backend, EVT.PLAYING)            # item B playing
+    backend._mp.state = "ended"
+    backend._inst.mlps[-1].state = "ended"  # sequence finished
     _fire(backend, EVT.ENDED)              # LAST item → completion
-    assert tracker.status == "completed"
+    assert _wait(lambda: tracker.status == C.PB_COMPLETED)
 
 
 # --------------------------------------------------------------------------
@@ -2179,8 +2268,8 @@ def test_carryover_time_cannot_trigger_end_hold(
     # B's own first real values land on the SECOND event of each kind.
     mp.fire(6, 10000)
     mp.fire(7, 30)
-    assert eng.tracker.duration_ms == 10000
-    assert eng.tracker.position_ms == 30
+    assert _wait(lambda: eng.tracker.duration_ms == 10000
+                 and eng.tracker.position_ms == 30)
 
 
 def test_superseded_end_hold_cannot_kill_next_item(
@@ -2357,7 +2446,7 @@ def test_stale_length_rejected_against_probe_hint(
     mp.fire(6, 500)      # stale carryover length — rejected by hint
     assert eng.tracker.duration_ms == 8000
     mp.fire(6, 8030)     # this item's real length — confirms
-    assert eng.tracker.duration_ms == 8030
+    assert _wait(lambda: eng.tracker.duration_ms == 8030)
 
 
 def test_internal_play_end_never_blacks_surface(
@@ -2535,7 +2624,7 @@ def test_outgoing_positions_cannot_hold_next_item(
     assert eng._av.src is b_src               # attach survived
     # B's real positions land and drive the lifecycle normally.
     mp.fire(7, 30); mp.fire(7, 250)
-    assert eng.tracker.position_ms == 250
+    assert _wait(lambda: eng.tracker.position_ms == 250)
     assert not calls
     aeng.shutdown()
 
@@ -2553,11 +2642,56 @@ def test_position_bound_respects_item_start_offset(
     eng.backend._exec.wait_idle()
     assert eng.backend._item_start_ms == 5000
     mp.fire(1)            # 'playing' — starts the elapsed clock
+    assert _wait(lambda: eng.tracker.status == "active")
     mp.fire(7, 4990)      # first 'time' — carryover drop
     mp.fire(7, 5100)      # pos ≈ start + 100ms elapsed — legit
-    assert eng.tracker.position_ms == 5100
+    assert _wait(lambda: eng.tracker.position_ms == 5100)
     # But a residue beyond start + elapsed + slack still drops.
     mp.fire(7, 9000)
     time.sleep(0.2)
     assert eng.tracker.position_ms == 5100
     aeng.shutdown()
+
+
+def test_missing_playing_notification_recovered_by_reconcile(
+        monkeypatch, tmp_path):
+    """Missing notifications must not stall the lifecycle: libvlc can
+    drop MediaPlayerPlaying; the drain's bounded reconcile poll (the
+    PoC-C observable-state loop) posts the same verified verdict and
+    the tracker reaches ACTIVE without the event."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
+    # No 'playing' event ever arrives.
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE, timeout=4)
+
+
+def test_missing_ended_notification_recovered_by_reconcile(
+        monkeypatch, tmp_path):
+    """A dropped EndReached cannot stall completion either: ACTIVE with
+    an observably-ended player AND sequence → the reconcile poll posts
+    the verified terminal apply; the scene can still advance."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
+    _fire(backend, EVT.PLAYING)
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    backend._mp.state = "ended"              # real end — event lost
+    backend._inst.mlps[-1].state = "ended"
+    assert _wait(lambda: tracker.status == C.PB_COMPLETED, timeout=4)
+
+
+def test_reordered_terminal_notifications(monkeypatch, tmp_path):
+    """A stale 'stopped' arriving BEFORE the real 'ended' cannot
+    complete the play early — the sequence is observably Playing so
+    the verdict is retired; the genuine 'ended' then completes it."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
+    _fire(backend, EVT.PLAYING)
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    _fire(backend, EVT.STOPPED)     # supersession residue, reordered
+    backend._exec.wait_idle()       # early — the sequence still plays
+    time.sleep(0.2)
+    assert tracker.status == C.PB_ACTIVE
+    backend._mp.state = "ended"
+    backend._inst.mlps[-1].state = "ended"
+    _fire(backend, EVT.ENDED)
+    assert _wait(lambda: tracker.status == C.PB_COMPLETED)

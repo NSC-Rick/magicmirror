@@ -612,6 +612,23 @@ def _wait_scene(ctx, scene_id, timeout=5):
     return False
 
 
+def _wait_status(ctx, status, timeout=5):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if ctx.media.tracker.status == status:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _end_clip(backend):
+    """Model a real end-of-clip: observable player+sequence state reaches
+    its terminal BEFORE the advisory 'ended' notification — verify-then-
+    act applies only what the player observably did."""
+    backend._mp.state = "ended"
+    backend._inst.mlps[-1].state = "ended"
+
+
 def test_farewell_clip_survives_dying_player_events(monkeypatch, tmp_path):
     """reveal -> farewell -> recovery with adapter-tracked clips: the
     outgoing clip's dying Stopped lands on the same slot after f_clip
@@ -649,7 +666,8 @@ def test_farewell_clip_survives_dying_player_events(monkeypatch, tmp_path):
     ctx.director.start("onp")
     p = backend._mp
     p.em.fire(1)                             # reveal clip playing
-    assert ctx.media.tracker.status == C.PB_ACTIVE
+    assert _wait_status(ctx, C.PB_ACTIVE)
+    _end_clip(backend)
     p.em.fire(4)                             # reveal clip ends -> transition
     assert _wait_scene(ctx, "farewell")
     assert ctx.media.tracker.status == C.PB_STARTING
@@ -658,7 +676,8 @@ def test_farewell_clip_survives_dying_player_events(monkeypatch, tmp_path):
     assert ctx.director.snapshot().get("scene_id") == "farewell", \
         "stale Stopped completed f_clip — farewell skipped into recovery"
     p.em.fire(1)                             # farewell clip's real Playing
-    assert ctx.media.tracker.status == C.PB_ACTIVE
+    assert _wait_status(ctx, C.PB_ACTIVE)
+    _end_clip(backend)
     p.em.fire(4)                             # its real End
     ev = _wait_terminal(ctx)
     etypes = [e["event_type"] for e in ev]
@@ -701,6 +720,8 @@ def test_stale_stop_skip_reproduces_defect_semantics(monkeypatch, tmp_path):
         ctx.director.start("onp")
         p = backend._mp
         p.em.fire(1)
+        assert _wait_status(ctx, C.PB_ACTIVE)
+        _end_clip(backend)
         p.em.fire(4)
         assert _wait_scene(ctx, "farewell"), f"run {run}: never entered"
         p.em.fire(3)                         # stale Stopped mid-arm
@@ -708,6 +729,8 @@ def test_stale_stop_skip_reproduces_defect_semantics(monkeypatch, tmp_path):
         assert ctx.director.snapshot().get("scene_id") == "farewell", \
             f"run {run}: farewell skipped"
         p.em.fire(1)
+        assert _wait_status(ctx, C.PB_ACTIVE)
+        _end_clip(backend)
         p.em.fire(4)
         ev = _wait_terminal(ctx)
         assert "experience_completed" in \

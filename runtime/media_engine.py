@@ -512,21 +512,25 @@ class LibVlcBackend(PlayerBackend):
         self._player = None          # compat alias (= _mp)
         self._list = None            # live media_list
         self._mrls = []              # mrl per item — position ↔ TransSeq
-        self._item_pos = 0           # NextItemSet counter → index
+        self._item_pos = 0           # live item index — PROVEN by
+                                     # get_media() mrl identity (exec +
+                                     # verified next_item), never
+                                     # event-counted
         self._next_queued = False    # a follow item exists → auto-advance
-        # Terminal events emitted by a superseded item (mlp.next() or a
-        # replaced list) can lag the new item's 'playing' — each
-        # initiated termination contributes one consumable stale event
-        # inside a bounded window.
-        self._superseded_stops = 0
-        self._superseded_until = 0.0
-        self._advance_pending = 0    # NextItemSet events owed to OUR
-                                     # initiated advances — they must
-                                     # not double-count the debt
+        # No supersession ledgers: native terminal events are advisory
+        # candidates verified against observable player state on the
+        # executor — correctness provably never depends on counting.
         # Lifecycle ownership — item-generation epoch bumped on every
         # play/stop/advance so executor work and synthesized events can
         # prove they still belong to the LIVE item before acting.
         self._play_serial = 0
+        # Which generation's control op last OWNED the player's
+        # observable state (set on the executor once _exec_play /
+        # _exec_play_list / _stop_current commits the native calls). A
+        # terminal notification tagged with a newer serial but observed
+        # before that serial's exec ran cannot be load-bearing — the
+        # player still provably shows the outgoing generation's media.
+        self._exec_serial = 0
         self._last_drain = 0.0          # event-drain progress heartbeat
         self._item_played_at = 0.0      # 'playing' timestamp — the
                                         # 'ended'/position impossibility
@@ -668,14 +672,34 @@ class LibVlcBackend(PlayerBackend):
         em.event_attach(vlc.EventType.MediaPlayerVout,
                         lambda e: self._evt("vout"))
 
+    # -- observable-state lifecycle model (PoC C truth) ----------------
+    #
+    # Native notifications are ADVISORY. libvlc's MediaPlayer events
+    # carry no item identity, their multiplicity per supersession varies
+    # (paused-at-EOF emits EndReached AND Stopped; a mid-item cut emits
+    # only Stopped), and delivery races control calls. Counting them was
+    # the recurring kill. The commissioned PoC C never subscribed to
+    # lifecycle events at all — it proved item/state by OBSERVING the
+    # player (get_media/get_state/get_time on a poll loop).
+    #
+    # Production mirrors that architecture:
+    #   _evt          — ingest only: tag + queue, zero mutations
+    #   _drain_events — single mutation/fan-out thread; serial gate;
+    #                   routes verdict candidates to the executor and
+    #                   runs the bounded reconcile tick on idle
+    #   _verify       — EXECUTOR-SIDE observable-state check (the only
+    #                   native-call owner): a candidate applies only if
+    #                   get_state/get_media agree it describes the live
+    #                   item
+    #   _apply        — the sole lifecycle-mutation point
+    #   _reconcile    — PoC-C poll: synthesizes the same verdicts when a
+    #                   notification never arrives, so missing events
+    #                   can delay a transition by at most the cadence
+
     def _evt(self, name, value=None):
         """libvlc event callback — runs on libvlc's own threads and must
-        NEVER block. Cheap tracker updates happen inline; the _on_event
-        fan-out (handle_event -> director._lock, end-black, logging) is
-        queued for the dispatcher thread. One player exists, so no slot
-        filtering is needed — but an item advance emits the outgoing
-        item's Stopped/EndReached, which the STARTING-status drop still
-        catches."""
+        NEVER block. Advisory ingest only: tag the generation context
+        and queue; nothing here mutates lifecycle state."""
         if self._warming:
             # boot warm-up cycle — warm events never touch the tracker or
             # the downstream event queue; the player stops on first proof
@@ -686,58 +710,179 @@ class LibVlcBackend(PlayerBackend):
             if name in ("stopped", "ended", "error"):
                 self._warming = False
             return
-        if name == "next_item":
-            # MediaListPlayerNextItemSet — item advance inside the one
-            # vout. _item_pos drives TransSeq/rem bookkeeping without any
-            # native call on this callback thread.
-            self._item_pos += 1
-            if getattr(self, "_advance_pending", 0) > 0:
-                # The NextItemSet for an advance WE initiated — the
-                # supersession debt was already counted synchronously.
-                self._advance_pending -= 1
-            else:
-                # libvlc's AUTO-advance at a queued seam — nobody
-                # counted this supersession's terminal event yet.
-                self._superseded_stops = getattr(
-                    self, "_superseded_stops", 0) + 1
-                self._superseded_until = time.monotonic() + 3.0
-            # The item changed — cached position/duration now belong to
-            # a dead item, and libvlc's first TimeChanged for the new
-            # item commonly carries the OLD item's position. The
-            # container-probed duration, keyed to this item index,
-            # survives: it IS this media's length, not an event's claim.
-            self._seen_item_events = set()
-            self._tracker.position_ms = None
-            self._tracker.duration_ms = None
-            self._item_played_at = 0.0
-            ls = getattr(self, "_list_starts", None) or []
-            self._item_start_ms = (ls[self._item_pos]
-                                   if 0 <= self._item_pos < len(ls)
-                                   else 0)
-            h = getattr(self, "_dur_hint", None)
-            if h and h[0] == self._item_pos and h[1]:
-                self._dur_hint_ms = h[1]
-                self._tracker.duration_ms = h[1]
-            else:
-                self._dur_hint_ms = None
-        seen = getattr(self, "_seen_item_events", None)
-        if seen is None:
-            seen = self._seen_item_events = set()
-        if name == "stopped" and \
-                getattr(self, "_superseded_stops", 0) and \
-                time.monotonic() < getattr(
-                    self, "_superseded_until", 0.0):
-            # Terminal event of an item we just replaced — it does not
-            # describe the live attach. Dropping it cannot lose a real
-            # stop: stop()/black()/release() apply lifecycle state
-            # synchronously and never rely on this event.
-            self._superseded_stops -= 1
-            log.info("dropping superseded-item stopped "
-                     "(%d pending)", self._superseded_stops)
-            return
+        try:
+            self._evt_q.put_nowait(
+                ("evt", name, value,
+                 getattr(self, "_play_serial", 0), self._item_pos))
+        except Exception:
+            pass
+
+    def _drain_events(self):
+        """Single lifecycle-mutation + fan-out thread. Dead-generation
+        candidates are dropped by their serial tag (never by event
+        counting); live candidates are verified against observable
+        player state on the executor before they may mutate anything.
+        On idle the bounded reconcile tick (PoC-C polling) recovers any
+        notification libvlc never sent."""
+        while True:
+            try:
+                item = self._evt_q.get(timeout=0.4)
+            except queue.Empty:
+                self._last_drain = time.monotonic()
+                self._reconcile_tick()
+                continue
+            self._last_drain = time.monotonic()   # progress heartbeat
+            kind, name, value, serial, idx = item
+            try:
+                if serial != getattr(self, "_play_serial", 0):
+                    log.info("dropping superseded-generation %s "
+                             "(serial=%s live=%s)", name, serial,
+                             getattr(self, "_play_serial", None))
+                    continue
+                if kind == "apply" or self._tracker.internal:
+                    # verified candidates — and internal surfaces (black
+                    # frame, test pattern): their notifications are
+                    # self-owned by the internal flag, skip the verify
+                    # hop (their 'stopped' can never survive a state
+                    # check once a real play owns the list).
+                    self._apply(name, value, idx)
+                    self._on_event(name, self._tracker.snapshot())
+                elif name in ("time", "length"):
+                    self._apply_evidence(name, value)
+                    if name == "time":
+                        self._maybe_hold()
+                    self._on_event(name, self._tracker.snapshot())
+                else:
+                    self._exec.submit(
+                        f"verify_{name}",
+                        lambda: self._verify(name, serial))
+            except Exception:
+                pass
+
+    def _reconcile_tick(self):
+        """Drain-thread idle hook — submits the bounded poll only while
+        observable playback state matters."""
         t = self._tracker
+        if (t.internal or self._exec_fatal or not self._armed_media
+                or t.status not in (C.PB_STARTING, C.PB_ACTIVE,
+                                    C.PB_PAUSED)):
+            return
+        self._exec.submit("reconcile", self._reconcile,
+                          _VlcExecutor.PRIO_CONTROL)
+
+    def _media_index(self):
+        """EXECUTOR-SIDE: the live item's index, proven by the player's
+        current media — PoC C's _item_index(). Never event-counted."""
+        try:
+            media = self._mp.get_media() if self._mp else None
+            mrl = media.get_mrl() if media else None
+            if mrl:
+                base = mrl.rsplit("/", 1)[-1]
+                for i, m in enumerate(self._mrls):
+                    if m == mrl or m.endswith(base):
+                        return i
+        except Exception:
+            pass
+        return -1
+
+    def _verify(self, name, serial):
+        """EXECUTOR-SIDE: judge one advisory notification against the
+        player's observable state. A terminal notification that predates
+        a live Playing state can never be load-bearing; a claimed
+        transition the player contradicts is superseded-item residue.
+        Executor serialization guarantees the observation follows any
+        queued control op, so verdicts see post-advance truth."""
+        if serial != getattr(self, "_play_serial", 0):
+            return
+        try:
+            st_mp = self._mp.get_state() if self._mp else None
+            st_mlp = self._mlp.get_state() if self._mlp else None
+        except Exception:
+            return
+        idx = self._media_index()
+        S = self._vlc.State
+        last = len(self._mrls) - 1
+        # Identity: for TERMINAL verdicts the player's current media must
+        # BE the tracked item — a stale 'stopped'/'ended' tagged with the
+        # incoming serial can otherwise verify against the outgoing
+        # sequence's terminal state in the window before exec_play loads
+        # the new media. ('playing'/'vout'/'paused' only claim the live
+        # surface, so state truth alone suffices — a delayed 'playing'
+        # while get_media already proves the new item must not drop, or
+        # the arm/on_playing path would stall.)
+        identity = idx >= 0 and idx == self._item_pos
+        # Generation ownership of the observable state: a terminal
+        # verdict is admissible only if the player's state was produced
+        # by THIS serial's control op. A stale 'stopped'/'ended' tagged
+        # with the incoming serial can otherwise verify against the
+        # outgoing sequence's terminal state in the attach→exec window
+        # (the farewell-cue skip on the Pi). The stop path clears _mrls,
+        # so 'stopped' accepts empty-list identity too.
+        gen_owned = serial == getattr(self, "_exec_serial", 0)
         if name == "playing":
-            self._item_played_at = time.monotonic()
+            ok = st_mp == S.Playing
+        elif name == "vout":
+            ok = st_mp in (S.Playing, S.Paused)
+        elif name == "paused":
+            ok = st_mp == S.Paused
+        elif name == "stopped":
+            # Only a SEQUENCE-level stop is load-bearing — item stops
+            # inside a live list never flip the MLP's own state.
+            ok = (gen_owned and st_mlp in (S.Stopped, S.Ended)
+                  and (identity or not self._mrls))
+        elif name == "ended":
+            ok = gen_owned and st_mp == S.Ended and identity \
+                and idx == last
+        elif name == "error":
+            ok = gen_owned and st_mp == S.Error and identity
+        elif name == "next_item":
+            ok = idx >= 0
+        else:
+            ok = False
+        if ok:
+            self._evt_q.put(("apply", name, None, serial, idx))
+        else:
+            log.info("unverified %s dropped (mp=%s mlp=%s idx=%s)",
+                     name, st_mp, st_mlp, idx)
+
+    def _reconcile(self):
+        """EXECUTOR-SIDE bounded observable-state poll — the PoC C loop
+        shrunk to a stall-recovery net. When a notification never
+        arrives, reconcile emits the same verified verdict the event
+        would have: a missed 'playing' can stall a scene by at most the
+        poll cadence, never forever."""
+        serial = self._play_serial
+        if not self._armed_media:
+            return
+        try:
+            st_mp = self._mp.get_state() if self._mp else None
+            st_mlp = self._mlp.get_state() if self._mlp else None
+        except Exception:
+            return
+        idx = self._media_index()
+        t = self._tracker
+        S = self._vlc.State
+        if idx >= 0 and idx != self._item_pos:
+            self._evt_q.put(("apply", "next_item", None, serial, idx))
+        if t.status == C.PB_STARTING and st_mp == S.Playing:
+            self._evt_q.put(("apply", "playing", None, serial, idx))
+        elif t.status == C.PB_ACTIVE:
+            if st_mp == S.Paused and not (
+                    self._holding or self._comp_holding):
+                self._evt_q.put(("apply", "paused", None, serial, idx))
+            elif st_mlp in (S.Stopped, S.Ended) and \
+                    st_mp in (S.Stopped, S.Ended):
+                self._evt_q.put(
+                    ("apply",
+                     "ended" if st_mp == S.Ended else "stopped",
+                     None, serial, idx))
+
+    def _apply(self, name, value, idx):
+        """The sole lifecycle-mutation point — DRAIN thread, verified
+        candidates only. Identity resets on a verified item change;
+        terminal states absorb their own class (a verified 'stopped'
+        after 'completed' is the natural end-of-list stop, not news)."""
+        t = self._tracker
         if t.internal:
             # internal frames (black surface, test pattern): keep the
             # lifecycle clean AND reset view state so stale calibration
@@ -750,69 +895,71 @@ class LibVlcBackend(PlayerBackend):
                 self._finish("internal frame error")
                 log.warning("internal surface playback error")
             return
-        try:
-            if name == "playing":
-                t.status = C.PB_ACTIVE
-                self._schedule_geometry()
-            elif name == "vout":
-                t.vout_mapped = True   # first frame actually mapped —
-                                       # the on-screen truth bit
-                log.info("first frame mapped %dms into play",
-                         int((time.time() - (t.started_at or
-                                             time.time())) * 1000))
-                self._schedule_geometry()
-            elif name in ("paused", "stopped", "ended") and \
-                    t.status in (C.PB_RECEIVED, C.PB_VALIDATED,
-                                 C.PB_STARTING):
-                # a clip still being armed cannot itself have paused,
-                # stopped or ended — these belong to the OUTGOING media.
-                # legacy single-slot plays queue the old player's stop()
-                # immediately before _exec_play on the same slot, so its
-                # Stopped lands after play() has already marked the
-                # tracker STARTING; letting it through clobbers the new
-                # clip's status, which adapter-tracked cue completion
-                # reads as "done" — the scene then advances and recovery
-                # blacks the launch (the ONP farewell skip). Same-slot
-                # dying events are dropped before they reach _on_event:
-                # no tracker write, no downstream event.
-                log.debug("dropping stale %s (tracker=%s)",
-                          name, t.status)
+        if name == "playing":
+            t.status = C.PB_ACTIVE
+            self._item_played_at = time.monotonic()
+            self._schedule_geometry()
+        elif name == "vout":
+            t.vout_mapped = True   # first frame actually mapped —
+                                   # the on-screen truth bit
+            log.info("first frame mapped %dms into play",
+                     int((time.time() - (t.started_at or
+                                         time.time())) * 1000))
+            self._schedule_geometry()
+        elif name == "paused":
+            if not self._holding and not self._comp_holding:
+                # an end-hold or av-sync-hold pause is not an
+                # operator pause — status stays ACTIVE
+                t.status = C.PB_PAUSED
+        elif name == "stopped":
+            if t.status not in (C.PB_COMPLETED, C.PB_FAILED):
+                t.status = C.PB_STOPPED
+            self._finish()
+        elif name == "ended":
+            if self._item_pos < len(self._mrls) - 1:
+                # Mid-list item end — the MLP is advancing to a queued
+                # item inside the same vout, not completing the play;
+                # the director's lifecycle must not see COMPLETED and
+                # the event must not reach _on_event as "ended".
+                log.debug("item %d/%d ended — advancing in-list",
+                          self._item_pos + 1, len(self._mrls))
                 return
-            elif name == "paused":
-                if not self._holding and not self._comp_holding:
-                    # an end-hold or av-sync-hold pause is not an
-                    # operator pause — status stays ACTIVE
-                    t.status = C.PB_PAUSED
-            elif name == "stopped":
-                if t.status not in (C.PB_COMPLETED, C.PB_FAILED):
-                    t.status = C.PB_STOPPED
-                self._finish()
-            elif name == "ended":
-                if self._item_pos < len(self._mrls) - 1:
-                    # Mid-list item end — the MLP is advancing to a queued
-                    # item inside the same vout, not completing the play;
-                    # the director's lifecycle must not see COMPLETED and
-                    # the event must not reach _on_event as "ended".
-                    log.debug("item %d/%d ended — advancing in-list",
-                              self._item_pos + 1, len(self._mrls))
-                    return
-                if self._ended_is_stale(t):
-                    log.info("dropping superseded-item ended "
-                             "(pos=%sms dur=%sms elapsed=%.0fms)",
-                             t.position_ms, t.duration_ms,
-                             (time.monotonic() - getattr(
-                                 self, "_item_played_at",
-                                 time.monotonic())) * 1000.0)
-                    if getattr(self, "_superseded_stops", 0) > 0:
-                        self._superseded_stops -= 1
-                    return
-                t.status = C.PB_COMPLETED
-                self._finish()
-            elif name == "error":
-                t.status = C.PB_FAILED
-                t.last_error = "libvlc playback error"
-                self._finish("libvlc playback error")
-            elif name == "length":
+            t.status = C.PB_COMPLETED
+            self._finish()
+        elif name == "error":
+            t.status = C.PB_FAILED
+            t.last_error = "libvlc playback error"
+            self._finish("libvlc playback error")
+        elif name == "next_item":
+            # Verified item change (get_media mrl match) inside the one
+            # vout — _item_pos is PROVEN, never event-counted. Cached
+            # position/duration now belong to the previous item; the
+            # container-probed duration keyed to this index survives.
+            self._item_pos = idx
+            self._seen_item_events = set()
+            t.position_ms = None
+            t.duration_ms = None
+            self._item_played_at = 0.0
+            ls = getattr(self, "_list_starts", None) or []
+            self._item_start_ms = (ls[idx] if 0 <= idx < len(ls) else 0)
+            h = getattr(self, "_dur_hint", None)
+            if h and h[0] == idx and h[1]:
+                self._dur_hint_ms = h[1]
+                t.duration_ms = h[1]
+            else:
+                self._dur_hint_ms = None
+
+    def _apply_evidence(self, name, value):
+        """Per-item EVIDENCE writes (position/duration) — identity-owned
+        by the probe-hint and the physical impossibility bound, applied
+        on the drain thread. These fields inform _maybe_hold and status
+        reads; they never emit lifecycle verdicts themselves."""
+        t = self._tracker
+        seen = getattr(self, "_seen_item_events", None)
+        if seen is None:
+            seen = self._seen_item_events = set()
+        try:
+            if name == "length":
                 dur = int(value) if value and value > 0 else None
                 hint = getattr(self, "_dur_hint_ms", None)
                 if dur is not None and hint is not None \
@@ -849,9 +996,8 @@ class LibVlcBackend(PlayerBackend):
                     # The live item cannot have reached `pos` in
                     # `elapsed` ms of playback — outgoing-item clock
                     # residue, not this item's position (ownership by
-                    # physical impossibility — the same proof shape as
-                    # _ended_is_stale; the Scene-2 kill was a 7491ms
-                    # residue landing 251ms after arm).
+                    # physical impossibility; the Scene-2 kill was a
+                    # 7491ms residue landing 251ms after arm).
                     log.info("dropping stale position %sms "
                              "(elapsed %.0fms, start=%sms)",
                              pos, elapsed, base)
@@ -861,35 +1007,6 @@ class LibVlcBackend(PlayerBackend):
                     self._schedule_geometry()
         except Exception:
             pass
-        try:
-            self._evt_q.put_nowait((name, t.snapshot()))
-        except Exception:
-            pass
-
-    def _drain_events(self):
-        """Deliver queued libvlc events to _on_event in FIFO order, off
-        libvlc's threads. The drain thread holds no locks, so a blocking
-        fan-out would stall events (not deadlock) — but all subsystem→
-        director ingest is queued anyway, so nothing here blocks."""
-        while True:
-            item = self._evt_q.get()
-            self._last_drain = time.monotonic()   # progress heartbeat
-            name, snapshot = item[0], item[1]
-            tag = item[2] if len(item) > 2 else None
-            try:
-                if tag is not None and \
-                        tag != getattr(self, "_play_serial", 0):
-                    # An item-owned synthesized event outliving its
-                    # generation — never let it touch the live attach.
-                    log.info("dropping superseded-generation %s "
-                             "(serial=%s live=%s)", name, tag,
-                             getattr(self, "_play_serial", None))
-                    continue
-                if name == "time":
-                    self._maybe_hold()
-                self._on_event(name, snapshot)
-            except Exception:
-                pass
 
     def _maybe_hold(self):
         """End-of-clip frame hold — queues a pause just before EOF so the
@@ -929,15 +1046,16 @@ class LibVlcBackend(PlayerBackend):
             self._finish()
             log.info("holding final frame %dms before end "
                      "(seamless transition window)", remaining)
-            # 'ended' goes back through the event queue — the tracker
-            # already reads COMPLETED, so downstream semantics (cue
-            # completion, playback_completed, deferred black) are
-            # identical to a natural end. The serial tag makes this
-            # event item-owned: if it drains after a play superseded
-            # this item, the drain drops it instead of killing the
-            # fresh attach.
+            # 'ended' goes back through the event queue as a pre-verified
+            # apply — the tracker already reads COMPLETED, so downstream
+            # semantics (cue completion, playback_completed, deferred
+            # black) are identical to a natural end. The serial tag makes
+            # it item-owned: if it drains after a play superseded this
+            # item, the drain drops it instead of killing the fresh
+            # attach.
             try:
-                self._evt_q.put_nowait(("ended", t.snapshot(), serial))
+                self._evt_q.put_nowait(
+                    ("apply", "ended", None, serial, self._item_pos))
             except Exception:
                 pass
         self._exec.submit("hold", _do)
@@ -1379,8 +1497,18 @@ class LibVlcBackend(PlayerBackend):
         # teardown. A cut during a multi-item queue abandons the queue
         # (fresh list); a stopped/ended list restarts the same way.
         start = spec.get("start_ms") or 0
+        # The live-item decision is PROVEN by the player's current media,
+        # not by counted NextItemSet events — real libvlc also emits
+        # NextItemSet for a list's first item, so event counting drifts
+        # off-by-one on hardware while the fake models index-0. This is
+        # the one place the seam path is chosen; it must be exact.
+        idx = self._media_index()
+        if idx >= 0:
+            self._item_pos = idx
         live = (self._list is not None
                 and self._item_pos == len(self._mrls) - 1)
+        log.info("exec_play live=%s item_pos=%d mrls=%d",
+                 live, self._item_pos, len(self._mrls))
         advanced = False
         if live:
             if self._list.add_media(media) == 0:
@@ -1400,15 +1528,12 @@ class LibVlcBackend(PlayerBackend):
                 self._holding = False   # the seam owns the flag now
                 advanced = self._mlp.next() >= 0
                 if advanced:
-                    # The superseded item's terminal event can lag the
-                    # new item's 'playing' — it is stale the moment it
-                    # arrives and must never reach the fresh AV attach.
-                    self._superseded_stops += 1
-                    self._superseded_until = time.monotonic() + 3.0
-                    # The NextItemSet this advance emits is OURS — the
-                    # event must not count this supersession twice.
-                    self._advance_pending = getattr(
-                        self, "_advance_pending", 0) + 1
+                    # get_media already reports the new item — item
+                    # identity is synchronous truth; the NextItemSet
+                    # event later confirms it (never counts it).
+                    idx = self._media_index()
+                    if idx >= 0:
+                        self._item_pos = idx
         if not advanced:
             self._list_starts = [start]
             self._item_start_ms = start
@@ -1433,6 +1558,9 @@ class LibVlcBackend(PlayerBackend):
                 self._mp.set_fullscreen(True)
             except Exception:
                 pass
+        # The player now observably belongs to THIS generation — terminal
+        # notifications tagged with this serial are admissible from here.
+        self._exec_serial = getattr(self, "_play_serial", 0)
         # timestamped arm cost — the cold-vs-warm commissioning metric:
         # this is the span that sits inside a scene transition.
         log.info("exec_play armed in %dms (%s)",
@@ -1440,15 +1568,9 @@ class LibVlcBackend(PlayerBackend):
 
     def _fresh_list(self, media):
         """EXECUTOR-SIDE: replace the live list with a one-item list —
-        the cold-start and queue-abandon path."""
-        if self._list is not None:
-            # Replacing a live list kills the old item — its terminal
-            # event may lag the replacement's 'playing'.
-            self._superseded_stops += 1
-            self._superseded_until = time.monotonic() + 3.0
-        # The new list's first NextItemSet is OUR initiated advance —
-        # the event must not double-count the supersession.
-        self._advance_pending = getattr(self, "_advance_pending", 0) + 1
+        the cold-start and queue-abandon path. The old item's terminal
+        events are superseded the moment they arrive — the serial tag
+        and observable-state verify retire them; no ledger needed."""
         ml = self._inst.media_list_new()
         ml.add_media(media)
         self._list = ml
@@ -1473,10 +1595,6 @@ class LibVlcBackend(PlayerBackend):
                 media.add_option(opt)
             ml.add_media(media)
             self._mrls.append(media.get_mrl())
-        if self._list is not None:
-            self._superseded_stops += 1
-            self._superseded_until = time.monotonic() + 3.0
-        self._advance_pending = getattr(self, "_advance_pending", 0) + 1
         self._list = ml
         self._item_pos = 0
         self._next_queued = len(specs) > 1
@@ -1498,6 +1616,7 @@ class LibVlcBackend(PlayerBackend):
                 self._mp.set_fullscreen(True)
             except Exception:
                 pass
+        self._exec_serial = getattr(self, "_play_serial", 0)
         log.info("exec_play_list armed %d item(s)", len(specs))
 
     def _kill_bake_proc(self):
@@ -1619,6 +1738,7 @@ class LibVlcBackend(PlayerBackend):
         self._play_serial = getattr(self, "_play_serial", 0) + 1
         self._seen_item_events = set()
         self._item_played_at = 0.0
+        self._item_start_ms = 0
         return self._play_serial
 
     def item_index(self):
@@ -1636,36 +1756,15 @@ class LibVlcBackend(PlayerBackend):
                 pass
         self._exec.submit("seq_pause", _do, _VlcExecutor.PRIO_CONTROL)
 
-    def _ended_is_stale(self, t):
-        """Ownership proof for a REAL 'ended': the live item could only
-        have produced it by playing to (near) its own end — observed
-        position evidence, or elapsed ≥ observed duration when no
-        position has arrived yet. libvlc terminal events carry no item
-        identity, so an impossible 'ended' belongs to a superseded
-        item. With no duration evidence at all we do not suppress —
-        benefit of the doubt goes to legitimate completion."""
-        dur = t.duration_ms
-        if not dur:
-            return False
-        if t.position_ms is not None:
-            return t.position_ms < dur - C.MEDIA_END_HOLD_EARLY_MS
-        played = getattr(self, "_item_played_at", 0.0)
-        if not played:
-            return False
-        return (time.monotonic() - played) * 1000.0 < \
-            dur - C.MEDIA_END_HOLD_EARLY_MS
-
     def _stop_current(self):
         """Never stop a PAUSED input directly — libvlc 3.0 can wedge
         inside media_player_stop waiting for the input thread to leave
         the pause cond-wait (the v0.6.9 physical executor stall).
-        Unpause first, then stop the list. The epoch + terminal-event
-        debt are claimed BEFORE the stop so the 'stopped' it produces
-        is consumed by its own ledger entry."""
+        Unpause first, then stop the list. The serial bump retires this
+        generation's in-flight event candidates; the stop's own
+        'stopped' verifies (mlp is genuinely Stopped) and absorbs into
+        the already-written terminal status."""
         self._play_serial = getattr(self, "_play_serial", 0) + 1
-        self._superseded_stops = getattr(
-            self, "_superseded_stops", 0) + 1
-        self._superseded_until = time.monotonic() + 3.0
         try:
             if self._mp is not None:
                 self._mp.set_pause(0)
@@ -1685,6 +1784,9 @@ class LibVlcBackend(PlayerBackend):
         self._next_queued = False
         self._dur_hint = None
         self._dur_hint_ms = None
+        # The stop is THIS generation's control op — its 'stopped'
+        # notification is admissible (observable state is ours now).
+        self._exec_serial = getattr(self, "_play_serial", 0)
 
     def stop(self):
         self._kill_bake_proc()
@@ -2075,6 +2177,10 @@ class MediaEngine:
         PoC C's early-arm chain across multi-item lists."""
         idx = (self.backend.item_index()
                if hasattr(self.backend, "item_index") else -1)
+        if idx <= 0:
+            # Initial NextItemSet (real libvlc emits one for a list's
+            # FIRST item too) or an unresolved index — not an advance.
+            return
         self._av.promote_next()
         paths = self._list_paths
         nxt = idx + 1
