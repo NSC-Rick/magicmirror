@@ -492,8 +492,9 @@ class RuntimeContext:
                             data={"backend": snapshot.get("backend"),
                                   "status": snapshot.get("status"),
                                   "error": snapshot.get("last_error")})
-            # media events feed active cue completions
-            self.director.handle_event(
+            # media events feed active cue completions — queued: the
+            # media drain thread must never wait on director._lock
+            self.director.enqueue_event(
                 {"type": etype, "source": "media",
                  "data": {"status": snapshot.get("status"),
                           "asset_name": snapshot.get("asset_name")}})
@@ -508,17 +509,18 @@ class RuntimeContext:
         self.events.log(etype, message, device_id=self.config.device_id,
                         source="audio", data=data or {})
         if etype in ("audio_completed", "audio_failed", "audio_stopped"):
-            self.director.handle_event(
+            self.director.enqueue_event(
                 {"type": etype, "source": "audio", "data": data or {}})
             self.interaction.notify_playback_event(etype)
             if getattr(self, "speech", None):
                 self.speech.notify_playback_event(etype)
 
     def _on_interaction_event(self, evt):
-        """GIE event → Director (armed on the capture/ticker thread —
-        handle_event is bounded and never calls into libVLC)."""
+        """GIE event → Director — QUEUED ingest: the capture/ticker
+        thread must never block on director._lock (a mid-dispatch tick
+        holding it was the Interaction Lab arm timeout)."""
         try:
-            self.director.handle_event(evt)
+            self.director.enqueue_event(evt)
         except Exception:
             pass
 

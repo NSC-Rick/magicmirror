@@ -29,6 +29,7 @@ termination, reaped on completion and shutdown.
 
 import collections
 import io
+import json
 import logging
 import os
 import re
@@ -122,58 +123,67 @@ def mix_frame(weighted):
 
 
 # ------------------------------------------------------------------ probes
+_probe_lock = threading.Lock()
+_probe_last = {"path": None, "res": None}
+
+
+def _probe_audio(path):
+    """ONE ffprobe covering all attach-time audio fields — three
+    sequential probes put ~150 ms (up to 15 s worst) inside the
+    scene-transition lock window on the Pi. Results are memoized on
+    the last probed path only: the attach calls all three helpers on
+    one file back-to-back; asset files are immutable by path."""
+    with _probe_lock:
+        if _probe_last["path"] == path:
+            return _probe_last["res"]
+        res = {"present": None, "offset": 0.0, "frames": None}
+        if shutil.which("ffprobe") is not None:
+            try:
+                r = subprocess.run(
+                    ["ffprobe", "-v", "error", "-select_streams", "a:0",
+                     "-show_entries",
+                     "stream=codec_type,start_time,duration",
+                     "-of", "json", str(path)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=5)
+                streams = json.loads(r.stdout or "{}").get("streams")
+                st = streams[0] if streams else {}
+                res["present"] = st.get("codec_type") == "audio"
+                try:
+                    v = st.get("start_time")
+                    res["offset"] = max(0.0, float(v)) \
+                        if v and v != "N/A" else 0.0
+                except (TypeError, ValueError):
+                    res["offset"] = 0.0
+                try:
+                    d = st.get("duration")
+                    dur = float(d) if d and d != "N/A" else 0.0
+                except (TypeError, ValueError):
+                    dur = 0.0
+                res["frames"] = int(dur * 50) if dur else None
+            except Exception:
+                pass
+        _probe_last["path"], _probe_last["res"] = path, res
+        return res
+
+
 def audio_stream_present(path):
     """True when the media file carries an audio stream — decides
-    whether a predecoded source is attached at all."""
-    if shutil.which("ffprobe") is None:
-        return None                      # unknown — do not claim either
-    try:
-        r = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "a:0",
-             "-show_entries", "stream=codec_type",
-             "-of", "csv=p=0", str(path)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=5)
-        return "audio" in (r.stdout or "")
-    except Exception:
-        return None
+    whether a predecoded source is attached at all. None = unknown
+    (do not claim either)."""
+    return _probe_audio(path)["present"]
 
 
 def audio_start_offset(path):
     """Embedded audio stream start_time (s). Offset > 0 means silence
     must precede the PCM so original media timing is preserved."""
-    if shutil.which("ffprobe") is None:
-        return 0.0
-    try:
-        r = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "a:0",
-             "-show_entries", "stream=start_time",
-             "-of", "csv=p=0", str(path)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=5)
-        v = (r.stdout or "").strip().split("\n")[0]
-        return max(0.0, float(v)) if v and v != "N/A" else 0.0
-    except Exception:
-        return 0.0
+    return _probe_audio(path)["offset"]
 
 
 def audio_duration_frames(path):
     """Expected delivered PCM frames (duration * 50/s) for the
     frames-delivered-vs-expected sync metric, or None."""
-    if shutil.which("ffprobe") is None:
-        return None
-    try:
-        r = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "a:0",
-             "-show_entries", "stream=duration",
-             "-of", "csv=p=0", str(path)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=5)
-        v = (r.stdout or "").strip().split("\n")[0]
-        dur = float(v) if v and v != "N/A" else 0.0
-        return int(dur * 50) if dur else None
-    except Exception:
-        return None
+    return _probe_audio(path)["frames"]
 
 
 def pcm_holders():
@@ -231,6 +241,8 @@ class MixSource:
         self.primed = False
         self.done = threading.Event()
         self.eof = False
+        self._natural_eof = False   # stream genuinely exhausted —
+                                    # distinct from decode-thread exit
         self.dec_err = None
         self.proc = None             # ffmpeg child (reaped on exit)
         self.expected_frames = None  # ffprobe duration → accounting
@@ -339,6 +351,7 @@ class MixSource:
 
     def _decode(self):
         gen = self._iter_chunks()
+        natural = False
         try:
             for chunk in gen:
                 if self.done.is_set():
@@ -352,7 +365,8 @@ class MixSource:
                         time.sleep(0.005)   # backpressure bound
                 if self.done.is_set():
                     return
-        except Exception as e:
+            natural = True              # generator exhausted — the
+        except Exception as e:          # stream genuinely ended
             self.dec_err = str(e)
             log.warning("decoder src#%d failed: %s", self.id, e)
         finally:
@@ -360,6 +374,10 @@ class MixSource:
             # ffmpeg child (e.g. cancelled mid-stream) is reaped now,
             # not at GC time.
             gen.close()
+            # eof means "decode thread exited" — NOT "stream ended".
+            # _natural_eof distinguishes the two so a cancelled source
+            # can never masquerade as a completed one in the END line.
+            self._natural_eof = natural
             self.eof = True
 
     def take(self):
@@ -376,11 +394,12 @@ class MixSource:
                 self.discarded += 1
                 return self.buf.popleft()
             if self.end_reason is None:
-                # eof/dec_err still win over the cancel that reaped the
-                # source — a clean EOF finished by pump-initiated
-                # shutdown must not masquerade as a stop.
+                # Natural EOF/dec_err still win over the cancel that
+                # reaped the source — but a source cancelled mid-stream
+                # must report "cancelled", not "eof".
                 self.end_reason = ("dec_err" if self.dec_err else
-                                   "eof" if self.eof else "cancelled")
+                                   "eof" if self._natural_eof else
+                                   "cancelled")
             return None
         if not self.armed:
             return "fill"                # video not playing yet
@@ -400,7 +419,7 @@ class MixSource:
         if self.eof or self.dec_err or not self.thread.is_alive():
             if self.end_reason is None:
                 self.end_reason = ("dec_err" if self.dec_err else
-                                   "eof" if self.eof else
+                                   "eof" if self._natural_eof else
                                    "decoder-dead")
             return None
         return "empty"

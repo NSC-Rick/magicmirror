@@ -708,3 +708,36 @@ def test_snapshot_reports_persistence_and_holds(eng):
     assert snap["persisted"] is False          # no cb wired in fixture
     eng.duck_hold("x", bus=C.AUDIO_BUS_MEDIA)
     assert eng.snapshot()["duck_holds"] == {"x": C.AUDIO_BUS_MEDIA}
+
+
+# --------------------------------------------------------------- locking
+def test_completion_callback_never_runs_under_engine_lock():
+    """The commissioned ABBA inversion: pump's completion event reaches
+    the director (director._lock). If _emit delivered under _lock, a
+    blocked listener would deadlock against a director-thread play()
+    waiting on _lock. Events must leave only after _lock releases."""
+    import threading
+    import time
+    e = AudioEngine(SimAudioBackend(), auto_thread=False)
+    calls, entered, release = [], threading.Event(), threading.Event()
+
+    def on_event(etype, msg, data=None):
+        calls.append(etype)
+        if etype == "audio_completed":
+            entered.set()
+            release.wait(5)          # listener wedged on another lock
+
+    e.on_event = on_event
+    e.play(source="sim://a", duration_s=0.01)
+    time.sleep(0.05)                 # past _sim_end — pump completes it
+    pump_thread = threading.Thread(target=e.pump)
+    pump_thread.start()
+    assert entered.wait(3), "completion callback never ran"
+    t0 = time.monotonic()
+    e.play(source="sim://b")         # the director's outbound call —
+    assert time.monotonic() - t0 < 1.0, \
+        "play() blocked behind a stalled event callback (lock held " \
+        "during listener invocation — the deadlock vector)"
+    release.set()
+    pump_thread.join(3)
+    assert calls == ["audio_started", "audio_completed", "audio_started"]

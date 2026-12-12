@@ -750,3 +750,40 @@ def test_failed_cue_releases_held_resources():
     assert sub.dispatched
     d._fail_cue(d._exec["cues"]["c1"], "test-failure")
     assert sub.cancelled == ["c1"]
+
+
+def test_enqueue_event_never_blocks_on_director_lock():
+    """Subsystem->director ingest must return while _lock is held —
+    the GIE/audio producer threads hold their own locks; a synchronous
+    handle_event there was the commissioned lock inversion."""
+    evts = EventManager(capacity=50)
+    d = ExperienceDirector({}, evts, auto_thread=True)
+    try:
+        with d._lock:                       # producer arrives mid-dispatch
+            r = d.enqueue_event({"type": "probe", "id": "e-ing-1"})
+        assert r["queued"] is True
+        deadline = time.time() + 3
+        while "e-ing-1" not in d._seen_set and time.time() < deadline:
+            time.sleep(0.02)
+        assert "e-ing-1" in d._seen_set     # drain thread processed it
+    finally:
+        d.shutdown()
+
+
+def test_enqueue_event_preserves_fifo_and_stale_guards():
+    """Queued ingest keeps per-producer ordering and the existing
+    stale-exec/dedup semantics of handle_event."""
+    evts = EventManager(capacity=50)
+    d = ExperienceDirector({}, evts, auto_thread=True)
+    try:
+        for i in range(5):
+            d.enqueue_event({"type": "probe", "id": f"ord-{i}"})
+        d.enqueue_event({"type": "probe", "id": "ord-2"})   # duplicate
+        deadline = time.time() + 3
+        while len(d._seen_events) < 5 and time.time() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.1)                    # let the duplicate drain too
+        assert list(d._seen_events) == [f"ord-{i}" for i in range(5)], \
+            "ordering broken or duplicate admitted by queued ingest"
+    finally:
+        d.shutdown()

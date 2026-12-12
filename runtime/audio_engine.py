@@ -35,6 +35,7 @@ import random
 import shutil
 import threading
 import time
+from collections import deque
 
 from shared import constants as C
 
@@ -377,20 +378,45 @@ class AudioEngine:
         self._media_cb = media_volume_cb    # character_media -> video vol
         self._media_pushed = None           # last pct sent to the player
         self._persist_cb = persist_cb       # mixer-state save hook
+        # Outbound events queue here while _lock is held and are
+        # delivered by _flush_events AFTER the lock is released —
+        # a listener calls into the director (audio_completed →
+        # handle_event → director._lock); delivering while _lock is
+        # held is the commissioned lock-inversion deadlock.
+        self._evt_backlog = deque()
+        self._last_pump = 0.0            # pump-progress heartbeat —
+                                         # a wedged pump freezes it
         if auto_thread:
             self._ensure_thread()
 
     # ------------------------------------------------------------ events
     def _emit(self, etype, message, data=None, inst=None):
+        """Queue an outbound event — NEVER delivers inline. on_event
+        crosses into the director (handle_event → director._lock), so a
+        synchronous call under _lock deadlocks against a director-
+        thread play() waiting on _lock. The queue is flushed by
+        _flush_events once the producing lock section ends."""
         payload = dict(data or {})
         if inst is not None:
             payload.update({"instance": inst.id, "bus": inst.bus,
                             "asset_id": inst.asset_id,
                             "exec_id": inst.exec_id})
-        try:
-            self.on_event(etype, message, payload)
-        except Exception:
-            log.exception("audio event callback failed")
+        self._evt_backlog.append((etype, message, payload))
+
+    def _flush_events(self):
+        """Deliver queued events FIFO, OUTSIDE _lock. Called at the end
+        of every locked section that can emit (pump/play/stop/
+        safe_state); a missed path is still flushed by the next pump
+        iteration — delayed ≤50ms, never lost."""
+        while True:
+            try:
+                etype, message, payload = self._evt_backlog.popleft()
+            except IndexError:
+                return
+            try:
+                self.on_event(etype, message, payload)
+            except Exception:
+                log.exception("audio event callback failed")
 
     # ------------------------------------------------------------- pump
     def _ensure_thread(self):
@@ -403,7 +429,8 @@ class AudioEngine:
     def _loop(self):
         while not self._stop.wait(0.05):
             try:
-                self.pump()
+                self._last_pump = time.monotonic()   # progress heartbeat
+                self.pump()                          # for health stalls
             except Exception:
                 log.exception("audio pump error")
 
@@ -428,6 +455,7 @@ class AudioEngine:
             # covers duck ramps on character_media and keeps the player
             # level current for media started later.
             self._push_media_volume()
+        self._flush_events()    # events leave only after _lock is free
 
     def _step_ramp(self, inst, now):
         r = inst.ramp
@@ -619,7 +647,8 @@ class AudioEngine:
                              "t0": inst.started_at, "ms": inst.fade_in_ms}
             self._emit("audio_started", f"{inst.label} on {bus}",
                        {"loop": loop}, inst=inst)
-            return inst
+        self._flush_events()
+        return inst
 
     def _enforce_concurrency(self, inst):
         limit = BUS_CONCURRENCY.get(inst.bus, 4)
@@ -654,6 +683,7 @@ class AudioEngine:
                     inst.state = "fading_out"
                 else:
                     self._finish(inst, "stopped")
+        self._flush_events()
         return n
 
     def stop_all(self, exec_id=None):
@@ -862,6 +892,7 @@ class AudioEngine:
         self._duck_holds.clear()
         self.stop_all()
         self._emit("audio_stopped", "safe state — all audio stopped")
+        self._flush_events()
 
     def shutdown(self):
         self._stop.set()

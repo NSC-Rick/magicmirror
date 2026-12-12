@@ -645,9 +645,9 @@ class _FakeVlcMediaListPlayer:
     def stop(self):
         self.stopped = True
         self.mp.stopped = True
-
-    def release(self):
-        self.released = True
+        self.mp.em.fire(3)   # real libvlc emits MediaPlayerStopped for
+                             # the stopped item — the backend consumes
+                             # it against the superseded-event ledger
 
 
 class _FakeVlcInstance:
@@ -1936,10 +1936,14 @@ def test_stale_ended_does_not_complete_arming_play(monkeypatch, tmp_path):
 def test_legit_stop_and_pause_still_apply(monkeypatch, tmp_path):
     backend, tracker = _libvlc_backend(monkeypatch)
     _play(backend, _clip(tmp_path, "a.mp4"), media_type="video")
+    _fire(backend, EVT.STOPPED)      # the superseded underlay's terminal
+                                     # event — real libvlc emits it at
+                                     # the advance; settles the ledger
     _fire(backend, EVT.PLAYING)
     _fire(backend, EVT.PAUSED)
     assert tracker.status == C.PB_PAUSED
-    _fire(backend, EVT.STOPPED)
+    _fire(backend, EVT.STOPPED)      # the live item's own stop event —
+                                     # no superseded item is owed now
     assert tracker.status == C.PB_STOPPED
 
 
@@ -2134,3 +2138,163 @@ def test_live_advance_does_not_orphan_or_kill_attach(
     assert abs(row.frames - 75) <= 2
     assert row.nz > 0
     aeng.shutdown()
+
+
+def test_carryover_time_cannot_trigger_end_hold(
+        monkeypatch, tmp_path):
+    """libvlc's first TimeChanged/LengthChanged for a new item carry the
+    OUTGOING item's values — feeding them to _maybe_hold made the hold
+    (pause + synthesized 'ended') fire on a healthy mid-play clip. The
+    first post-change event of each kind is carryover: dropped."""
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    pa = _gate_b1_wav(tmp_path / "a.wav", dur_s=0.5)
+    pb = _gate_b1_wav(tmp_path / "b.wav", dur_s=10.0)
+    mp = eng.backend._inst.player.em
+    eng.play(pa, media_type="video")
+    eng.backend._exec.wait_idle()
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    eng.play(pb, media_type="video")
+    eng.backend._exec.wait_idle()
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    # A's values carried into B's first events — dropped, never fed to
+    # the end-hold heuristic (A ended at 480/500ms — inside the window).
+    mp.fire(6, 500)
+    mp.fire(7, 480)
+    time.sleep(0.3)
+    assert not eng.backend._holding, \
+        "stale carryover position triggered an end-hold on the new item"
+    assert eng.backend._mp.paused in (None, 0)
+    assert eng.tracker.status == "active"
+    # B's own first real values land on the SECOND event of each kind.
+    mp.fire(6, 10000)
+    mp.fire(7, 30)
+    assert eng.tracker.duration_ms == 10000
+    assert eng.tracker.position_ms == 30
+
+
+def test_superseded_end_hold_cannot_kill_next_item(
+        monkeypatch, tmp_path):
+    """_maybe_hold's executor-side pause + COMPLETED + synthesized
+    'ended' are item-owned: a play() issued after the hold was queued
+    must leave the hold dead — no pause on the new item, no COMPLETED
+    clobber, no queued 'ended' reaching the fresh AV attach."""
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    eng.backend._display_cfg["seamless_transitions"] = True
+    pa = _gate_b1_wav(tmp_path / "a.wav", dur_s=8.0)
+    pb = _gate_b1_wav(tmp_path / "b.wav", dur_s=1.0)
+    mp = eng.backend._inst.player.em
+    eng.play(pa, media_type="video")
+    eng.backend._exec.wait_idle()
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    # first pair = carryover (dropped); second lands A at 7700/8000 —
+    # inside the end-hold window → the hold gets queued on the executor.
+    mp.fire(6, 8000); mp.fire(7, 7700)
+    mp.fire(6, 8000); mp.fire(7, 7700)
+    assert _wait(lambda: eng.backend._holding)
+    # Supersede before the executor runs the queued hold.
+    eng.play(pb, media_type="video")
+    eng.backend._exec.wait_idle()
+    assert eng.backend._mp.paused in (None, 0), \
+        "queued end-hold paused the NEW item's player"
+    assert eng.tracker.status != "completed"
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    b_inst = eng._av.inst
+    time.sleep(0.3)
+    assert eng._av.inst is b_inst, \
+        "superseded generation's synthesized 'ended' released the " \
+        "fresh attach"
+    assert eng.tracker.status == "active"
+
+
+def test_queued_synth_ended_dies_with_its_generation(
+        monkeypatch, tmp_path):
+    """The sibling order: the hold's _do EXECUTES under its own
+    generation (legit pause + COMPLETED for A) — but its synthesized
+    'ended' drains only after B's play() bumped the serial, so the
+    tagged event is dropped instead of releasing B's attach."""
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    eng.backend._display_cfg["seamless_transitions"] = True
+    pa = _gate_b1_wav(tmp_path / "a.wav", dur_s=8.0)
+    pb = _gate_b1_wav(tmp_path / "b.wav", dur_s=1.0)
+    mp = eng.backend._inst.player.em
+    eng.play(pa, media_type="video")
+    eng.backend._exec.wait_idle()
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    mp.fire(6, 8000); mp.fire(7, 7700)
+    mp.fire(6, 8000); mp.fire(7, 7700)
+    assert _wait(lambda: eng.backend._holding)
+    eng.backend._exec.wait_idle()          # _do runs under A's serial
+    assert eng.backend._mp.paused == 1     # A's hold legitimately held
+    assert eng.tracker.status == "completed"
+    eng.play(pb, media_type="video")       # serial bumps — tagged
+    eng.backend._exec.wait_idle()          # 'ended' must now be dead
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    b_inst = eng._av.inst
+    time.sleep(0.4)                        # drain window for the tag
+    assert eng._av.inst is b_inst
+    assert eng.tracker.status == "active"
+
+
+def test_four_consecutive_clips_survive_reordered_terminal_events(
+        monkeypatch, tmp_path):
+    """4 sequential plays through the production advance path: each
+    clip's own events drive its lifecycle; a superseded item's lagging
+    'stopped' never kills the fresh attach; serials advance
+    monotonically; the last clip delivers its full PCM."""
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    mp = eng.backend._inst.player.em
+    paths = [_gate_b1_wav(tmp_path / f"c{i}.wav", dur_s=0.5)
+             for i in range(4)]
+    serials = []
+    for i, p in enumerate(paths):
+        eng.play(p, media_type="video")
+        eng.backend._exec.wait_idle()
+        serials.append(eng.backend._play_serial)
+        mp.fire(1)                            # clip i's 'playing'
+        assert _wait(lambda: eng._av.armed), f"clip {i} never armed"
+        inst = eng._av.inst
+        if i:
+            mp.fire(3)                        # previous item's lagging
+            time.sleep(0.15)                  # 'stopped' must not kill
+            assert eng._av.inst is inst, f"clip {i} attach released"
+            assert eng.tracker.status == "active"
+    assert serials == sorted(serials) and len(set(serials)) == 4
+    # The last clip's full PCM reaches the mixer with clean accounting.
+    src = eng._av.src
+    assert _wait(lambda: src.state == "finished"), "source never ended"
+    assert src.end_reason == "eof"
+    assert src.discarded == 0
+    assert abs(src.frames - 25) <= 2           # 0.5 s clip ≈ 25 frames
+    assert src.nz > 0
+
+
+def test_operator_stop_holds_through_terminal_flood(
+        monkeypatch, tmp_path):
+    """Operator stop mid-advance: status is written synchronously and a
+    subsequent flood of superseded terminal events must not resurrect
+    playback or the AV attach."""
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    mp = eng.backend._inst.player.em
+    pa = _gate_b1_wav(tmp_path / "a.wav", dur_s=1.0)
+    pb = _gate_b1_wav(tmp_path / "b.wav", dur_s=1.0)
+    eng.play(pa, media_type="video")
+    eng.backend._exec.wait_idle()
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    eng.play(pb, media_type="video")
+    eng.backend._exec.wait_idle()
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    eng.stop()                                # operator stop mid-play
+    eng.backend._exec.wait_idle()
+    assert eng.tracker.status == "stopped"
+    mp.fire(3); mp.fire(4)                    # superseded terminal flood
+    time.sleep(0.3)
+    assert eng.tracker.status in ("stopped", "completed")
+    assert eng._av.inst is None               # attach stays released

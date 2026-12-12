@@ -10,6 +10,7 @@ generation counter — cancelled-scene acknowledgments are ignored via
 generation + correlation checks.
 """
 
+import queue
 import random
 import threading
 import time
@@ -131,6 +132,18 @@ class ExperienceDirector:
         self._thread = None
         self._stop = threading.Event()
         self._activation_handler = None    # runtime wakes state machine
+        # Subsystem→director ingest — the ONLY inbound entry for
+        # producer threads that may hold their own locks (audio pump,
+        # media drain, GIE capture, speech worker). A synchronous
+        # handle_event on such a thread deadlocks against dispatch's
+        # outbound calls (director._lock → subsystem._lock). Events
+        # drain FIFO on a dedicated thread, one handle_event at a
+        # time — dedup, stale-exec guards and ordering are unchanged.
+        self._inbox = queue.Queue()
+        self._inbox_thread = None
+        self._ingest_lock = threading.Lock()
+        self._last_tick = 0.0              # pump-progress heartbeat
+                                           # (health stall detection)
 
     # ------------------------------------------------------------- logging
     def _log(self, etype, message, severity="info", data=None, corr=None):
@@ -180,6 +193,39 @@ class ExperienceDirector:
                 for eid, d in self._defs.items()}
 
     # ------------------------------------------------------------- events
+    def enqueue_event(self, evt):
+        """Non-blocking inbound entry for SUBSYSTEM producer threads.
+        The event is queued and processed by _ingest_loop on its own
+        thread — the producer never waits on _lock, so a subsystem
+        holding its own lock can never deadlock against our outbound
+        dispatch. Returns a receipt, not the routing result."""
+        if not self._auto_thread:
+            return self.handle_event(evt)   # injected-clock tests: sync
+        self._inbox.put_nowait(evt)
+        self._ensure_ingest()
+        return {"handled": None, "queued": True}
+
+    def _ensure_ingest(self):
+        with self._ingest_lock:
+            if self._inbox_thread and self._inbox_thread.is_alive():
+                return
+            self._inbox_thread = threading.Thread(
+                target=self._ingest_loop, daemon=True,
+                name="director-ingest")
+            self._inbox_thread.start()
+
+    def _ingest_loop(self):
+        while not self._stop.is_set():
+            try:
+                evt = self._inbox.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                self.handle_event(evt)
+            except Exception as e:
+                self._log("experience_faulted",
+                          f"inbound event error: {e}", severity="error")
+
     def handle_event(self, evt):
         """Normalize + route an inbound event. evt: {type, source, data,
         id?, correlation_id?}. Duplicate ids are dropped; events tagged
@@ -908,6 +954,7 @@ class ExperienceDirector:
     def _loop(self):
         while not self._stop.wait(0.1):
             try:
+                self._last_tick = time.monotonic()
                 self.tick()
             except Exception as e:
                 self._log("experience_faulted", f"tick error: {e}",
@@ -923,6 +970,8 @@ class ExperienceDirector:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=2)
+        if self._inbox_thread:
+            self._inbox_thread.join(timeout=2)
 
     # ------------------------------------------------------------- monitor
     def snapshot(self, wait_s=0.75):
