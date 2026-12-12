@@ -179,7 +179,8 @@ class AnimationEngine:
         return [e for e in entries if e.get("asset_id")]
 
     def trigger_category(self, category, character_id=None, asset_id=None,
-                         loop=False, selection=None, corr=None):
+                         loop=False, selection=None, corr=None,
+                         internal=False):
         """Play one clip for `category`. Returns a result dict; `played`
         reports what actually went to the surface (or the refusal reason).
         selection='random' forces a random pick; default (None) uses the
@@ -216,7 +217,8 @@ class AnimationEngine:
                      data={"loop": use_loop, "category": used_cat})
         self.media.play(path, loop=use_loop, meta=meta,
                         asset_id=pick["asset_id"], asset_name=asset_name,
-                        end_black=not use_loop, category=used_cat)
+                        end_black=(not use_loop) and not internal,
+                        category=used_cat)
         return {"triggered": True, "category": used_cat,
                 "asset_id": pick["asset_id"], "asset_name": asset_name,
                 "loop": use_loop}

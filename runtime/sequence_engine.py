@@ -106,7 +106,11 @@ class SequenceEngine:
                          f"asset missing for playback: {asset_id}",
                          severity="warning")
             return
-        handle = self.media.play(path, loop=loop, media_type=media_type)
+        handle = self.media.play(path, loop=loop, media_type=media_type,
+                                 end_black=False)   # the engine owns shot
+        # transitions — a held final frame beats a black flash between
+        # steps; explicit ACTION_BLACK and dormancy still black the
+        # surface on demand.
         if not loop:
             handle.wait(cancel_event=self._cancel)
         else:

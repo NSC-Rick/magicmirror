@@ -2142,10 +2142,12 @@ def test_live_advance_does_not_orphan_or_kill_attach(
 
 def test_carryover_time_cannot_trigger_end_hold(
         monkeypatch, tmp_path):
-    """libvlc's first TimeChanged/LengthChanged for a new item carry the
-    OUTGOING item's values — feeding them to _maybe_hold made the hold
-    (pause + synthesized 'ended') fire on a healthy mid-play clip. The
-    first post-change event of each kind is carryover: dropped."""
+    """libvlc's first TimeChanged for a new item carries the OUTGOING
+    item's position — feeding it to _maybe_hold made the hold (pause +
+    synthesized 'ended') fire on a healthy mid-play clip. The first
+    post-change position is carryover: dropped. 'length' is handled
+    separately — validated against the container's probed duration (the
+    file is the identity), never blind-dropped."""
     eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
     pa = _gate_b1_wav(tmp_path / "a.wav", dur_s=0.5)
     pb = _gate_b1_wav(tmp_path / "b.wav", dur_s=10.0)
@@ -2298,3 +2300,175 @@ def test_operator_stop_holds_through_terminal_flood(
     time.sleep(0.3)
     assert eng.tracker.status in ("stopped", "completed")
     assert eng._av.inst is None               # attach stays released
+
+
+# ---------------------------------------------------------------------------
+# Visual continuity — a lifecycle-owned clip's completion never implies
+# dormancy: the held final frame persists until the owner's next media maps
+# (the PoC C contract); only dormancy/stop/failure black the surface.
+# ---------------------------------------------------------------------------
+
+def test_probed_duration_hint_seeds_hold_without_length_event(
+        monkeypatch, tmp_path):
+    """libvlc may emit LengthChanged once (or never) — the container
+    probe seeds duration at exec, so the end-hold arms on REAL positions
+    regardless of event timing."""
+    from runtime import audio_mixer as M
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    eng.backend._display_cfg["seamless_transitions"] = True
+    monkeypatch.setattr(M, "cached_media_duration_ms", lambda p: 8000)
+    pa = _gate_b1_wav(tmp_path / "a.wav", dur_s=8.0)
+    mp = eng.backend._inst.player.em
+    eng.play(pa, media_type="video")
+    eng.backend._exec.wait_idle()
+    assert eng.tracker.duration_ms == 8000   # probe-seeded at exec —
+                                             # no 'length' event needed
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    mp.fire(7, 400)      # first TimeChanged — carryover, dropped
+    mp.fire(7, 7700)     # real position inside the hold window
+    assert _wait(lambda: eng.backend._holding), \
+        "end-hold did not arm on the probe-seeded duration"
+    assert eng.backend._mp.paused == 1
+
+
+def test_stale_length_rejected_against_probe_hint(
+        monkeypatch, tmp_path):
+    """A LengthChanged deviating from the container's probed duration is
+    superseded-item carryover — the file itself is the identity. A
+    matching event confirms and refines."""
+    from runtime import audio_mixer as M
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    monkeypatch.setattr(M, "cached_media_duration_ms", lambda p: 8000)
+    pa = _gate_b1_wav(tmp_path / "a.wav", dur_s=8.0)
+    mp = eng.backend._inst.player.em
+    eng.play(pa, media_type="video")
+    eng.backend._exec.wait_idle()
+    mp.fire(6, 500)      # stale carryover length — rejected by hint
+    assert eng.tracker.duration_ms == 8000
+    mp.fire(6, 8030)     # this item's real length — confirms
+    assert eng.tracker.duration_ms == 8030
+
+
+def test_internal_play_end_never_blacks_surface(
+        monkeypatch, tmp_path):
+    """end_black=False (director/sequence-owned) — an ended clip keeps
+    its held final frame: no black(), no deferred-black timer. The
+    owner's next play advances over the frame in the same vout."""
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    eng.backend._display_cfg["seamless_transitions"] = True
+    calls = []
+    monkeypatch.setattr(eng, "black", lambda *a, **k: calls.append(1))
+    pa = _gate_b1_wav(tmp_path / "a.wav", dur_s=8.0)
+    mp = eng.backend._inst.player.em
+    eng.play(pa, media_type="video", end_black=False)
+    eng.backend._exec.wait_idle()
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    mp.fire(6, 8000); mp.fire(7, 400)
+    mp.fire(6, 8000); mp.fire(7, 7700)
+    assert _wait(lambda: eng.backend._holding)
+    assert _wait(lambda: eng.tracker.status == "completed")
+    mp.fire(8)           # real EndReached draining too
+    time.sleep(0.3)
+    assert not calls, "lifecycle-owned clip end spawned a black surface"
+    assert eng._black_timer is None
+
+
+def test_manual_play_end_still_blacks(runtime_ctx):
+    """Contract preserved: an EXTERNAL/manual play still returns the
+    surface to black when its clip ends (non-held path)."""
+    ctx = runtime_ctx
+    eng = ctx.media
+    calls = []
+    eng.black = lambda *a, **k: calls.append(1)
+    eng.play("manual.mp4", end_black=True)
+    eng._on_event("ended", eng.tracker.snapshot())
+    time.sleep(0.15)
+    assert calls, "manual clip end did not return to the black surface"
+
+
+def test_play_media_internal_owns_visual_transition(
+        runtime_ctx, monkeypatch, tmp_path):
+    """Director-owned plays (internal=True) pass end_black=False — the
+    experience holds the outgoing frame until the incoming media maps.
+    Manual plays keep end_black=True."""
+    ctx = runtime_ctx
+    seen = []
+    orig = ctx.media.play
+    monkeypatch.setattr(
+        ctx.media, "play",
+        lambda *a, **k: (seen.append(k), orig(*a, **k))[1])
+    f = tmp_path / "v.mp4"; f.write_bytes(b"\x00")
+    ctx.play_media(str(f), internal=True)
+    assert seen[-1]["end_black"] is False
+    ctx.play_media(str(f))
+    assert seen[-1]["end_black"] is True
+
+
+def test_play_category_internal_owns_visual_transition(
+        runtime_ctx, monkeypatch):
+    """Category cues issued by the director get the same contract —
+    internal=True propagates to the clip's end_black."""
+    ctx = runtime_ctx
+    import io
+    ctx.assets.store(io.BytesIO(b"\x00fake"), "awake1", "awake.mp4",
+                     meta={"category": "awakening",
+                           "character_id": "santa",
+                           "duration_ms": 60000})
+    ctx.active_character = "santa"
+    seen = []
+    orig = ctx.media.play
+    monkeypatch.setattr(
+        ctx.media, "play",
+        lambda *a, **k: (seen.append(k), orig(*a, **k))[1])
+    ctx.play_category("awakening", character_id="santa", internal=True)
+    assert seen[-1]["end_black"] is False
+    ctx.play_category("awakening", character_id="santa")
+    assert seen[-1]["end_black"] is True
+
+
+def test_scene_transition_keeps_held_frame_until_next_maps(
+        monkeypatch, tmp_path):
+    """The full contract end-to-end: clip A ends holding its final
+    frame; B's play (end_black=False, director-owned) early-arms via
+    attach_next and advances INSIDE the vout — no black() anywhere in
+    the seam, and B's source delivers fully."""
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    eng.backend._display_cfg["seamless_transitions"] = True
+    calls = []
+    monkeypatch.setattr(eng, "black", lambda *a, **k: calls.append(1))
+    pa = _gate_b1_wav(tmp_path / "a.wav", dur_s=8.0)
+    pb = _gate_b1_wav(tmp_path / "b.wav", dur_s=1.5)
+    mp = eng.backend._inst.player.em
+    eng.play(pa, media_type="video", end_black=False)
+    eng.backend._exec.wait_idle()
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    # A reaches its end-hold and completes — frame stays.
+    mp.fire(6, 8000); mp.fire(7, 400)
+    mp.fire(6, 8000); mp.fire(7, 7700)
+    assert _wait(lambda: eng.backend._holding)
+    assert _wait(lambda: eng.tracker.status == "completed")
+    mp.fire(8)
+    time.sleep(0.3)
+    assert not calls                       # no black at the seam
+    # Director issues B — held-follow path: early-arm + in-vout advance.
+    eng.play(pb, media_type="video", end_black=False)
+    eng.backend._exec.wait_idle()
+    assert eng.backend._mp.paused in (None, 0)   # hold released for B
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    assert eng.tracker.status == "active"
+    b_src = eng._av.src
+    # B's source delivers completely — the seam didn't truncate audio.
+    assert _wait(lambda: b_src.state == "finished", timeout=8)
+    row = next((s for s in aeng.backend.mixer.history
+                if s.id == b_src.id), b_src)
+    assert row.end_reason == "eof"
+    assert row.discarded == 0
+    assert abs(row.frames - 75) <= 2
+    assert row.nz > 0
+    assert not calls                       # never black between scenes
+    assert not eng.backend._mlp.stopped    # one vout — never torn down
+    aeng.shutdown()

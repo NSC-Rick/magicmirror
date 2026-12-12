@@ -653,8 +653,14 @@ class RuntimeContext:
         self.sequences.stop()
         if not internal:
             self.director.abort("manual playback superseded experience")
+        # end_black=not internal: a clip owned by the experience holds
+        # its final frame until the next scene's media maps (PoC C
+        # in-vout advance) — clip completion inside an experience must
+        # never imply visual dormancy. Manual plays still return to
+        # black; dormancy/stop/failure black explicitly.
         self.media.play(path, loop=loop, media_type=media_type,
-                        asset_id=asset_id, asset_name=label, meta=meta)
+                        asset_id=asset_id, asset_name=label, meta=meta,
+                        end_black=not internal)
         if self.sm.state == C.STATE_DORMANT:
             try:
                 self.sm.transition(C.STATE_AWAKENING, "playback start")
@@ -678,7 +684,7 @@ class RuntimeContext:
         cid = character_id or self.active_character
         result = self.animations.trigger_category(
             category, character_id=cid, asset_id=asset_id, loop=loop,
-            selection=selection, corr=corr)
+            selection=selection, corr=corr, internal=internal)
         if result.get("triggered"):
             self.sm.context["current_asset"] = result["asset_id"]
             if self.sm.state == C.STATE_DORMANT:

@@ -29,6 +29,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 from shared import constants as C
+from . import audio_mixer as _am
 from . import display as dmod
 
 log = logging.getLogger("media_engine")
@@ -529,10 +530,13 @@ class LibVlcBackend(PlayerBackend):
         self._last_drain = 0.0          # event-drain progress heartbeat
         self._item_played_at = 0.0      # 'playing' timestamp — the
                                         # 'ended' impossibility check
-        self._seen_item_events = set()  # first 'time'/'length' after
-                                     # each item change is libvlc
+        self._seen_item_events = set()  # first 'time' after each item
+                                     # change is libvlc position
                                      # carryover from the OUTGOING
                                      # item — drop it
+        self._dur_hint = None        # (item_index, probed_ms) — the
+        self._dur_hint_ms = None     # container's own duration for the
+                                     # LIVE item; validates 'length'
         self._holding = False        # end-of-clip frame held for next play
         self._geom_pending_timer = False  # single-flight geometry apply
         self._underlay_wanted = False
@@ -693,12 +697,20 @@ class LibVlcBackend(PlayerBackend):
                     self, "_superseded_stops", 0) + 1
                 self._superseded_until = time.monotonic() + 3.0
             # The item changed — cached position/duration now belong to
-            # a dead item, and libvlc's first TimeChanged/LengthChanged
-            # for the new item commonly carries the OLD item's values.
+            # a dead item, and libvlc's first TimeChanged for the new
+            # item commonly carries the OLD item's position. The
+            # container-probed duration, keyed to this item index,
+            # survives: it IS this media's length, not an event's claim.
             self._seen_item_events = set()
             self._tracker.position_ms = None
             self._tracker.duration_ms = None
             self._item_played_at = 0.0
+            h = getattr(self, "_dur_hint", None)
+            if h and h[0] == self._item_pos and h[1]:
+                self._dur_hint_ms = h[1]
+                self._tracker.duration_ms = h[1]
+            else:
+                self._dur_hint_ms = None
         seen = getattr(self, "_seen_item_events", None)
         if seen is None:
             seen = self._seen_item_events = set()
@@ -736,6 +748,9 @@ class LibVlcBackend(PlayerBackend):
             elif name == "vout":
                 t.vout_mapped = True   # first frame actually mapped —
                                        # the on-screen truth bit
+                log.info("first frame mapped %dms into play",
+                         int((time.time() - (t.started_at or
+                                             time.time())) * 1000))
                 self._schedule_geometry()
             elif name in ("paused", "stopped", "ended") and \
                     t.status in (C.PB_RECEIVED, C.PB_VALIDATED,
@@ -789,16 +804,18 @@ class LibVlcBackend(PlayerBackend):
                 t.last_error = "libvlc playback error"
                 self._finish("libvlc playback error")
             elif name == "length":
-                if name not in seen:
-                    # First LengthChanged after an item change may carry
-                    # the OUTGOING item's duration — never feed it to
-                    # _maybe_hold or the status surface.
-                    seen.add(name)
-                    log.debug("dropping first %s post-change "
-                              "(value=%s)", name, value)
+                dur = int(value) if value and value > 0 else None
+                hint = getattr(self, "_dur_hint_ms", None)
+                if dur is not None and hint is not None \
+                        and abs(dur - hint) > 500:
+                    # Deviates from the container's probed duration — a
+                    # carryover from the superseded item, not this
+                    # media's length (the file itself is the identity).
+                    log.info("dropping stale length %sms "
+                             "(probe=%sms)", dur, hint)
                     return
-                t.duration_ms = int(value) if value and value > 0 \
-                    else None
+                if dur is not None:
+                    t.duration_ms = dur
             elif name == "time":
                 if name not in seen:
                     # libvlc's first TimeChanged for a new item reports
@@ -1296,6 +1313,7 @@ class LibVlcBackend(PlayerBackend):
             spec, _ = self._media_spec(
                 plan["src"], loop, None, start_ms,
                 media_type=media_type, _skip_positioning=True)
+            spec["dur_hint"] = plan.get("dur_hint")
             self._exec.submit("play", lambda: self._exec_play(spec))
             return
         self._baked = (plan["spec"]["canvas"][0],
@@ -1308,7 +1326,8 @@ class LibVlcBackend(PlayerBackend):
             options.append("image-duration=-1")
         if start_ms:
             options.append(f"start-time={max(0, start_ms) / 1000.0}")
-        spec = {"path": str(dst), "options": options}
+        spec = {"path": str(dst), "options": options,
+                "dur_hint": plan.get("dur_hint")}
         self._exec.submit("play_baked",
                           lambda: self._exec_play(spec))
 
@@ -1334,6 +1353,9 @@ class LibVlcBackend(PlayerBackend):
             if self._list.add_media(media) == 0:
                 self._mrls.append(media.get_mrl())
                 try:
+                    if self._holding:
+                        log.info("end-hold released — advancing over "
+                                 "held final frame")
                     self._mp.set_pause(0)   # release an end/comp hold —
                 except Exception:           # next() on a paused player
                     pass                    # may not advance
@@ -1350,6 +1372,20 @@ class LibVlcBackend(PlayerBackend):
                         self, "_advance_pending", 0) + 1
         if not advanced:
             self._fresh_list(media)
+        # Seed the item's duration from the container itself — bound to
+        # THIS spec (no cross-play races) and NEVER a cold probe: a
+        # wedged which()/ffprobe on the executor is a fatal-class stall.
+        # 'length' events then only CONFIRM it; the end-hold can arm on
+        # real positions even if libvlc's LengthChanged never lands.
+        # Keyed to the item index so the next_item reset re-applies it
+        # for THIS item only.
+        hint = spec.get("dur_hint")
+        if hint is None:
+            hint = _am.cached_media_duration_ms(spec["path"])
+        self._dur_hint = (len(self._mrls) - 1, hint)
+        self._dur_hint_ms = hint
+        if hint:
+            self._tracker.duration_ms = hint
         if self._display_cfg.get("fullscreen", True):
             try:
                 self._mp.set_fullscreen(True)
@@ -1404,6 +1440,13 @@ class LibVlcBackend(PlayerBackend):
         self._next_queued = len(specs) > 1
         self._mlp.set_media_list(ml)
         self._mlp.play()
+        hint = specs[0].get("dur_hint") if specs else None
+        if hint is None:
+            hint = _am.cached_media_duration_ms(specs[0]["path"])
+        self._dur_hint = (0, hint)
+        self._dur_hint_ms = hint
+        if hint:
+            self._tracker.duration_ms = hint
         if self._display_cfg.get("fullscreen", True):
             try:
                 self._mp.set_fullscreen(True)
@@ -1454,11 +1497,18 @@ class LibVlcBackend(PlayerBackend):
         handle = PlaybackHandle()
         spec, bake = self._media_spec(
             path, loop, meta, start_ms, media_type=media_type)
+        # The item's own container duration — memo-hit after the AvLink
+        # attach probed this exact path (free, non-blocking). Seeded into
+        # the tracker at exec time so the end-hold arms on real positions
+        # even when libvlc's LengthChanged never lands — and so a stale
+        # carryover length can be REJECTED against file truth.
+        spec["dur_hint"] = _am.cached_media_duration_ms(str(path))
         self._handle = handle
         self._geometry_pending = True
         if bake:
             # Async transcode onto the canvas; playback starts when done.
             # Status stays 'starting' — Studio sees the delay honestly.
+            bake["dur_hint"] = spec["dur_hint"]
             threading.Thread(
                 target=self._bake_then_play,
                 args=(handle, bake, loop, media_type, start_ms),
@@ -1583,6 +1633,8 @@ class LibVlcBackend(PlayerBackend):
         self._item_pos = 0
         self._item_played_at = 0.0
         self._next_queued = False
+        self._dur_hint = None
+        self._dur_hint_ms = None
 
     def stop(self):
         self._kill_bake_proc()
@@ -2095,6 +2147,15 @@ class MediaEngine:
                 # Off the libvlc event thread (reentrancy), but without the
                 # old 0.2s delay that widened the window-less gap.
                 threading.Thread(target=self.black, daemon=True).start()
+        elif name == "ended" and not self._end_black:
+            # Lifecycle-owned clip (experience scene, sequence shot,
+            # animation clip): its owner decides the visual transition.
+            # A held final frame stays on screen until the next play
+            # advances over it — no black is implied by completion.
+            log.info("clip ended — %s (lifecycle-owned)",
+                     "final frame held" if getattr(
+                         self.backend, "_holding", False)
+                     else "no auto-black")
         if self._on_event_cb:
             self._on_event_cb(name, snapshot)
 
@@ -2377,16 +2438,22 @@ class MediaEngine:
                 self._av.attach(paths[0], self._generation,
                                 media_type=mts[0])
                 t.audio_tracks = self._av.last_tracks
+                # Memo-hit read of item 0's probed duration — before
+                # attach_next evicts the single-entry probe cache.
+                hint0 = _am.cached_media_duration_ms(paths[0])
                 if len(paths) > 1:
                     self._av.attach_next(paths[1], media_type=mts[1],
                                          boundary=0)
             else:
+                hint0 = None
                 t.audio_tracks = None
             specs = []
             for p, mt in zip(paths, mts):
                 opts = ["image-duration=-1"] if mt == "image" else []
                 specs.append({"path": p, "options": opts,
                               "media_type": mt})
+            if specs:
+                specs[0]["dur_hint"] = hint0
             log.info("play_list %d item(s)", len(specs))
             handle = self.backend.play_list(specs)
             if t.status in (C.PB_RECEIVED, C.PB_VALIDATED):

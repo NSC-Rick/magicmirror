@@ -136,17 +136,19 @@ def _probe_audio(path):
     with _probe_lock:
         if _probe_last["path"] == path:
             return _probe_last["res"]
-        res = {"present": None, "offset": 0.0, "frames": None}
+        res = {"present": None, "offset": 0.0, "frames": None,
+               "media_ms": None}
         if shutil.which("ffprobe") is not None:
             try:
                 r = subprocess.run(
                     ["ffprobe", "-v", "error", "-select_streams", "a:0",
                      "-show_entries",
-                     "stream=codec_type,start_time,duration",
+                     "stream=codec_type,start_time,duration:format=duration",
                      "-of", "json", str(path)],
                     stdin=subprocess.DEVNULL,
                     capture_output=True, text=True, timeout=5)
-                streams = json.loads(r.stdout or "{}").get("streams")
+                doc = json.loads(r.stdout or "{}")
+                streams = doc.get("streams")
                 st = streams[0] if streams else {}
                 res["present"] = st.get("codec_type") == "audio"
                 try:
@@ -161,6 +163,17 @@ def _probe_audio(path):
                 except (TypeError, ValueError):
                     dur = 0.0
                 res["frames"] = int(dur * 50) if dur else None
+                # Container duration covers video-only files too — the
+                # deterministic length truth used to validate 'length'
+                # events and seed the end-hold (no event ordering).
+                try:
+                    fd = (doc.get("format") or {}).get("duration")
+                    fdur = float(fd) if fd and fd != "N/A" else 0.0
+                except (TypeError, ValueError):
+                    fdur = 0.0
+                if not fdur:
+                    fdur = dur
+                res["media_ms"] = int(fdur * 1000) if fdur else None
             except Exception:
                 pass
         _probe_last["path"], _probe_last["res"] = path, res
@@ -184,6 +197,25 @@ def audio_duration_frames(path):
     """Expected delivered PCM frames (duration * 50/s) for the
     frames-delivered-vs-expected sync metric, or None."""
     return _probe_audio(path)["frames"]
+
+
+def media_duration_ms(path):
+    """Container duration in ms — the file's own length truth, used to
+    seed the tracker's duration before 'length' events arrive and to
+    reject a stale LengthChanged carried over from a superseded item.
+    None = unknown (ffprobe missing or probe failed)."""
+    return _probe_audio(path)["media_ms"]
+
+
+def cached_media_duration_ms(path):
+    """Memoized media_duration_ms WITHOUT probing — never spawns
+    ffprobe or scans PATH. For call sites where blocking is dangerous
+    (the vlc executor: a wedged which()/subprocess is process-fatal).
+    None when the path was not already probed this generation."""
+    with _probe_lock:
+        if _probe_last["path"] == path:
+            return _probe_last["res"]["media_ms"]
+        return None
 
 
 def pcm_holders():
