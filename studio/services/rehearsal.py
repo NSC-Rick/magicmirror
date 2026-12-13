@@ -107,7 +107,23 @@ class RehearsalSession:
         return self.director.snapshot()
 
     def inject(self, evt):
-        return self.director.handle_event(evt)
+        r = self.director.handle_event(evt)
+        etype = (evt or {}).get("type") or ""
+        # adapter-completion parity: the real runtime learns playback
+        # completion from the media tracker / audio engine; in
+        # rehearsal the injected terminal event IS that observation —
+        # release adapter-tracked cues waiting on it
+        domain = {"playback_completed": "media",
+                  "playback_stopped": "media",
+                  "playback_failed": "media",
+                  "audio_completed": "audio",
+                  "audio_stopped": "audio",
+                  "audio_failed": "audio"}.get(etype)
+        sub = self.subs.get(domain) if domain else None
+        if sub is not None and hasattr(sub, "signal"):
+            sub.signal(etype)
+            self.director.tick()
+        return r
 
     def set_available(self, name, available):
         if name == "audio":

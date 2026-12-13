@@ -342,6 +342,9 @@ class RuntimeContext:
                 "av": lambda: (lambda av: av.snapshot() if av else None)(
                     getattr(self.media, "_av", None)),
                 "audio": lambda: self.audio.snapshot(),
+                "mixer_stats": lambda: (
+                    (self.audio.snapshot().get("mixer") or {})
+                    .get("stats")),
                 "definition": lambda eid:
                     (self.director._defs or {}).get(eid),
                 "assets": lambda dfn: asset_manifest(self, dfn),
@@ -533,6 +536,7 @@ class RuntimeContext:
     def _on_player_event(self, name, snapshot):
         etype = {"playing": "playback_started", "ended": "playback_completed",
                  "stopped": "playback_stopped", "error": "playback_failed",
+                 "loop_boundary": "media.loop_boundary",
                  "executor_stall": "media_executor_stall",
                  "executor_fatal": "media_executor_fatal"}.get(name)
         if name == "executor_fatal":
@@ -544,9 +548,17 @@ class RuntimeContext:
                                   "status": snapshot.get("status"),
                                   "asset_name": snapshot.get("asset_name"),
                                   "asset_id": snapshot.get("asset_id"),
-                                  "player": snapshot.get("player"),
-                                  "session": snapshot.get("session"),
-                                  "gen": snapshot.get("gen"),
+                                  "player": snapshot.get("player_session"),
+                                  "session": snapshot.get("player_session"),
+                                  "gen": snapshot.get("generation"),
+                                  "exec_id": snapshot.get("exec_id"),
+                                  "item_index": snapshot.get("item_index"),
+                                  "loop": snapshot.get("loop"),
+                                  "loop_iterations":
+                                      snapshot.get("loop_iterations"),
+                                  "position_ms": snapshot.get("position_ms"),
+                                  "duration_ms": snapshot.get("duration_ms"),
+                                  "vout_mapped": snapshot.get("vout_mapped"),
                                   "error": snapshot.get("last_error")})
             # media events feed active cue completions — queued: the
             # media drain thread must never wait on director._lock
@@ -606,16 +618,25 @@ class RuntimeContext:
                     "message": str(e)}
 
     def _audio_surface_active(self):
-        """Character media or generated audio is sounding — guest
-        detection stays suppressed while the mirror is talking."""
+        """Character dialogue is sounding (or armed to sound) — guest
+        detection stays suppressed while the mirror is talking.
+        Silent and non-dialogue media do NOT suppress: a listening
+        loop must not hold the microphone closed (R0001/R0053
+        commissioning). The suppression flag rides on the audio
+        instance — declared dialogue clips, voice-bus speech and
+        unflagged manual audio suppress; ambience/music/non-dialogue
+        media audio do not."""
         try:
-            if self.media.tracker.status in (C.PB_STARTING, C.PB_ACTIVE,
-                                             C.PB_PAUSED):
+            t = self.media.tracker
+            if t.status in (C.PB_STARTING, C.PB_PAUSED) and t.dialogue:
                 return True
         except Exception:
             pass
         try:
-            return any(True for _ in self.audio._instances.values())
+            return any(
+                getattr(i, "suppress_detection", True) and
+                i.state in ("starting", "playing", "paused")
+                for i in self.audio._instances.values())
         except Exception:
             return False
 
@@ -706,7 +727,8 @@ class RuntimeContext:
         return ms
 
     def play_media(self, path, loop=False, media_type=None, label=None,
-                   asset_id=None, meta=None, corr=None, internal=False):
+                   asset_id=None, meta=None, corr=None, internal=False,
+                   exec_id=None):
         """Playback — suspends the animation engine so commands and
         auto-animation never fight over the surface. internal=True marks
         director-owned playback (experience cues): orchestrated plays must
@@ -723,7 +745,7 @@ class RuntimeContext:
         # black; dormancy/stop/failure black explicitly.
         self.media.play(path, loop=loop, media_type=media_type,
                         asset_id=asset_id, asset_name=label, meta=meta,
-                        end_black=not internal)
+                        end_black=not internal, exec_id=exec_id)
         if self.sm.state == C.STATE_DORMANT:
             try:
                 self.sm.transition(C.STATE_AWAKENING, "playback start")
@@ -733,10 +755,13 @@ class RuntimeContext:
         self.events.log("playback_started", f"playing {label or path}",
                         device_id=self.config.device_id, correlation_id=corr,
                         data={"loop": loop, "internal": bool(internal),
+                              "asset_id": asset_id, "exec_id": exec_id,
+                              "gen": self.media.tracker.generation,
                               "backend": self.media.backend.name})
 
     def play_category(self, category, character_id=None, asset_id=None,
-                      loop=False, selection=None, corr=None, internal=False):
+                      loop=False, selection=None, corr=None,
+                      internal=False, dialogue=None, exec_id=None):
         """Category trigger — like play_media but the animation engine
         picks the clip (auto/manual asset selection). internal=True marks
         director-owned playback (experience cues) — it must not abort the
@@ -748,7 +773,8 @@ class RuntimeContext:
         cid = character_id or self.active_character
         result = self.animations.trigger_category(
             category, character_id=cid, asset_id=asset_id, loop=loop,
-            selection=selection, corr=corr, internal=internal)
+            selection=selection, corr=corr, internal=internal,
+            dialogue=dialogue, exec_id=exec_id)
         if result.get("triggered"):
             self.sm.context["current_asset"] = result["asset_id"]
             if self.sm.state == C.STATE_DORMANT:
@@ -763,6 +789,8 @@ class RuntimeContext:
                             data={"category": category,
                                   "asset_id": result["asset_id"],
                                   "loop": result["loop"],
+                                  "exec_id": exec_id,
+                                  "gen": self.media.tracker.generation,
                                   "internal": bool(internal)})
         return result
 

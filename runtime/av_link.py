@@ -130,7 +130,8 @@ class AvLink:
         self.b_arm_advance_ms = None  # arm→item-change span (commissioning)
 
     # ------------------------------------------------------------ attach
-    def _attach_one(self, path, media_type, asset_id, owner):
+    def _attach_one(self, path, media_type, asset_id, owner, loop=False,
+                    suppress_detection=None, exec_id=None):
         """Shared attach internals — returns (inst, src, tracks).
         No state writes; callers own record-keeping."""
         if media_type == "image" or not path:
@@ -146,8 +147,9 @@ class AvLink:
                 source=str(path), bus=C.AUDIO_BUS_MEDIA,
                 asset_id=asset_id or os.path.basename(str(path)),
                 duration_s=None, dialogue=True, owner=owner,
-                armed=False, start_offset_s=off,
-                expected_frames=exp)
+                loop=loop, armed=False, start_offset_s=off,
+                expected_frames=exp, exec_id=exec_id, embedded=True,
+                suppress_detection=suppress_detection)
         except Exception as e:
             self.attach_error = str(e)
             log.warning("av attach failed for %s: %s", path, e)
@@ -157,7 +159,8 @@ class AvLink:
         return inst, inst.handle, tracks
 
     def attach(self, path, gen, media_type=None, asset_id=None,
-               owner="media"):
+               owner="media", loop=False, suppress_detection=None,
+               exec_id=None):
         """Predecode the embedded audio of `path` as a gated
         character_media instance. Called at play() so the decoder
         prebuffers while the player's vout arms. No-audio clips and
@@ -174,15 +177,17 @@ class AvLink:
         if media_type == "image" or not path:
             return None
         self._attach_t0 = time.monotonic()
-        inst, src, tracks = self._attach_one(path, media_type,
-                                             asset_id, owner)
+        inst, src, tracks = self._attach_one(
+            path, media_type, asset_id, owner, loop=loop,
+            suppress_detection=suppress_detection, exec_id=exec_id)
         self.last_tracks = tracks
         self.inst, self.src = inst, src
         return inst
 
     # ------------------------------------------- queued transitions (C)
     def attach_next(self, path, media_type=None, asset_id=None,
-                    boundary=None):
+                    boundary=None, loop=False, suppress_detection=None,
+                    exec_id=None):
         """Predecode the FOLLOWING item's embedded audio while the
         outgoing item still plays; a TransSeq daemon early-arms it
         inside the lead window (or holds B's first frame when A's
@@ -192,8 +197,9 @@ class AvLink:
         self._release_next()
         if not path or media_type == "image":
             return
-        inst, src, tracks = self._attach_one(path, media_type,
-                                             asset_id, "media")
+        inst, src, tracks = self._attach_one(
+            path, media_type, asset_id, "media", loop=loop,
+            suppress_detection=suppress_detection, exec_id=exec_id)
         self.last_tracks = tracks
         if inst is None:
             return

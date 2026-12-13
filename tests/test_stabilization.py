@@ -641,9 +641,11 @@ class _FakeVlcMediaListPlayer:
         self.ml = None
         self.item = 0
         self.played = False
+        self.play_calls = 0
         self.stopped = False
         self.released = False
         self.state = "idle"
+        self.playback_mode = None
         self.em = _FakeVlcEventManager()
 
     def event_manager(self):
@@ -654,6 +656,17 @@ class _FakeVlcMediaListPlayer:
 
     def get_media_player(self):
         return self.mp
+
+    def set_playback_mode(self, mode):
+        self.playback_mode = mode
+
+    def play_item_at_index(self, idx):
+        if self.ml is None or not (0 <= idx < len(self.ml.medias)):
+            return -1
+        self.item = idx
+        self.mp.set_media(self.ml.medias[idx])
+        self.play()
+        return 0
 
     def set_media_list(self, ml):
         if self.played:
@@ -668,6 +681,7 @@ class _FakeVlcMediaListPlayer:
 
     def play(self):
         self.played = True
+        self.play_calls += 1
         self.state = "playing"
         self.mp.played = True
         self.mp.state = "playing"
@@ -742,6 +756,8 @@ def _fake_vlc_module():
             Idle="idle", Opening="opening", Buffering="buffering",
             Playing="playing", Paused="paused", Stopped="stopped",
             Ended="ended", Error="error"),
+        PlaybackMode=types.SimpleNamespace(
+            default="default", loop="loop", repeat="repeat"),
     )
 
 
@@ -819,6 +835,42 @@ def test_libvlc_loop_option(monkeypatch, tmp_path):
     _play(backend, clip, loop=True, media_type="video")
     opts = backend._inst.medias[-1].options
     assert "input-repeat=-1" in opts
+    # Per-media input-repeat is ignored by libvlc's list player on the
+    # commissioned build; MLP repeat-current is the authoritative loop.
+    assert backend._mlp.playback_mode == "repeat"
+    _play(backend, tmp_path / "next.mp4", loop=False, media_type="video")
+    assert backend._mlp.playback_mode == "default"
+
+
+def test_libvlc_loop_end_restarts_item_not_completed(
+        monkeypatch, tmp_path):
+    """R0053: a looping clip's EndReached/Stopped pair is a boundary,
+    never a playback completion, and stale trailing events cannot kill
+    the restarted iteration."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    events = []
+    backend._on_event = lambda n, s: events.append(n)
+    _play(backend, _clip(tmp_path, "idle.mp4"), loop=True,
+          media_type="video")
+    _fire(backend, EVT.PLAYING)
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    serial = backend._play_serial
+    backend._mp.state = "ended"
+    backend._mlp.state = "ended"
+    _fire(backend, EVT.ENDED)
+    assert _wait(lambda: tracker.loop_iterations == 1)
+    assert tracker.status in (C.PB_STARTING, C.PB_ACTIVE)
+    assert backend._play_serial == serial + 1
+    backend._exec.wait_idle()
+    assert backend._mlp.item == 0
+    assert backend._mlp.play_calls >= 2
+    assert "loop_boundary" in events
+    assert "ended" not in events
+    # The trailing stopped notification was tagged with the retired
+    # generation and cannot terminate iteration two.
+    _fire(backend, EVT.STOPPED)
+    backend._exec.wait_idle()
+    assert tracker.status != C.PB_STOPPED
 
 
 def test_libvlc_engine_startup_black(monkeypatch, tmp_path):
@@ -1542,6 +1594,11 @@ def test_end_hold_pauses_and_completes(monkeypatch, tmp_path):
     assert backend._player.paused == 1
     assert tracker.status == "completed"
     assert backend._holding is True
+    # 'ended' is re-queued through the drain thread — wait bounded
+    for _ in range(50):
+        if "ended" in delivered:
+            break
+        time.sleep(0.02)
     assert "ended" in delivered             # completion reaches the engine
 
 

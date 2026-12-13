@@ -345,6 +345,11 @@ class InteractionEngine:
                         level_dbfs > self._peak_dbfs:
                     self._peak_dbfs = level_dbfs
                 self._speech_ms += _frame_ms(self._cfg)
+                if self._speech_ms >= self._cfg["min_speech_ms"]:
+                    # a qualified utterance is in flight even before
+                    # its EOS — a deadline hit mid-speech is
+                    # 'unrecognized', never 'no_response'
+                    self._heard_speech = True
             else:
                 if self.state == STATE_SPEECH:
                     if self._speech_ms >= self._cfg["min_speech_ms"]:
@@ -414,7 +419,18 @@ class InteractionEngine:
                 return
         timeout_s = self._session_timeout_s or \
             self._cfg["response_timeout_s"]
-        if self.state == STATE_LISTENING and \
+        # The response window measures from LISTENING entry. For
+        # classifying sessions it applies in every active state —
+        # repeated speech activity (echo flutter, out-of-grammar
+        # chatter) must not postpone the deadline indefinitely; an
+        # unclassified utterance at the boundary is 'unrecognized'.
+        # Non-classifying sessions keep the narrower rule: the window
+        # only elapses while actually listening (an in-flight utterance
+        # completes via the end_silence check above).
+        window_states = (STATE_LISTENING, STATE_SPEECH, STATE_EOS) \
+            if self._session_spec else (STATE_LISTENING,)
+        if self.state in window_states and \
+                self._listen_at is not None and \
                 (now - self._listen_at) >= timeout_s:
             if self._session_spec and self._heard_speech:
                 # speech was heard but never classified — distinct from

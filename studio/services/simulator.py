@@ -313,7 +313,8 @@ class SimulatedRuntime:
         # records carry simulated:true + type 'rehearsal' so they can
         # never be mistaken for hardware evidence.
         from runtime.reporting import (ExecutionRecorder,
-                                       REPORTING_DEFAULTS)
+                                       REPORTING_DEFAULTS, build_info)
+        _bi = build_info()
         self.report_recorder = ExecutionRecorder(
             store=None,
             config=dict(REPORTING_DEFAULTS, flush_interval_s=0.5),
@@ -325,6 +326,11 @@ class SimulatedRuntime:
                 "uptime": lambda: round(time.time() - self.started_at, 1),
                 "simulated": lambda: True,
                 "exec_kind": lambda: "rehearsal",
+                "studio_build": lambda: {
+                    "name": "magic-mirror-studio",
+                    "version": _bi.get("version"),
+                    "git_commit": _bi.get("git_commit"),
+                    "git_dirty": _bi.get("git_dirty")},
                 "config": lambda: {
                     "effective": {"simulated": True,
                                   "interaction": dict(
@@ -771,6 +777,7 @@ class SimulatedRuntime:
             "active_character_id": self.character_id,
             "current_asset": self.current_asset,
             "volume": self._volume,
+            "volume_effective": self._volume,
             "uptime_sec": round(time.time() - self.started_at, 1),
             "playback": dict(self._playback, simulated=True),
             "maintenance": self._maintenance,

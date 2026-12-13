@@ -49,17 +49,19 @@ renderings of that record — no parallel evidence pipeline exists.
 | Requirement (spec §) | Evidence source | Status |
 |---|---|---|
 | Execution identity & provenance (§5) | Director `experience_started` + RuntimeContext build info (version, git commit/dirty probed once at boot) | implemented |
-| Effective config snapshot (§6) | `config.to_safe_dict()` + `config._yaml_raw` + persisted `.audio/.interaction/.speech/.display.json`; override diff computed at exec start | implemented |
+| Effective config snapshot (§6) | `config.to_safe_dict()` + `config._yaml_raw` + persisted `.audio/.interaction/.speech/.display.json`; **runtime-applied overlay** — engine `_cfg` (interaction/speech), mixer master/media-effective volume, `av_sync_ms` — wins over the file view; `discrepancies[]` records config_view vs applied, `overrides[].source` marks `runtime_applied`; `interaction_readback` carries provider threshold/ambient/sensitivity | implemented |
 | Hardware/ops environment (§7) | `diagnostics.collect()`, `probe_display()` (cached ≤120 s), `hw_ids` ALSA lists, `/sys/bus/usb` enumeration, health snapshot, readiness, network monitor | implemented |
 | Bounded resource samples (§7) | recorder sampler thread — psutil/thermal only, cadence `sample_interval_s` (default 5 s) | implemented |
 | Experience definition snapshot (§8) | deployed definition embedded verbatim + `definition_hash` (sha256 canonical) + asset manifest resolved via `runtime.assets` | implemented |
 | Director decision trace (§9) | enriched `scene_entered/completed/transition` payloads + `transition_evaluated` events (candidates, condition results, selected/rejected, ctx values) + `event_rejected` (stale/dup) | implemented |
 | Cue execution diagnostics (§10) | `cue_started/cue_completed/cue_failed` carry eligible/dispatch/ack/complete monotonic stamps, completion policy, attempts, resource | implemented |
-| Media lifecycle + AV sync (§11) | all verified `_drain` events logged (`media.first_frame`, `media.item_advance`, `media.paused`, `media.duration_known`, `playback_*`) + `media.av_*` milestones + `AvLink.snapshot()` at start/end | implemented |
+| Media lifecycle + AV sync (§11) | all verified `_drain` events logged (`media.first_frame`, `media.item_advance`, `media.paused`, `media.duration_known`, `media.loop_boundary`, `playback_*`) carrying `exec_id`/`gen`/`item_index`/`loop_iterations`/`player_session`/`vout_mapped` + `media.av_*` milestones + `AvLink.snapshot()` at start/end | implemented |
 | Guest interaction (§12) | existing `interaction.*` lifecycle + added ambient/threshold/peak/wait fields | implemented |
 | Speech recognition (§13) | existing `speech.*` journal + added session grammar/spec + per-candidate scores | implemented |
 | Unified chronological journal (§14) | EventManager listener feed; `seq` + `t_mono` + UTC per entry; `scope` = execution\|context; ±context_s window | implemented |
-| Final state reconciliation (§15) | post-finish subsystem snapshots + findings rules | implemented |
+| Final state reconciliation (§15) | post-finish subsystem snapshots + findings rules; `final_state` = at-termination truth, `final_state_verified` = second snapshot after `verify_delay_s` (1.5 s) with `cleanup.resolved`/`persistent`/`new` reconciliation | implemented |
+| History vs current evidence | cumulative mixer counters are exec-attributed via `audio.mixer_stats_start`/`_end`/`_delta`; `mixer.history` remains the persistent log; resource samples only append to open records | implemented |
+| Execution ownership | `exec_id` threads Director→subsystem→media engine→embedded audio (`AudioInstance.embedded` + `exec_id`); internal cues never open standalone `manual_playback`/`audio_playback` records; duplicate advisory `playback_started` events fold into the single open playback record | implemented |
 | Operator observations (§16) | `POST /reports/<id>/observations` — stored inside the record, acceptance statuses | implemented |
 | Video correlation (§17) | `recording` block (reference/notes) + chronological milestones; no runtime video | implemented (fields) |
 | Studio interface (§18) | `/reports` blueprint: history, filters, detail, observations, exports | implemented |
@@ -80,6 +82,31 @@ renderings of that record — no parallel evidence pipeline exists.
 - VLC `time`/`length` callbacks are evidence writes, not lifecycle
   verdicts — `time` is **not** journaled (per-frame volume); `length`,
   `vout`, `next_item`, `paused` are.
+
+### Speech latency semantics
+
+`latency_ms` on a Vosk `final` result measures **first queued audio
+chunk → final result emitted** — it is *not* processing time. It
+contains the spoken duration, Vosk's endpointing silence wait, and
+queue/worker lag. A 7–10 s reported latency typically means the
+utterance plus Vosk's endpointing wait took that long, not that a
+short phrase took 8 s to decode.
+
+Decomposed fields on `speech.recognition.final` (and carried into
+`interaction.classified` `data.timing`):
+
+- `first_partial_ms` — audio start → first partial (recognizer
+  warm-up + intake lag).
+- `speech_dur_ms` — last word's `end` offset (SetWords) — the
+  utterance's own duration.
+- `endpointing_ms` — `latency_ms − speech_dur_ms` — the post-speech
+  wait Vosk imposed plus residual processing. Long conversational
+  pauses live here; tune via `speech.endpointer`
+  (short|medium|long|verylong; unset keeps the Vosk default).
+
+Perceived guest→response latency = `interaction.speech_ended` (or
+`interaction.classified`) → `playback_started` `elapsed_ms` delta in
+the same run report journal — both carry `t_mono`.
 
 ## 4. Correlation strategy
 

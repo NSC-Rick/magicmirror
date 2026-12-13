@@ -42,7 +42,11 @@ class MediaSubsystem(SubsystemAdapter):
                 return False, f"asset missing: {aid}"
             self.ctx.play_media(path, loop=loop, asset_id=aid,
                                 label=p.get("label"), corr=corr,
-                                internal=True)
+                                internal=True,
+                                exec_id=ctxvars.get("_exec_id")
+                                if ctxvars else None,
+                                meta={"dialogue":
+                                      bool(p.get("dialogue"))})
             if p.get("dialogue"):
                 self.ctx.audio.duck_hold(cue["id"],
                                          bus=C.AUDIO_BUS_MEDIA)
@@ -51,7 +55,9 @@ class MediaSubsystem(SubsystemAdapter):
             res = self.ctx.play_category(
                 p.get("category"), character_id=p.get("character_id"),
                 asset_id=p.get("asset_id"), loop=bool(p.get("loop")),
-                selection=p.get("selection"), corr=corr, internal=True)
+                selection=p.get("selection"), corr=corr, internal=True,
+                exec_id=ctxvars.get("_exec_id") if ctxvars else None,
+                dialogue=bool(p.get("dialogue")))
             if res.get("triggered") and p.get("dialogue"):
                 self.ctx.audio.duck_hold(cue["id"],
                                          bus=C.AUDIO_BUS_MEDIA)

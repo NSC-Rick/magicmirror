@@ -103,7 +103,7 @@ def blank_report(exec_id, run_id, exec_type):
             "runtime": {"name": None, "version": None,
                         "git_commit": None, "git_dirty": None},
             "studio": {"name": None, "version": None,
-                       "git_commit": None},
+                       "git_commit": None, "git_dirty": None},
             "generated_at": None,
         },
         "status": "in_progress",

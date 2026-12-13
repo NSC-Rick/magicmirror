@@ -530,3 +530,157 @@ def test_cue_correlation_ids():
         assert r["correlation_id"].endswith(":cq")
     ack = [r for r in rows if r["event_type"] == "cue_dispatched"][0]
     assert ack["data"]["ack"] is True
+
+
+# ------------------------------------------------------------------- P5
+def test_embedded_audio_never_spawns_orphan_record():
+    """Media-embedded audio is playback evidence, not a standalone
+    audio_playback execution (spec: no duplicate internal records)."""
+    rec, evts = recorder()
+    evts.log("audio_started", "embedded", source="audio",
+             data={"instance": "a05", "bus": "character_media",
+                   "embedded": True, "exec_id": None, "loop": False})
+    evts.log("playback_started", "playing clip", source="media",
+             data={"loop": False, "internal": False})
+    evts.log("audio_completed", "done", source="audio",
+             data={"instance": "a05", "embedded": True})
+    evts.log("playback_completed", "ended", source="media",
+             data={"status": "ended"})
+    drain(rec)
+    rows = rec.list()
+    assert len(rows) == 1 and rows[0]["type"] == "manual_playback"
+    rep = rec.get(rows[0]["id"])
+    types = [e["type"] for e in rep["events"]]
+    assert "audio_completed" in types          # owned evidence
+    assert "audio_started" in types            # pre-context backfill
+    assert any(e["instance"] == "a05"
+               for e in rep["audio"]["events"])
+
+
+def test_exec_owned_embedded_audio_joins_exec_record():
+    rec, evts = recorder()
+    exec_events(evts, pre_terminal=lambda: (
+        evts.log("audio_started", "embedded", source="audio",
+                 data={"instance": "a06", "bus": "character_media",
+                       "embedded": True, "exec_id": "e1"}),
+        evts.log("audio_completed", "done", source="audio",
+                 data={"instance": "a06", "embedded": True,
+                       "exec_id": "e1"})))
+    drain(rec)
+    assert len(rec.list()) == 1
+    rep = rec.get("e1")
+    assert any(e["instance"] == "a06"
+               for e in rep["audio"]["events"])
+
+
+def test_studio_provenance_filled_when_provided():
+    rec, evts = recorder(providers={
+        "studio_build": lambda: {"name": "magic-mirror-studio",
+                                 "version": "9.9.9",
+                                 "git_commit": "abc123",
+                                 "git_dirty": False}})
+    exec_events(evts)
+    drain(rec)
+    st = rec.get("e1")["provenance"]["studio"]
+    assert st["version"] == "9.9.9" and st["git_commit"] == "abc123"
+
+
+def test_mixer_stats_delta_attribution():
+    """Persistent mixer counters are attributed per-execution via a
+    start/end pair — history stays out of the exec share."""
+    calls = {"n": 0}
+
+    def mstats():
+        calls["n"] += 1
+        return {"src_underruns": calls["n"] * 3,
+                "sink_underruns": 0, "frames": calls["n"] * 100}
+
+    rec, evts = recorder(providers={
+        "audio": lambda: {"instances": [], "mixer": {"stats": mstats(),
+                                                   "history": []}},
+        "mixer_stats": mstats})
+    exec_events(evts)
+    drain(rec)
+    au = rec.get("e1")["audio"]
+    # calls: init mstats(#1->3), finalize audio snapshot(#2), end(#3->9)
+    assert au["mixer_stats_delta"]["src_underruns"] == 6
+    assert au["mixer_stats_delta"]["frames"] == 200
+
+
+def test_verified_cleanup_snapshot():
+    """final_state is the at-termination truth; final_state_verified is
+    taken after the grace delay and reconciles findings."""
+    states = iter([
+        {"runtime_state": "DORMANT",
+         "interaction": {"state": "listening"},
+         "findings": ["interaction session still active (listening)"]},
+        {"runtime_state": "DORMANT",
+         "interaction": {"state": "idle"},
+         "findings": []}])
+    rec, evts = recorder(
+        providers={"final_state": lambda *a: next(states)},
+        verify_delay_s=0.01)
+    exec_events(evts)
+    drain(rec)                                # finalize — snapshot 1
+    import time as _t
+    _t.sleep(0.05)
+    drain(rec)                                # post-context — snapshot 2
+    rep = rec.get("e1")
+    assert rep["final_state"]["findings"] == [
+        "interaction session still active (listening)"]
+    assert rep["final_state_verified"]["findings"] == []
+    assert rep["cleanup"]["resolved"] == [
+        "interaction session still active (listening)"]
+    assert rep["cleanup"]["persistent"] == []
+
+
+def test_config_applied_overlay_discrepancy():
+    """Runtime-applied values win over the config-file view and the
+    disagreement is recorded, not hidden."""
+    from types import SimpleNamespace
+    from runtime.reporting import config_snapshot
+    ctx = SimpleNamespace()
+    ctx.config = SimpleNamespace(
+        to_safe_dict=lambda: {"volume": 60,
+                              "interaction": {"end_silence_ms": 1500},
+                              "audio": {"av_sync_ms": 0}},
+        _yaml_raw={"volume": 60, "interaction": {"end_silence_ms": 1500}},
+        _yaml_path="/etc/mm.yaml", _env_used=[])
+    ctx._audio_file = ctx._interaction_file = None
+    ctx._speech_file = ctx._display_file = None
+    ctx.audio = SimpleNamespace(
+        master={"volume": 83, "muted": False},
+        _media_effective=lambda: 95, av_sync_ms=250)
+    ctx.interaction = SimpleNamespace(status=lambda: {
+        "config": {"end_silence_ms": 1000},
+        "provider": {"threshold_dbfs": -39.8, "sensitivity": 61,
+                     "ambient_dbfs": -48.9}})
+    ctx.speech = None
+    snap = config_snapshot(ctx)
+    assert snap["effective"]["volume"] == 83
+    assert snap["effective"]["audio"]["av_sync_ms"] == 250
+    assert snap["effective"]["interaction"]["end_silence_ms"] == 1000
+    keys = {d["key"] for d in snap["discrepancies"]}
+    assert {"volume", "audio.av_sync_ms",
+            "interaction.end_silence_ms"} <= keys
+    src = {o["key"]: o["source"] for o in snap["overrides"]}
+    assert src["volume"] == "runtime_applied"
+    assert snap["applied"]["media_effective_volume"] == 95
+    assert snap["interaction_readback"]["threshold_dbfs"] == -39.8
+
+
+def test_backend_advisory_started_is_not_a_second_exec():
+    """_on_player_event + play_media both log playback_started for ONE
+    play — a single-surface device can never run two concurrent manual
+    playbacks, so only one record opens."""
+    rec, evts = recorder()
+    evts.log("playback_started", "playing", source="media",
+             data={"gen": 7, "status": "active", "loop": False})
+    evts.log("playback_started", "playing clip", source="runtime",
+             data={"loop": False, "internal": False, "gen": 7})
+    evts.log("playback_completed", "ended", source="media",
+             data={"gen": 7})
+    drain(rec)
+    rows = rec.list()
+    assert len(rows) == 1
+    assert rows[0]["type"] == "manual_playback"

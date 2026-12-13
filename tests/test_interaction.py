@@ -179,6 +179,29 @@ def test_notify_playback_event_suppresses():
     assert eng.state == "listening"
 
 
+def test_audio_surface_only_suppresses_for_dialogue():
+    """R0001: the runtime suppression surface must reflect SOUNDING
+    dialogue, not media-tracker status — a looping non-dialogue
+    listening clip holds the mic closed for its whole duration
+    under the old rule."""
+    from runtime.main import RuntimeContext
+    trk = SimpleNamespace(status="active", dialogue=False)
+    quiet = SimpleNamespace(suppress_detection=False,
+                            state="playing")
+    ctx = SimpleNamespace(
+        media=SimpleNamespace(tracker=trk),
+        audio=SimpleNamespace(_instances={"a1": quiet}))
+    assert RuntimeContext._audio_surface_active(ctx) is False
+    quiet.suppress_detection = True
+    assert RuntimeContext._audio_surface_active(ctx) is True
+    # a declared-dialogue clip suppresses before its audio attaches
+    ctx.audio._instances.clear()
+    trk.status, trk.dialogue = "starting", True
+    assert RuntimeContext._audio_surface_active(ctx) is True
+    trk.status = "active"            # active + no sounding audio →
+    assert RuntimeContext._audio_surface_active(ctx) is False
+
+
 # ---------------------------------------------------------------------------
 # config validation
 # ---------------------------------------------------------------------------

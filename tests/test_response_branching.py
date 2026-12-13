@@ -248,6 +248,49 @@ class TestClassifySession:
         eng.tick()                       # under the 10s default
         assert eng.result == "timeout"
 
+    def test_response_window_applies_during_speech(self):
+        """R0001: repeated speech activity must not postpone the
+        response window to max_duration — an unclassified utterance
+        in flight at the deadline is 'unrecognized'."""
+        eng, evs = mk_gie()
+        eng.arm({"responses": SPEC})
+        eng.tick()
+        _speech_frames(eng, 8)           # qualified utterance in flight
+        assert eng.state == "speech_active"
+        eng._listen_at -= 11.0           # window elapsed mid-utterance
+        eng.tick()
+        assert eng.result == "unrecognized"
+        types = [e["type"] for e in evs]
+        assert "interaction.unrecognized" in types
+        assert "interaction.timeout" not in types
+
+    def test_response_window_applies_in_eos_state(self):
+        eng, evs = mk_gie()
+        eng.arm({"responses": SPEC})
+        eng.tick()
+        _speech_frames(eng, 8)
+        _silent_frames(eng)              # EOS candidate, silence not
+        assert eng.state == "end_of_speech_candidate"   # elapsed yet
+        eng._listen_at -= 11.0
+        eng.tick()
+        assert eng.result == "unrecognized"
+
+    def test_detection_session_window_still_listening_only(self):
+        """Non-classify sessions keep the narrower rule — an in-flight
+        utterance completes via end_silence; the response window only
+        elapses while listening."""
+        eng, evs = mk_gie()
+        eng.arm()
+        eng.tick()
+        _speech_frames(eng, 8)
+        eng._listen_at -= 11.0
+        eng.tick()
+        assert eng.state == "speech_active"   # not cut off mid-speech
+        _silent_frames(eng)
+        eng._eos_at -= 2.0
+        eng.tick()
+        assert eng.result == "response_complete"
+
     def test_detection_only_sessions_unchanged(self):
         """Backward compat: arm without responses behaves exactly as
         before — EOS completes the session."""

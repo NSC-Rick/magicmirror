@@ -65,6 +65,10 @@ SPEECH_DEFAULTS = {
     "queue_frames": 60,
     "sample_rate": 16000,
     "channels": 1,
+    "endpointer": None,          # Vosk endpointing mode: None|short|
+                                 # medium|long|verylong — None keeps
+                                 # the recognizer default; tune only
+                                 # from measured endpointing_ms data
 }
 
 _BOUNDS = {
@@ -107,6 +111,14 @@ def validate_speech_config(cfg):
     for b in ("enabled", "grammar_activation", "inhibit_during_playback",
               "inhibit_during_experience"):
         clean[b] = bool(clean.get(b))
+    ep = clean.get("endpointer")
+    if ep is not None:
+        ep = str(ep).lower()
+        if ep not in ("short", "medium", "long", "verylong"):
+            errors.append(f"endpointer must be short|medium|long|"
+                          f"verylong, got {clean.get('endpointer')!r}")
+            ep = None
+        clean["endpointer"] = ep
     return clean, errors
 
 
@@ -319,7 +331,10 @@ class SpeechEngine:
                     # inside an interaction
                     self._classify_interaction(
                         res["text"], res.get("confidence"),
-                        res.get("latency_ms"))
+                        res.get("latency_ms"),
+                        timing={k: res.get(k) for k in
+                                ("first_partial_ms", "speech_dur_ms",
+                                 "endpointing_ms")})
                 else:
                     self._evaluate(res["text"], res.get("confidence"),
                                    partial=False)
@@ -488,7 +503,7 @@ class SpeechEngine:
         return {"ended": True, "restored_mode": self.mode}
 
     def _classify_interaction(self, text, confidence=None,
-                              latency_ms=None):
+                              latency_ms=None, timing=None):
         """Score a final transcript against the session's response
         categories.
 
@@ -508,7 +523,8 @@ class SpeechEngine:
         base = {"session": s.get("session"),
                 "exec_id": s.get("exec_id"),
                 "text": text, "normalized": normalized,
-                "confidence": confidence, "latency_ms": latency_ms}
+                "confidence": confidence, "latency_ms": latency_ms,
+                "timing": timing or {}}
         best = []                    # ((words, score), category, phrase)
         for cat, phrases in (spec.get("categories") or {}).items():
             pseudo = {"phrase": None, "phrases": phrases,
@@ -555,7 +571,9 @@ class SpeechEngine:
                 cb(s.get("session"), top[1],
                    {"text": text, "normalized": normalized,
                     "phrase": top[2], "confidence": confidence,
-                    "score": top[0][1], "exec_id": s.get("exec_id")})
+                    "score": top[0][1], "exec_id": s.get("exec_id"),
+                    "latency_ms": latency_ms,
+                    "timing": timing or {}})
             except Exception:
                 pass
 

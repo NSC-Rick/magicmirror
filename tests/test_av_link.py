@@ -73,6 +73,44 @@ def test_attach_creates_gated_media_instance(tmp_path, monkeypatch):
     eng.shutdown()
 
 
+def test_attach_loops_embedded_audio_with_video(tmp_path, monkeypatch):
+    """R0053: the predecoded media source must follow loop=true — the
+    commissioned run proved a one-shot mixer source against a visual
+    loop request."""
+    p = _wav(tmp_path / "loop.wav")
+    eng = _engine()
+    link = _link(eng)
+    monkeypatch.setattr(link._am, "audio_stream_present",
+                        lambda path: True)
+    monkeypatch.setattr(link._am, "audio_start_offset", lambda path: 0)
+    monkeypatch.setattr(link._am, "audio_duration_frames",
+                        lambda path: 20)
+    inst = link.attach(p, gen=1, media_type="video", loop=True)
+    assert inst.loop is True
+    assert link.src.loop is True
+    eng.shutdown()
+
+
+def test_attach_suppress_detection_flag(tmp_path, monkeypatch):
+    """R0001: non-dialogue media audio must not suppress guest
+    detection — the cue's dialogue flag rides on the instance.
+    Unflagged attaches keep the legacy suppressing default."""
+    p = _wav(tmp_path / "clip.wav")
+    eng = _engine()
+    link = _link(eng)
+    monkeypatch.setattr(link._am, "audio_stream_present",
+                        lambda path: True)
+    quiet = link.attach(p, gen=1, media_type="video",
+                        suppress_detection=False)
+    assert quiet.suppress_detection is False
+    talking = link.attach(p, gen=2, media_type="video",
+                          suppress_detection=True)
+    assert talking.suppress_detection is True
+    unflagged = link.attach(p, gen=3, media_type="video")
+    assert unflagged.suppress_detection is True   # legacy default
+    eng.shutdown()
+
+
 def test_attach_skips_audioless_clip(tmp_path, monkeypatch):
     p = _wav(tmp_path / "silent.wav")
     eng = _engine()

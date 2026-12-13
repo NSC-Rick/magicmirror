@@ -65,6 +65,64 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `production-av-accepted` preserved; AV compensation and Nice List
   Check branching left as-is — the reports exist to diagnose them.
 
+### Fixed — Interactive Reliability Remediation (physical commissioning)
+
+- **P1 · Continuous media looping (R0053)**: looping clips played once
+  and froze on the final frame — the MLP playback mode was never set
+  (per-media `input-repeat` is not honoured reliably under the list
+  player), loop-end emitted a one-shot terminal event, and embedded
+  audio was attached with `loop=false`. Now: `set_playback_mode`
+  follows the requested loop flag after play is armed, loop boundaries
+  retire stale terminal events and restart the item when libVLC fails
+  to repeat, and attached embedded audio inherits the loop flag —
+  `media.loop_boundary` events carry generation/item/iteration.
+- **P2 · Non-dialogue media no longer suppresses the microphone**:
+  `_audio_surface_active` counted ANY sounding media instance as
+  "mirror talking", so a non-dialogue listening loop held guest
+  detection closed for the whole scene. Audio instances now carry an
+  explicit `suppress_detection` flag derived from the cue/asset
+  `dialogue` declaration (voice bus always suppresses; declared
+  dialogue suppresses; everything else does not) and mic suppression
+  counts only flagged instances. Classify-session response timeouts
+  now apply in every active interaction state, not just listening.
+- **P3 · Speech latency decomposed**: the single `latency_ms` figure
+  (utterance-span-to-final) is now split into distinct measurements —
+  onset→first-partial, onset→end-of-speech, onset→final,
+  final→classify — surfaced on recognition events, classification
+  evidence and the Interaction Lab, enabling perceived
+  guest-to-character response-latency calculations.
+- **P4 · Studio operational defects**: Run Report filters now apply to
+  all listing sources (in-memory history and open records were merged
+  unfiltered; date params were not URL-encoded); Dashboard volume
+  shows mixer-effective readback instead of the stored config value;
+  Interaction Lab caches capture-device enumeration (a transient
+  `arecord` failure no longer renders "no capture devices") and the
+  event journal widens its fetch window so interaction events are not
+  pushed out by media chatter; manual playback gains a Loop control
+  wired to the corrected loop lifecycle; rehearsal adapter-completion
+  cues now advance on injected terminal events — the injected
+  `playback_completed` IS the simulated observed end-state.
+- **P5 · Run Report integrity**: exec-owned embedded audio joins its
+  experience record and never spawns orphan `audio_playback` reports
+  (`embedded` instance flag + `exec_id` threading through
+  AvLink/MediaEngine); a second `playback_started` advisory event can
+  no longer open a duplicate `manual_playback` record; playback events
+  carry `exec_id`, `gen`, `item_index`, `loop_iterations` and
+  `player_session` for unambiguous lifecycle identity; the
+  effective-config snapshot now overlays runtime-applied subsystem
+  values (engine `_cfg`, mixer master/media volume, AV sync) with an
+  explicit `discrepancies` + `applied` + `interaction_readback`
+  record; cumulative mixer counters are attributed per-execution via
+  a `mixer_stats` start/end delta; `final_state` remains the
+  at-termination truth and a delayed `final_state_verified` snapshot
+  reconciles cleanup (`cleanup.resolved`/`persistent`/`new`); Studio
+  provenance (`studio_build`) fills `provenance.studio` on
+  rehearsal/simulated reports.
+- **Commissioning fixture**:
+  `docs/examples/r0053-loop-fixture.json` — importable single-scene
+  loop package reproducing the R0053 case for repeatable Pi 5
+  acceptance runs.
+
 ### Added — Interactive Response Branching (interaction contract 1.1)
 
 - **Scene-scoped response classification**: `interaction.arm` /

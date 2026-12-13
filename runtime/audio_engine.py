@@ -79,7 +79,19 @@ class AudioInstance:
         self.priority = int(kw.get("priority", 0))
         self.exec_id = kw.get("exec_id")            # experience correlation
         self.owner = kw.get("owner")                # cue id / "manual"
+        # media-embedded stream (AvLink attach) — evidence belongs to
+        # the owning playback's report, never a standalone audio exec
+        self.embedded = bool(kw.get("embedded"))
         self.dialogue = bool(kw.get("dialogue"))    # duck trigger marker
+        # Whether this sounding instance suppresses guest detection
+        # (interaction arm / speech recognition). None -> derived:
+        # declared dialogue or the voice bus suppresses; ambience,
+        # music, sfx and non-dialogue media audio do NOT — a listening
+        # loop must not hold the microphone closed.
+        self.suppress_detection = kw.get("suppress_detection")
+        if self.suppress_detection is None:
+            self.suppress_detection = \
+                self.dialogue or bus == C.AUDIO_BUS_VOICE
         self.duration_s = kw.get("duration_s")      # for sim completion
         self.fade_in_ms = int(kw.get("fade_in_ms") or 0)
         # Media-embedded audio (PoC B2): armed=False gates PCM to
@@ -400,7 +412,10 @@ class AudioEngine:
         if inst is not None:
             payload.update({"instance": inst.id, "bus": inst.bus,
                             "asset_id": inst.asset_id,
-                            "exec_id": inst.exec_id})
+                            "exec_id": inst.exec_id,
+                            "owner": inst.owner,
+                            "embedded": inst.embedded,
+                            "loop": inst.loop})
         self._evt_backlog.append((etype, message, payload))
 
     def _flush_events(self):
@@ -609,7 +624,8 @@ class AudioEngine:
              loop=False, gain=100, duration_s=None, fade_in_ms=0,
              dialogue=False, priority=0, exec_id=None, owner=None,
              group=None, on_missing="fail", armed=True,
-             start_offset_s=0.0, expected_frames=None):
+             start_offset_s=0.0, expected_frames=None,
+             suppress_detection=None, embedded=False):
         """Start an instance. Returns the instance (or raises AudioError).
         armed/start_offset_s/expected_frames are the media-embedded
         (PoC B2) controls — ignored by backends that do not gate."""
@@ -634,7 +650,9 @@ class AudioEngine:
                 duration_s=duration_s, fade_in_ms=fade_in_ms,
                 dialogue=dialogue, priority=priority, exec_id=exec_id,
                 owner=owner, armed=armed, start_offset_s=start_offset_s,
-                expected_frames=expected_frames)
+                expected_frames=expected_frames,
+                suppress_detection=suppress_detection,
+                embedded=embedded)
             self._enforce_concurrency(inst)
             start_vol = 0 if inst.fade_in_ms else \
                 self.effective_volume(inst)
@@ -865,6 +883,7 @@ class AudioEngine:
                 {"id": i.id, "bus": i.bus, "asset_id": i.asset_id,
                  "label": i.label, "loop": i.loop, "gain": i.gain,
                  "state": i.state, "dialogue": i.dialogue,
+                 "suppress_detection": i.suppress_detection,
                  "exec_id": i.exec_id, "elapsed_s": round(
                      self.now() - i.started_at, 1)}
                 for i in self._instances.values()],

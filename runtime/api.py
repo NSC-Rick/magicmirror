@@ -75,7 +75,12 @@ def create_api(runtime):
         return respond({**snap,
                         "active_character_id": runtime.active_character,
                         "current_asset": runtime.media.current,
-                        "volume": runtime.media.volume,
+                        # slider semantics: the character_media bus level
+                        # (what /playback/volume writes); volume_effective
+                        # is the master×bus level pushed to the player
+                        "volume": runtime.audio.buses.get(
+                            C.AUDIO_BUS_MEDIA, {}).get("volume"),
+                        "volume_effective": runtime.media.volume,
                         "experience_running": runtime.sequences.running_id,
                         "playback": runtime.media.playback_status(),
                         "maintenance": runtime.maintenance,

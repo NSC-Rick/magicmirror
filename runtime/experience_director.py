@@ -75,6 +75,7 @@ class SimulatedSubsystem(SubsystemAdapter):
         self._unavailable = unavailable
         self.fail_next = False            # test hook
         self._done_at = {}                # cue.id -> completion time
+        self._pending_adapter = set()     # adapter cues with no clock
         self._now = time.monotonic
 
     def set_clock(self, now):
@@ -96,11 +97,24 @@ class SimulatedSubsystem(SubsystemAdapter):
         dur = (cue.get("params") or {}).get("sim_duration_ms")
         if dur is not None:
             self._done_at[cue["id"]] = self._now() + dur / 1000.0
+        elif (cue.get("completion") or {}).get("type") == "adapter":
+            # no simulated clock — the cue waits on an injected
+            # terminal event (signal()), mirroring how the real
+            # adapter reads the media tracker / audio engine
+            self._pending_adapter.add(cue["id"])
         return True, "simulated ack"
 
     def is_done(self, cue):
         t = self._done_at.get(cue["id"])
         return None if t is None else self._now() >= t
+
+    def signal(self, etype):
+        """Injected terminal event (playback_completed & friends) —
+        adapter-tracked cues with no sim clock complete now; the
+        event IS the observed end-state in rehearsal."""
+        for cid in self._pending_adapter:
+            self._done_at[cid] = self._now()
+        self._pending_adapter.clear()
 
     def safe_state(self):
         self.dispatched.append({"cue": {"id": "_safe_", "type": "safe"},

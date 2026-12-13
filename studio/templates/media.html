@@ -42,6 +42,8 @@
       <option value="{{ d.id }}">{{ d.name }} — {{ 'live' if d.mode == 'live' else 'simulated' }}</option>
       {% endfor %}
     </select>
+    <label class="dim" title="Continuous playback — commissioning; stops via Dashboard/Return to black">
+      <input id="f_loop" type="checkbox"> Loop on play</label>
   </div>
   <div id="rtStatus" class="badge warn" style="display:none;margin-bottom:8px">
     Runtime unreachable — deployment status unknown</div>
@@ -207,9 +209,11 @@ async function transfer(id) {
 }
 async function play(id) {
   const dev = document.getElementById('f_device').value;
+  const loop = document.getElementById('f_loop').checked;
   try { const r = await post('/media/api/' + id + '/play',
-      {device_id: dev || undefined});
-    toast('Playback on ' + ((r.device && r.device.name) || 'runtime')); }
+      {device_id: dev || undefined, loop: loop});
+    toast('Playback on ' + ((r.device && r.device.name) || 'runtime') +
+          (loop ? ' (looping — stop to end)' : '')); }
   catch (e) { toast('Play failed: ' + e.message, 'err'); }
 }
 async function del(id) {

@@ -157,6 +157,46 @@ def test_rehearsal_subsystem_toggle(client):
     assert snap["subsystems"]["lighting"]["available"] is False
 
 
+def test_rehearsal_adapter_cue_completes_on_injected_terminal(client):
+    """Rehearsal parity: a media cue with adapter completion and no
+    sim_duration_ms has no simulated clock — the injected
+    playback_completed IS the observed end-state and must release it."""
+    defn = {
+        "entry_scene": "s1", "activation": {"auto": False},
+        "scenes": [
+            {"id": "s1", "stage": "engagement",
+             "completion": "all_cues_done", "next": "s2",
+             "cues": [{"id": "c1", "type": "media.black",
+                       "completion": {"type": "adapter"}}]},
+            {"id": "s2", "stage": "recovery",
+             "completion": "all_cues_done",
+             "cues": [{"id": "c2", "type": "lighting.off"}]},
+        ],
+    }
+    eid = _mk(client)
+    _put_def(client, eid, defn)
+    r = client.post("/experiences/api/rehearse",
+                    json={"experience_id": eid})
+    assert r.status_code == 201
+    sid = r.get_json()["data"]["session"]
+
+    def snap():
+        return client.get(f"/experiences/api/rehearse/{sid}/state") \
+            .get_json()["data"]["snapshot"]
+
+    for _ in range(3):                    # ticks alone can't complete it
+        client.post(f"/experiences/api/rehearse/{sid}/tick",
+                    json={"dt_ms": 1000})
+    assert snap()["scene_id"] == "s1"
+    client.post(f"/experiences/api/rehearse/{sid}/inject",
+                json={"event": {"type": "playback_completed",
+                                "data": {}}})
+    for _ in range(3):
+        client.post(f"/experiences/api/rehearse/{sid}/tick",
+                    json={"dt_ms": 500})
+    assert snap()["state"] == "idle"      # s1 -> s2 -> completed
+
+
 def test_seeded_north_pole_exists(client):
     r = client.get("/experiences/api").get_json()["data"]["experiences"]
     onp = [e for e in r if e["name"] == "Operation North Pole"]

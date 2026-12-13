@@ -180,7 +180,7 @@ class AnimationEngine:
 
     def trigger_category(self, category, character_id=None, asset_id=None,
                          loop=False, selection=None, corr=None,
-                         internal=False):
+                         internal=False, dialogue=None, exec_id=None):
         """Play one clip for `category`. Returns a result dict; `played`
         reports what actually went to the surface (or the refusal reason).
         selection='random' forces a random pick; default (None) uses the
@@ -208,6 +208,10 @@ class AnimationEngine:
                     "error": "asset missing on device"}
         entry = self.assets.get(pick["asset_id"]) or {}
         meta = dict(entry.get("meta") or {})
+        if dialogue is not None:
+            # cue-declared dialogue outranks the asset's own flag —
+            # it decides whether embedded audio suppresses detection
+            meta["dialogue"] = bool(dialogue)
         asset_name = meta.get("name") or pick["asset_id"]
         use_loop = bool(loop) or bool(pick.get("loop"))
         self._playing_cat = used_cat
@@ -218,7 +222,7 @@ class AnimationEngine:
         self.media.play(path, loop=use_loop, meta=meta,
                         asset_id=pick["asset_id"], asset_name=asset_name,
                         end_black=(not use_loop) and not internal,
-                        category=used_cat)
+                        category=used_cat, exec_id=exec_id)
         return {"triggered": True, "category": used_cat,
                 "asset_id": pick["asset_id"], "asset_name": asset_name,
                 "loop": use_loop}

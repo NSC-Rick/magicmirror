@@ -30,7 +30,7 @@
   <label>Experience</label>
   <select id="mexp">{% for e in experiences %}<option value="{{ e.id }}">{{ e.name }}</option>{% endfor %}</select>
   <label>Volume</label>
-  <input type="range" class="vol-slider" min="0" max="100" value="60"
+  <input type="range" class="vol-slider" id="mvol" min="0" max="100" value="60"
     onchange="ctl('volume',{volume:parseInt(this.value)})">
 </div>
 {% endblock %}
@@ -42,6 +42,9 @@ async function poll() {
   if (!id) return;
   try {
     const d = await api('/api/status?device_id=' + id);
+    const mv = document.getElementById('mvol');
+    if (d.status.volume != null && document.activeElement !== mv)
+      mv.value = d.status.volume;
     document.getElementById('mstate').textContent = d.status.state || '—';
     document.getElementById('msim').textContent = d.status.simulated ? 'simulated runtime' : '';
     document.getElementById('connLabel').textContent =

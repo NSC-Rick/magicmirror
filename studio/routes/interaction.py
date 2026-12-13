@@ -92,11 +92,15 @@ def api_status():
         return e
     try:
         r = ad.interaction_status()
-        d = ad.interaction_devices()
     except (DeviceError, AttributeError) as ex:
         return jsonify(err("device_error", str(ex))), 502
-    # adapters return the {ok,data} envelope — unwrap before merging
-    dd = d.get("data", d) if isinstance(d, dict) else {}
+    # fault isolation: a devices-enumeration hiccup must not blank the
+    # whole status (the picker reads "no capture devices" otherwise)
+    try:
+        d = ad.interaction_devices()
+        dd = d.get("data", d) if isinstance(d, dict) else {}
+    except (DeviceError, AttributeError):
+        dd = {}
     return jsonify({**r, "devices": dd.get("devices", []),
                     "provider_name": dd.get("provider"),
                     "provider_simulated": dd.get("simulated")})
@@ -153,13 +157,17 @@ def api_events():
     if e:
         return e
     try:
-        r = ad.events(limit=int(p.get("limit", 100)))
+        # fetch a deep window THEN filter: VLC/lifecycle chatter floods
+        # the shared ring — filtering the last 100 loses interaction
+        # entries that are minutes old but still relevant
+        r = ad.events(limit=500)
     except (DeviceError, AttributeError) as ex:
         return jsonify(err("device_error", str(ex))), 502
     dd = r.get("data", r) if isinstance(r, dict) else {}
+    lim = int(p.get("limit", 100))
     evts = [ev for ev in (dd.get("events") or [])
             if (ev.get("event_type") or "").startswith("interaction.")]
-    return jsonify(ok({"events": evts}))
+    return jsonify(ok({"events": evts[-lim:]}))
 
 
 # ---------------------------------------------------------------------------

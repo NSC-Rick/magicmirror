@@ -1,0 +1,56 @@
+{
+  "package": "magicmirror/experience-package",
+  "package_version": "1.0.0",
+  "exported_at": "2026-12-13T00:00:00Z",
+  "experience": {
+    "id": "r0053-loop-fixture",
+    "name": "R0053 — Looping Playback Commissioning Fixture",
+    "description": "Isolated single-scene fixture reproducing the R0053 loop commissioning case: a listening clip plays with media loop enabled, the cue completes on acknowledgment, and the scene stays open until the 30-second timeout aborts safely. Expected physical result: the clip visibly repeats until the timeout, then the mirror returns to dormant/black. Used to verify loop lifecycle, loop-boundary handling and seamless loop-to-response replacement.",
+    "character_id": "santa",
+    "kind": "directed",
+    "tags": ["commissioning", "fixture", "loop", "r0053", "acceptance"],
+    "intensity": "family"
+  },
+  "character": {
+    "id": "santa",
+    "name": "Santa Claus",
+    "title": "Keeper of the North Pole"
+  },
+  "requirements": {
+    "capabilities_required": ["media"],
+    "capabilities_optional": [],
+    "runtime_min": "0.10.1"
+  },
+  "assets": [
+    {"asset_id": "santa-listening-idle", "name": "Santa listening loop",
+     "asset_type": "video", "required": true,
+     "notes": "Any short clip with embedded audio; originally SANTA-LISTEN-001-v01.mp4 (~8 s). Assign in Media Library after import."}
+  ],
+  "definition": {
+    "entry_scene": "loop_scene",
+    "activation": {"auto": false},
+    "capabilities_required": ["media"],
+    "max_duration_s": 60,
+    "vars": {},
+    "scenes": [
+      {
+        "id": "loop_scene", "name": "Loop hold",
+        "stage": "engagement", "completion": "manual",
+        "cues": [
+          {"id": "loop_clip", "type": "media.play",
+           "params": {"asset_id": "santa-listening-idle",
+                      "loop": true},
+           "required": true,
+           "completion": {"type": "acknowledgment"}}
+        ],
+        "transitions": [],
+        "timeout_s": 30, "timeout_behavior": "abort"
+      }
+    ]
+  },
+  "notes": {
+    "purpose": "R0053 regression fixture. Original defect: clip played once, froze on the final frame for the remainder of the scene, audio instance created with loop=false, and stale lifecycle callbacks retired the loop. Expected after remediation: repeated visible playback until the 30 s scene timeout, embedded audio looping with the visual, then clean abort to dormant/black.",
+    "expected_report": "Run Report should show: playback_started loop=true; media.loop_boundary events at each ~8 s iteration; loop_iterations incrementing; NO playback_completed/playback_stopped inside the scene; audio instance loop=true; scene timeout at ~30 s followed by return to dormant.",
+    "variants": "Loop-to-response: add a second scene triggered on a manual event with a dialogue:true response clip — the loop must terminate and the response must replace it seamlessly (no black flash). Abort-during-loop: trigger abort mid-iteration — clean teardown, no stale callbacks, dormant state."
+  }
+}

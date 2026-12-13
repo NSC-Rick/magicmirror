@@ -105,10 +105,11 @@
       <button class="btn" onclick="maint(false)" id="btnResume" disabled>
         Resume</button>
     </div>
-    <label>Volume <span id="volVal" class="dim"></span></label>
-    <input type="range" class="vol-slider" min="0" max="100" value="60"
+    <label>Character media volume <span id="volVal" class="dim"></span></label>
+    <input type="range" class="vol-slider" id="volSlider" min="0" max="100" value="60"
       oninput="document.getElementById('volVal').textContent=this.value"
       onchange="ctl('volume',{volume:parseInt(this.value)})">
+    <div class="dim" id="volEff"></div>
   </div>
   <div class="card">
     <h3>Playback</h3>
@@ -193,6 +194,15 @@ async function poll() {
       g.memory_percent != null ? g.memory_percent + '%' : '—';
     document.getElementById('dstor').textContent =
       g.storage_free_mb != null ? g.storage_free_mb + ' MB' : '—';
+    // authoritative volume readback — don't fight an active drag
+    const vs = document.getElementById('volSlider');
+    if (s.volume != null && document.activeElement !== vs) {
+      vs.value = s.volume;
+      document.getElementById('volVal').textContent = s.volume + '%';
+    }
+    document.getElementById('volEff').textContent =
+      s.volume_effective != null
+        ? 'effective at player: ' + s.volume_effective + '%' : '';
     const pb = s.playback || {};
     document.getElementById('pb_status').textContent = pb.status || '—';
     document.getElementById('pb_cat').textContent = pb.category || '—';

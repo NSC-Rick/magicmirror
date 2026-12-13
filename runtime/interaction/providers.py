@@ -466,7 +466,17 @@ class ArecordMicProvider(AudioInputProvider):
 
     # -- enumeration ---------------------------------------------------------
     def devices(self):
-        return arecord_devices()
+        """arecord -l enumeration — subprocess call, so cache the last
+        good result: a transient enumeration hiccup must not blank the
+        Studio picker ('no capture devices') while capture runs."""
+        devs = arecord_devices()
+        if devs:
+            self._dev_cache = (time.time(), devs)
+            return devs
+        cached = getattr(self, "_dev_cache", None)
+        if cached and (time.time() - cached[0]) < 300:
+            return cached[1]
+        return devs
 
     def select_device(self, device_id):
         self.device = device_id

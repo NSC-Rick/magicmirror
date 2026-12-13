@@ -30,8 +30,12 @@ record:
   provenance: runtime {name,version,git_commit,git_dirty}, studio,
     generated_at
   configuration: flattened effective config + per-key source
-    (yaml|override|default) + overrides[] — e.g. YAML av_sync_ms 250
-    vs persisted 1500 surfaces here; credentials never included
+    (yaml|persisted|env|derived|runtime_applied) + overrides[] +
+    applied{} (subsystem truth: engine cfg, mixer master/media
+    volume, av_sync_ms) + discrepancies[] (config_view vs applied) +
+    interaction_readback{threshold_dbfs,sensitivity,ambient_dbfs,…} —
+    the effective value is what the subsystem used, credentials never
+    included
   environment: SHDE diagnostics at exec start (host, cpu, memory,
     storage, usb, display, alsa, network, component versions) —
     unsupported = null, never fabricated
@@ -43,10 +47,14 @@ record:
     {to_scene,condition,values,met,selected},selected,state} +
     event_rejected {reason: duplicate|stale exec|dormant}
   media: lifecycle events[] (playback_*, media.first_frame,
-    media.item_advance, media.end_hold, av_*, errors) + av snapshot —
-    software-observable only; never claims physical presentation
-  audio: per-instance events[] {instance,bus,exec_id,gain,underruns} +
-    mixer snapshot at finalize
+    media.item_advance, media.end_hold, media.loop_boundary, av_*,
+    errors) carrying exec_id/gen/item_index/loop_iterations/
+    player_session/vout_mapped + av snapshot — software-observable
+    only; never claims physical presentation
+  audio: per-instance events[] {instance,bus,exec_id,owner,embedded,
+    loop,gain,underruns} + mixer snapshot at finalize +
+    mixer_stats_start/_end/_delta exec-scoped attribution
+    (mixer.history is cumulative boot-to-now, never per-exec)
   interaction: sessions[] {session,armed/listening stamps,threshold_dbfs,
     margin_db,ambient_dbfs,peak levels,speech duration,outcome,
     category,cancellation}
@@ -57,7 +65,10 @@ record:
     scope(execution|context),exec_id,scene_id,correlation_id,data
   resource_samples: bounded {elapsed_ms,cpu_percent,memory_percent,
     cpu_temp_c} at sample_interval_s cadence + min/max/avg summary
-  final_state: subsystem snapshot + findings[] at close
+  final_state: subsystem snapshot + findings[] at close;
+    final_state_verified = second snapshot after verify_delay_s (1.5 s)
+    + cleanup{resolved,persistent,new} reconciliation — termination
+    vs verified cleanup stay distinguishable
   observations: operator-entered evidence (expected/observed behavior,
     guest response, lip-sync, artifacts, acceptance, notes) — kept
     distinct from runtime-measured evidence
@@ -72,6 +83,10 @@ correlation:
   secondary: correlation_id (exec corr; cue corr = <exec_corr>:<cue_id>)
   scoped: playback events→manual_playback, audio instance→audio_playback,
     interaction session→interaction_test, activation rule→voice_activation
+  ownership: internal=True or exec_id-stamped events join the owning
+    directed_experience; embedded=True audio is playback evidence,
+    never an audio_playback exec; at most one open playback record
+    (advisory playback_started echoes fold in)
   unmatched events inside an open window: journaled scope=context
 
 persistence:
@@ -112,6 +127,7 @@ configuration (reporting.*):
   flush_interval_s: 2
   sample_interval_s: 5
   max_open_s: 3600          # stale exec sweep → interrupted
+  verify_delay_s: 1.5       # termination→verified-cleanup gap
   retention_reports: 200
   max_storage_mb: 256
   transcript_mode: full     # full|redacted|none

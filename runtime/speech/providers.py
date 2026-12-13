@@ -54,7 +54,7 @@ class SpeechRecognitionProvider:
 
     # -- callbacks -------------------------------------------------------------
     def _emit_result(self, kind, text, confidence=None, words=None,
-                     latency_ms=None):
+                     latency_ms=None, **extra):
         if text:
             self._last_result_at = time.time()
         if kind == "partial":
@@ -65,7 +65,8 @@ class SpeechRecognitionProvider:
             try:
                 self.on_result(kind, {
                     "text": text, "confidence": confidence,
-                    "words": words, "latency_ms": latency_ms})
+                    "words": words, "latency_ms": latency_ms,
+                    **extra})
             except Exception:
                 pass
 
@@ -239,6 +240,8 @@ class VoskProvider(SpeechRecognitionProvider):
         self._worker = None
         self._utt_started_at = None
         self._last_latency_ms = None
+        self._first_partial_ms = None   # audio-start -> first partial
+        self._endpointer = cfg.get("endpointer")   # None = Vosk default
 
     # -- lifecycle ---------------------------------------------------------------
     def available(self):
@@ -283,6 +286,7 @@ class VoskProvider(SpeechRecognitionProvider):
             self._dropped += 1
         if self._utt_started_at is None:
             self._utt_started_at = time.time()
+            self._first_partial_ms = None
         self._queue.append(chunk)
         self._wake.set()
 
@@ -327,6 +331,13 @@ class VoskProvider(SpeechRecognitionProvider):
                 rec = vosk.KaldiRecognizer(self._model,
                                            float(self.sample_rate))
             rec.SetWords(True)          # per-word conf + timestamps
+            ep = getattr(self, "_endpointer", None)
+            if ep:
+                mode = getattr(vosk, "VOSK_EP_ANSWER_" +
+                               str(ep).upper(), None)
+                if mode is not None and \
+                        hasattr(vosk, "SetEndpointerMode"):
+                    vosk.SetEndpointerMode(rec, mode)
             return rec
         except Exception as e:
             self._emit_error({"error": f"recognizer init failed: {e}"})
@@ -377,20 +388,58 @@ class VoskProvider(SpeechRecognitionProvider):
                     res = json.loads(rec.Result())
                     text = (res.get("text") or "").strip()
                     conf = _mean_conf(res.get("result"))
+                    words = res.get("result")
+                    # Latency decomposition (P3 diagnostics):
+                    #  audio_to_final   latency_ms — first queued audio
+                    #                   chunk -> this final result. It
+                    #                   is NOT processing time: it
+                    #                   contains the spoken duration,
+                    #                   Vosk's endpointing silence wait
+                    #                   and queue/worker lag.
+                    #  first_partial_ms — audio start -> first partial
+                    #                   (recognizer warm-up + intake).
+                    #  speech_dur_ms    — last word's 'end' offset from
+                    #                   the SetWords result — how long
+                    #                   the utterance itself was.
+                    #  endpointing_ms   — latency - speech_dur: the
+                    #                   post-speech wait Vosk imposed
+                    #                   plus residual processing. Long
+                    #                   conversational pauses live here.
                     latency = None
                     if self._utt_started_at:
                         latency = round((time.time() -
                                          self._utt_started_at) * 1000, 1)
                         self._last_latency_ms = latency
                     self._utt_started_at = None
+                    speech_dur = None
+                    if words:
+                        try:
+                            speech_dur = round(
+                                max(float(w.get("end") or 0)
+                                    for w in words) * 1000, 1)
+                        except (TypeError, ValueError):
+                            speech_dur = None
+                    ep_ms = (round(latency - speech_dur, 1)
+                             if latency is not None and
+                             speech_dur is not None else None)
+                    first_partial = self._first_partial_ms
+                    self._first_partial_ms = None
                     if text:
-                        self._emit_result("final", text, conf,
-                                          words=res.get("result"),
-                                          latency_ms=latency)
+                        self._emit_result(
+                            "final", text, conf, words=words,
+                            latency_ms=latency,
+                            first_partial_ms=first_partial,
+                            speech_dur_ms=speech_dur,
+                            endpointing_ms=ep_ms)
                 else:
                     part = json.loads(rec.PartialResult())
                     text = (part.get("partial") or "").strip()
                     if text:
+                        if self._first_partial_ms is None and \
+                                self._utt_started_at:
+                            self._first_partial_ms = round(
+                                (time.time() -
+                                 self._utt_started_at) * 1000, 1)
                         self._emit_result("partial", text)
             except Exception as e:
                 self._emit_error({"error": f"result parse failed: {e}"})
@@ -405,6 +454,7 @@ class VoskProvider(SpeechRecognitionProvider):
             "queue_depth": len(self._queue),
             "dropped_frames": self._dropped,
             "last_latency_ms": self._last_latency_ms,
+            "endpointer": self._endpointer,
         })
         return st
 

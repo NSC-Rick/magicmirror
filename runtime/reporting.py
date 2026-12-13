@@ -47,10 +47,25 @@ REPORTING_DEFAULTS = {
     "environment_cache_s": 120,
     "max_open_s": 900,            # stale open → interrupted
     "transcript_mode": "full",    # full | redacted | none
+    "verify_delay_s": 1.5,        # termination vs verified-cleanup gap
 }
 
 _SENSITIVE = ("token", "password", "secret", "passwd", "apikey",
               "api_key", "authorization", "credential")
+
+
+def summary_matches(row, filters):
+    """One filter predicate for every list source (store index,
+    in-memory history, open records) — a filtered listing must not
+    leak unfiltered rows from the merge paths."""
+    f = filters or {}
+    for k in ("type", "outcome", "experience_id", "device_id"):
+        if f.get(k) and row.get(k) != f[k]:
+            return False
+    if f.get("since") and \
+            (row.get("started_at") or "") < f["since"]:
+        return False
+    return True
 
 
 def _redact(obj):
@@ -298,22 +313,7 @@ class ReportStore:
             if rep:
                 rows.append(summary(rep))
         f = filters or {}
-        def keep(r):
-            if f.get("type") and r.get("type") != f["type"]:
-                return False
-            if f.get("outcome") and r.get("outcome") != f["outcome"]:
-                return False
-            if f.get("experience_id") and \
-                    r.get("experience_id") != f["experience_id"]:
-                return False
-            if f.get("device_id") and \
-                    r.get("device_id") != f["device_id"]:
-                return False
-            if f.get("since") and \
-                    (r.get("started_at") or "") < f["since"]:
-                return False
-            return True
-        rows = [r for r in rows if keep(r)]
+        rows = [r for r in rows if summary_matches(r, f)]
         rows.sort(key=lambda r: r.get("started_at") or "", reverse=True)
         lim = int(f.get("limit") or 200)
         return rows[:lim]
@@ -534,7 +534,13 @@ class ExecutionRecorder:
                         "experience_faulted")
                     and (e.get("data") or {}).get("exec_id") == eid),
             }
-        if etype == "playback_started" and not d.get("internal"):
+        if etype == "playback_started" and not d.get("internal") and \
+                not d.get("exec_id"):
+            if any(k.startswith("pb:") for k in self._open):
+                return None          # one video surface — a second
+                                     # playback_started is the backend
+                                     # advisory echo of the same play,
+                                     # not a new execution
             key = f"pb:{entry.get('seq')}"
             return {
                 "key": key, "kind": "manual_playback",
@@ -543,13 +549,18 @@ class ExecutionRecorder:
                 "media_key": True,
                 "match": lambda e: (
                     (e.get("event_type") or "").startswith("playback_")
-                    or (e.get("event_type") or "").startswith("media.")),
+                    or (e.get("event_type") or "").startswith("media.")
+                    # embedded media audio belongs to the open playback —
+                    # one video surface => at most one embedded stream
+                    or ((e.get("data") or {}).get("embedded")
+                        and (e.get("event_type") or "")
+                        .startswith("audio_"))),
                 "terminal": lambda e: e.get("event_type") in (
                     "playback_completed", "playback_stopped",
                     "playback_failed"),
             }
         if etype == "audio_started" and not d.get("exec_id") and \
-                d.get("instance"):
+                not d.get("embedded") and d.get("instance"):
             iid = d["instance"]
             key = f"aud:{iid}"
             return {
@@ -650,6 +661,9 @@ class ExecutionRecorder:
         except Exception:
             ex["run_id"] = None
         ex["device_id"] = self._prov("device_id")
+        sb = self._prov("studio_build")
+        if sb:
+            rep["provenance"]["studio"] = sb
         ex["character_id"] = self._prov("character_id")
         ex["runtime_uptime_s"] = self._prov("uptime")
         ex["simulated"] = bool(self._prov("simulated"))
@@ -662,6 +676,12 @@ class ExecutionRecorder:
         env = self._prov("environment")
         if env:
             rep["environment"] = env
+        # exec-scoped attribution: mixer stats are cumulative since
+        # boot — the start/end pair makes this execution's share
+        # computable (underruns, frames) instead of leaking history
+        mst = self._prov("mixer_stats")
+        if mst:
+            rep["audio"]["mixer_stats_start"] = mst
         if rec.kind in ("directed_experience", "rehearsal"):
             dfn = self._prov("definition",
                              (ex.get("experience") or {}).get("id"))
@@ -931,7 +951,17 @@ class ExecutionRecorder:
             datetime.now(timezone.utc).isoformat()
         rep["media"]["av"] = self._prov("av")
         rep["audio"]["snapshot"] = self._prov("audio")
-        rep["final_state"] = self._prov("final_state") or {}
+        mend = self._prov("mixer_stats")
+        if mend:
+            rep["audio"]["mixer_stats_end"] = mend
+            mstart = rep["audio"].get("mixer_stats_start") or {}
+            rep["audio"]["mixer_stats_delta"] = {
+                k: mend[k] - mstart.get(k, 0)
+                for k in mend
+                if isinstance(mend.get(k), (int, float))
+                and isinstance(mstart.get(k), (int, float))}
+        rep["final_state"] = self._prov(
+            "final_state", rep["execution"].get("exec_id")) or {}
         rep["resource_summary"] = resource_summary(
             rep.get("resource_samples"))
         rep["telemetry"]["events_total"] = \
@@ -1002,6 +1032,35 @@ class ExecutionRecorder:
                         self.store.update(self._clean(rep))
                     except Exception:
                         rep["telemetry"]["persistence_errors"] += 1
+            # verified cleanup: a second subsystem snapshot after the
+            # grace delay — final_state stays the at-termination truth;
+            # final_state_verified shows what actually settled, and
+            # cleanup flags findings that resolved vs persist (spec:
+            # distinguish execution termination from verified cleanup)
+            if rep.get("_verified") is not True and \
+                    time.monotonic() - close_mono >= \
+                    float(self.cfg["verify_delay_s"]):
+                rep["_verified"] = True
+                try:
+                    vs = self._prov(
+                        "final_state",
+                        rep["execution"].get("exec_id")) or {}
+                except Exception:
+                    vs = {}
+                if vs:
+                    rep["final_state_verified"] = vs
+                    now_f = set((vs.get("findings")) or [])
+                    was_f = set((rep.get("final_state") or {})
+                                .get("findings") or [])
+                    rep["cleanup"] = {
+                        "resolved": sorted(was_f - now_f),
+                        "persistent": sorted(now_f & was_f),
+                        "new": sorted(now_f - was_f)}
+                    if self.store:
+                        try:
+                            self.store.update(self._clean(rep))
+                        except Exception:
+                            rep["telemetry"]["persistence_errors"] += 1
 
     # -- maintenance threads --------------------------------------------
     def _writer_loop(self):
@@ -1108,27 +1167,25 @@ class ExecutionRecorder:
         return redact_transcripts(self._clean(rep))
 
     def list(self, filters=None):
+        f = filters or {}
         rows = list(self._history)
         if self.store:
             rows = self.store.list(filters)
             live = {r["id"] for r in rows}
             for r in self._history:
-                if r["id"] not in live:
+                if r["id"] not in live and summary_matches(r, f):
                     rows.append(r)
         else:
-            f = filters or {}
-            rows = [r for r in rows
-                    if (not f.get("type") or r["type"] == f["type"])
-                    and (not f.get("outcome")
-                         or r.get("outcome") == f["outcome"])]
+            rows = [r for r in rows if summary_matches(r, f)]
         with self._lock:
             live = {r["id"] for r in rows}
             for r in self._open.values():
                 s = summary(r.rep)
-                if s["id"] not in live:
+                if s["id"] not in live and summary_matches(s, f):
                     rows.append(s)
         rows.sort(key=lambda r: r.get("started_at") or "", reverse=True)
-        return rows
+        lim = int(f.get("limit") or 200)
+        return rows[:lim]
 
     def active(self):
         with self._lock:
@@ -1233,9 +1290,72 @@ def config_snapshot(ctx):
         except (OSError, ValueError):
             persisted[name] = None
     yaml_flat = _flatten(yaml_raw)
+    # Runtime-applied truth — Studio runtime-apply can update engine
+    # state without rewriting the config-file view; what the subsystem
+    # actually used wins over cfg attrs (spec: effective config must
+    # represent what the subsystem used during the execution).
+    applied = {}
+    try:
+        eng = getattr(ctx, "audio", None)
+        if eng is not None:
+            applied["volume"] = eng.master.get("volume")
+            me = getattr(eng, "_media_effective", None)
+            if me:
+                applied["media_effective_volume"] = me()
+            avs = getattr(eng, "av_sync_ms", None)
+            if avs is not None:
+                applied["audio.av_sync_ms"] = avs
+    except Exception:
+        pass
+    for name in ("interaction", "speech"):
+        try:
+            eng = getattr(ctx, name, None)
+            st = eng.status() if eng is not None and \
+                hasattr(eng, "status") else {}
+            ec = (st or {}).get("config")
+            if isinstance(ec, dict) and ec:
+                applied[name] = dict(ec)
+        except Exception:
+            pass
+    readback = None
+    try:
+        itx = getattr(ctx, "interaction", None)
+        prov = (((itx.status() or {}).get("provider"))
+                if itx is not None and hasattr(itx, "status")
+                else {}) or {}
+        readback = {k: prov.get(k) for k in
+                    ("threshold_dbfs", "sensitivity", "ambient_dbfs",
+                     "device", "margin_db", "source")
+                    if prov.get(k) is not None} or None
+    except Exception:
+        pass
+    # overlay applied values onto effective + record discrepancies
     eff_flat = _flatten(effective)
+    app_flat = {k: v for k, v in applied.items()
+                if not isinstance(v, dict)}
+    for k, v in applied.items():
+        if isinstance(v, dict):
+            for sk, sv in _flatten(v).items():
+                app_flat[f"{k}.{sk}"] = sv
+    discrepancies = []
+    for key, val in sorted(app_flat.items()):
+        if eff_flat.get(key) == val:
+            continue
+        discrepancies.append({
+            "key": key, "config_view": eff_flat.get(key),
+            "applied": val, "source": "runtime_applied"})
+        node, parts = effective, key.split(".")
+        for p in parts[:-1]:
+            nxt = node.get(p)
+            if not isinstance(nxt, dict):
+                nxt = {}
+                node[p] = nxt
+            node = nxt
+        node[parts[-1]] = val
+        eff_flat[key] = val
     pers_flat = {k: v for pf in persisted.values()
                  for k, v in _flatten(pf or {}).items()}
+    app_keys = {d["key"] for d in discrepancies}
     overrides = []
     for key, eff in sorted(eff_flat.items()):
         yaml_v = yaml_flat.get(key)
@@ -1250,10 +1370,20 @@ def config_snapshot(ctx):
                 "key": key, "yaml": yaml_v,
                 "persisted": pers_v if pers_v is not None else None,
                 "effective": eff,
-                "source": "persisted" if pers_v == eff else
-                          ("env" if key.split(".")[0] in env_used or
-                           key in env_used else "derived")})
+                "source": ("runtime_applied" if key in app_keys else
+                           "persisted" if pers_v == eff else
+                           ("env" if key.split(".")[0] in env_used or
+                            key in env_used else "derived"))})
+        elif yaml_v is None and pers_v is not None and pers_v != eff:
+            overrides.append({
+                "key": key, "yaml": None, "persisted": pers_v,
+                "effective": eff,
+                "source": "runtime_applied" if key in app_keys
+                          else "derived"})
     return {"effective": effective,
+            "applied": applied or None,
+            "interaction_readback": readback,
+            "discrepancies": discrepancies,
             "sources": {"yaml": yaml_raw,
                         "yaml_path": str(getattr(
                             cfg, "_yaml_path", "")),

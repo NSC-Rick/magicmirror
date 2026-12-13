@@ -164,8 +164,14 @@ class PlaybackTracker:
         self.duration_ms = None
         self.loop = False
         self.on_complete = None  # "black" | "hold" | "loop"
+        self.loop_iterations = 0
+        self.dialogue = False    # declared dialogue flag (cue meta)
+        self.generation = 0
+        self.player_session = None
+        self.item_index = None
         self.started_at = None
         self.last_error = None
+        self.exec_id = None   # owning directed-experience exec, if any
         self.hw_accel = None  # None=unknown, True/False when detectable
         self.vout_mapped = False  # True only after a real frame mapped —
                                  # distinguishes "active" from "on screen"
@@ -188,9 +194,15 @@ class PlaybackTracker:
             "duration_ms": self.duration_ms,
             "percent_complete": pct,
             "loop": self.loop,
+            "loop_iterations": self.loop_iterations,
+            "dialogue": self.dialogue,
             "on_complete": self.on_complete,
+            "generation": self.generation,
+            "player_session": self.player_session,
+            "item_index": self.item_index,
             "started_at": self.started_at,
             "last_error": self.last_error,
+            "exec_id": self.exec_id,
             "backend": self.backend,
             "hw_accel": self.hw_accel,
             "vout_mapped": self.vout_mapped,
@@ -554,6 +566,7 @@ class LibVlcBackend(PlayerBackend):
         self._warm_logged = False    # timing report emitted
         self._warm_t0 = None         # monotonic — cold/warm trace metric
         self._armed_media = False    # the live list has real content
+        self._player_session = 0     # rebuilt MLP/vout identity
         self._exec_fatal = False     # unrecoverable executor deadlock
         self._warm_disabled = False  # set when warm-up is the stall
                                      # trigger (recovery bookkeeping)
@@ -595,6 +608,8 @@ class LibVlcBackend(PlayerBackend):
             return self._mlp
         self._mlp = self._inst.media_list_player_new()
         self._mp = self._mlp.get_media_player()
+        self._player_session += 1
+        self._tracker.player_session = self._player_session
         # --no-audio instance: no aout exists to pin or set volume on —
         # clip loudness lives on the mixer's predecoded source.
         self._player = self._mp
@@ -608,6 +623,25 @@ class LibVlcBackend(PlayerBackend):
             pass
         log.info("libvlc media_list_player created (single vout)")
         return self._mlp
+
+    def _set_playback_mode(self, loop):
+        """EXECUTOR-SIDE: libVLC's MLP owns repeat — per-media
+        input-repeat is not honoured reliably under the list player
+        (the R0053 freeze). Set it only after play/advance is armed:
+        older libvlc builds can refuse play when 'repeat' is pre-set."""
+        setter = getattr(self._mlp, "set_playback_mode", None)
+        modes = getattr(getattr(self, "_vlc", None),
+                        "PlaybackMode", None)
+        if setter is None or modes is None:
+            return
+        mode = getattr(modes, "repeat" if loop else "default", None)
+        if mode is None:
+            return
+        try:
+            setter(mode)
+        except Exception as e:
+            log.warning("playback mode set failed (loop=%s): %s",
+                        loop, e)
 
     def hold_start(self, ms):
         """PoC-B2 video-ahead AV compensation — freeze the just-started
@@ -745,8 +779,8 @@ class LibVlcBackend(PlayerBackend):
                     # self-owned by the internal flag, skip the verify
                     # hop (their 'stopped' can never survive a state
                     # check once a real play owns the list).
-                    self._apply(name, value, idx)
-                    self._on_event(name, self._tracker.snapshot())
+                    if self._apply(name, value, idx) is not False:
+                        self._on_event(name, self._tracker.snapshot())
                 elif name in ("time", "length"):
                     self._apply_evidence(name, value)
                     if name == "time":
@@ -877,6 +911,66 @@ class LibVlcBackend(PlayerBackend):
                      "ended" if st_mp == S.Ended else "stopped",
                      None, serial, idx))
 
+    def _queue_loop_restart(self):
+        """A looping item observably reached a terminal state — restart
+        the SAME list item on the executor. Bumping the item epoch first
+        retires the trailing stopped/ended notifications libvlc emits at
+        the boundary; they can never kill the next iteration."""
+        self._play_serial = getattr(self, "_play_serial", 0) + 1
+        serial = self._play_serial
+
+        def _do():
+            if (serial != getattr(self, "_play_serial", 0)
+                    or not self._tracker.loop
+                    or self._list is None or self._mlp is None
+                    or not (0 <= self._item_pos < len(self._mrls))):
+                return
+            self._set_playback_mode(True)
+            ok = -1
+            try:
+                play_at = getattr(self._mlp, "play_item_at_index", None)
+                if play_at:
+                    ok = play_at(self._item_pos)
+            except Exception:
+                ok = -1
+            if ok < 0:
+                try:
+                    if self._mp is not None:
+                        self._mp.set_time(0)
+                        self._mp.play()
+                        ok = 0
+                except Exception:
+                    ok = -1
+            if ok < 0:
+                try:
+                    ok = self._mlp.play() or 0
+                except Exception:
+                    ok = -1
+            # The restart op owns observable state from here even if the
+            # native call failed — a later error/stopped verdict reports
+            # the failure honestly instead of silently completing.
+            self._exec_serial = serial
+            self._seen_item_events = set()
+            self._item_played_at = 0.0
+            log.info("loop restart item=%d serial=%d rc=%s",
+                     self._item_pos, serial, ok)
+
+        self._exec.submit("loop_restart", _do, _VlcExecutor.PRIO_CONTROL)
+
+    def _loop_boundary(self, reason, idx, restart):
+        """Record one loop turn without completing the owning play."""
+        t = self._tracker
+        t.loop_iterations = int(t.loop_iterations or 0) + 1
+        t.item_index = idx
+        t.position_ms = None
+        self._seen_item_events = set()
+        self._item_played_at = 0.0
+        if restart:
+            t.status = C.PB_STARTING
+            self._queue_loop_restart()
+        log.info("loop boundary %d via %s", t.loop_iterations, reason)
+        self._on_event("loop_boundary", t.snapshot())
+
     def _apply(self, name, value, idx):
         """The sole lifecycle-mutation point — DRAIN thread, verified
         candidates only. Identity resets on a verified item change;
@@ -911,6 +1005,14 @@ class LibVlcBackend(PlayerBackend):
                 # an end-hold or av-sync-hold pause is not an
                 # operator pause — status stays ACTIVE
                 t.status = C.PB_PAUSED
+        elif name in ("stopped", "ended") and t.loop and \
+                t.status in (C.PB_STARTING, C.PB_ACTIVE, C.PB_PAUSED):
+            # libVLC terminal notifications at a repeat boundary are
+            # lifecycle evidence, not completion. Restart is a bounded
+            # fallback for builds where PlaybackMode.repeat is inert;
+            # a real stop() bumps the serial or pre-marks STOPPED.
+            self._loop_boundary(name, idx, restart=True)
+            return False
         elif name == "stopped":
             if t.status not in (C.PB_COMPLETED, C.PB_FAILED):
                 t.status = C.PB_STOPPED
@@ -931,11 +1033,19 @@ class LibVlcBackend(PlayerBackend):
             t.last_error = "libvlc playback error"
             self._finish("libvlc playback error")
         elif name == "next_item":
+            if t.loop and idx == self._item_pos and \
+                    t.status == C.PB_ACTIVE:
+                # Repeat-current can re-announce the same item. This is
+                # a boundary, not a queued advance, and must not run the
+                # AvLink next-item ownership path.
+                self._loop_boundary(name, idx, restart=False)
+                return False
             # Verified item change (get_media mrl match) inside the one
             # vout — _item_pos is PROVEN, never event-counted. Cached
             # position/duration now belong to the previous item; the
             # container-probed duration keyed to this index survives.
             self._item_pos = idx
+            t.item_index = idx
             self._seen_item_events = set()
             t.position_ms = None
             t.duration_ms = None
@@ -1001,6 +1111,17 @@ class LibVlcBackend(PlayerBackend):
                     log.info("dropping stale position %sms "
                              "(elapsed %.0fms, start=%sms)",
                              pos, elapsed, base)
+                    return
+                prev = t.position_ms
+                if (t.loop and t.status == C.PB_ACTIVE
+                        and prev is not None
+                        and pos + C.POSITION_EVENT_SLACK_MS < prev):
+                    # Native repeat restarts the input without a useful
+                    # terminal event; a proven position rewind is the
+                    # boundary signal. Count it once by clearing
+                    # position state, and never complete the cue.
+                    self._loop_boundary("position_rewind",
+                                        self._item_pos, restart=False)
                     return
                 t.position_ms = pos
                 if self._geometry_pending:
@@ -1370,7 +1491,7 @@ class LibVlcBackend(PlayerBackend):
         if start_ms:
             options.append(f"start-time={max(0, start_ms) / 1000.0}")
         spec = {"path": str(path), "options": options,
-                "start_ms": start_ms or 0}
+                "start_ms": start_ms or 0, "loop": bool(loop)}
         cfg = self._display_cfg
         ox, oy = cfg.get("offset_x", 0), cfg.get("offset_y", 0)
         # Internal frames (black surface, test pattern) never carry
@@ -1477,7 +1598,7 @@ class LibVlcBackend(PlayerBackend):
             options.append(f"start-time={max(0, start_ms) / 1000.0}")
         spec = {"path": str(dst), "options": options,
                 "dur_hint": plan.get("dur_hint"),
-                "start_ms": start_ms or 0}
+                "start_ms": start_ms or 0, "loop": bool(loop)}
         self._exec.submit("play_baked",
                           lambda: self._exec_play(spec))
 
@@ -1558,6 +1679,8 @@ class LibVlcBackend(PlayerBackend):
                 self._mp.set_fullscreen(True)
             except Exception:
                 pass
+        self._tracker.item_index = self._item_pos
+        self._set_playback_mode(bool(spec.get("loop")))
         # The player now observably belongs to THIS generation — terminal
         # notifications tagged with this serial are admissible from here.
         self._exec_serial = getattr(self, "_play_serial", 0)
@@ -1616,6 +1739,8 @@ class LibVlcBackend(PlayerBackend):
                 self._mp.set_fullscreen(True)
             except Exception:
                 pass
+        self._tracker.item_index = self._item_pos
+        self._set_playback_mode(False)
         self._exec_serial = getattr(self, "_play_serial", 0)
         log.info("exec_play_list armed %d item(s)", len(specs))
 
@@ -1654,6 +1779,13 @@ class LibVlcBackend(PlayerBackend):
         self._seen_item_events = set()
         self._item_played_at = 0.0
         t = self._tracker
+        t.generation = self._play_serial
+        t.player_session = self._player_session
+        t.item_index = None
+        t.loop = bool(loop)
+        t.loop_iterations = 0
+        t.dialogue = bool((meta or {}).get("dialogue") or
+                          (meta or {}).get("is_dialogue"))
         t.status = C.PB_STARTING
         t.vout_mapped = False          # honesty: active ≠ on-screen —
                                        # 'vout' flips this when the
@@ -1716,6 +1848,12 @@ class LibVlcBackend(PlayerBackend):
         self._seen_item_events = set()
         self._item_played_at = 0.0
         t = self._tracker
+        t.generation = self._play_serial
+        t.player_session = self._player_session
+        t.item_index = None
+        t.loop = False
+        t.loop_iterations = 0
+        t.dialogue = False
         t.status = C.PB_STARTING
         t.vout_mapped = False
         t.audio_tracks = None
@@ -2186,7 +2324,8 @@ class MediaEngine:
         nxt = idx + 1
         if paths and 0 <= nxt < len(paths):
             self._av.attach_next(paths[nxt], boundary=idx,
-                                 media_type=infer_media_type(paths[nxt]))
+                                 media_type=infer_media_type(paths[nxt]),
+                                 exec_id=self.tracker.exec_id)
 
     def _ensure_black_frame(self):
         """Validate the cached black PNG with a real decode; regenerate if
@@ -2490,7 +2629,8 @@ class MediaEngine:
     # -- playback ----------------------------------------------------------------
 
     def play(self, path, loop=False, media_type=None, asset_id=None,
-             asset_name=None, meta=None, end_black=True, category=None):
+             asset_name=None, meta=None, end_black=True, category=None,
+             exec_id=None):
         """Serialized playback entry — a playlock + generation counter keeps
         rapid successive commands from interleaving tracker updates."""
         with self._play_lock:
@@ -2512,6 +2652,12 @@ class MediaEngine:
             t.loop = bool(loop)
             t.on_complete = ("loop" if loop else
                              "black" if self._end_black else "hold")
+            # declared dialogue -> embedded audio suppresses guest
+            # detection; absent/False -> non-dialogue media must not
+            # hold the microphone closed (R0001 listening scene).
+            t.dialogue = bool((meta or {}).get("dialogue") or
+                              (meta or {}).get("is_dialogue"))
+            t.exec_id = exec_id
             t.started_at = time.time()
             t.status = C.PB_VALIDATED
             self._current = str(path)
@@ -2533,17 +2679,26 @@ class MediaEngine:
                 getattr(self.backend, "_holding", False)
                 and self._av is not None and self._av.inst is not None
                 and media_type != "image")
+            # Tri-state: explicit cue/asset flag wins; unknown (manual
+            # API plays, sequences) -> None -> instance default keeps
+            # the safe legacy suppression.
+            suppress = (meta or {}).get("dialogue")
+            if suppress is None:
+                suppress = (meta or {}).get("is_dialogue")
             if self._av is not None:
                 if held_follow:
                     idx = getattr(self.backend, "item_index",
                                   lambda: 0)
                     self._av.attach_next(
                         str(path), media_type=media_type,
-                        asset_id=asset_id, boundary=idx())
+                        asset_id=asset_id, boundary=idx(), loop=loop,
+                        suppress_detection=suppress, exec_id=exec_id)
                 else:
                     inst = self._av.attach(
                         str(path), self._generation,
-                        media_type=media_type, asset_id=asset_id)
+                        media_type=media_type, asset_id=asset_id,
+                        loop=loop, suppress_detection=suppress,
+                        exec_id=exec_id)
                 t.audio_tracks = self._av.last_tracks
             else:
                 t.audio_tracks = None
@@ -2555,7 +2710,8 @@ class MediaEngine:
                 t.status = C.PB_STARTING
             return handle
 
-    def play_list(self, paths, media_type=None, end_black=True):
+    def play_list(self, paths, media_type=None, end_black=True,
+                  exec_id=None):
         """Queued sequential transition — the PoC-C commissioned
         mechanism. All items advance inside ONE vout; each following
         item's embedded audio predecodes immediately and is early-armed
@@ -2585,6 +2741,7 @@ class MediaEngine:
             t.last_error = None
             t.loop = False
             t.on_complete = "black" if self._end_black else "hold"
+            t.exec_id = exec_id
             t.started_at = time.time()
             t.status = C.PB_VALIDATED
             self._current = paths[0]
@@ -2592,14 +2749,14 @@ class MediaEngine:
             mts = [media_type or infer_media_type(p) for p in paths]
             if self._av is not None:
                 self._av.attach(paths[0], self._generation,
-                                media_type=mts[0])
+                                media_type=mts[0], exec_id=exec_id)
                 t.audio_tracks = self._av.last_tracks
                 # Memo-hit read of item 0's probed duration — before
                 # attach_next evicts the single-entry probe cache.
                 hint0 = _am.cached_media_duration_ms(paths[0])
                 if len(paths) > 1:
                     self._av.attach_next(paths[1], media_type=mts[1],
-                                         boundary=0)
+                                         boundary=0, exec_id=exec_id)
             else:
                 hint0 = None
                 t.audio_tracks = None

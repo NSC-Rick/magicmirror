@@ -410,7 +410,8 @@ class RuntimeClient:
     # -- execution Run Reports (v0.10) ---------------------------------------
 
     def reports(self, **filters):
-        q = "&".join(f"{k}={v}" for k, v in filters.items() if v)
+        from urllib.parse import urlencode
+        q = urlencode({k: v for k, v in filters.items() if v})
         return self._request("GET", f"/reports{'?' + q if q else ''}")
 
     def reports_active(self):
