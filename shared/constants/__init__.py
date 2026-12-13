@@ -550,7 +550,9 @@ AUDIO_MIN_RUNTIME_VERSION = "0.5.0"
 # ---------------------------------------------------------------------------
 
 # Versioned shared interaction contract — bump on cue/event changes.
-INTERACTION_CONTRACT_VERSION = "1.0.0"
+# 1.1.0: response classification — interaction.arm/await accept a
+# params.responses spec; classified/unrecognized terminal events.
+INTERACTION_CONTRACT_VERSION = "1.1.0"
 
 # First runtime release exposing the /interaction/* surface.
 INTERACTION_MIN_RUNTIME_VERSION = "0.7.0"
@@ -558,15 +560,29 @@ INTERACTION_MIN_RUNTIME_VERSION = "0.7.0"
 INTERACTION_STATES = [
     "idle", "armed", "listening", "speech_active",
     "end_of_speech_candidate", "response_complete",
-    "timeout", "cancelled", "error",
+    "unrecognized", "timeout", "cancelled", "error",
 ]
 
 INTERACTION_EVENTS = [
     "interaction.armed", "interaction.listening",
     "interaction.speech_started", "interaction.speech_ended",
-    "interaction.response_complete", "interaction.timeout",
+    "interaction.response_complete", "interaction.classified",
+    "interaction.unrecognized", "interaction.timeout",
     "interaction.cancelled", "interaction.error",
+    "interaction.device",
 ]
+
+# Declarative response-classification spec carried on
+# interaction.arm / interaction.await cue params. Categories map a
+# name to a phrase list; matching reuses the speech rule strategies.
+INTERACTION_RESPONSE_MATCHES = ["exact", "contains", "fuzzy"]
+
+INTERACTION_RESPONSE_DEFAULTS = {
+    "match": "contains",
+    "fuzzy_threshold": 0.8,
+    "confidence_min": None,
+    "timeout_s": None,          # falls back to response_timeout_s
+}
 
 AUDIO_CATEGORIES = [
     "character_dialogue", "character_vocalization", "ambient_soundscape",
@@ -580,7 +596,9 @@ AUDIO_CATEGORIES = [
 # ---------------------------------------------------------------------------
 
 # Versioned shared speech contract — bump on mode/event/rule changes.
-SPEECH_CONTRACT_VERSION = "1.0.0"
+# 1.1.0: interaction mode implemented — session-scoped response
+# recognition (begin_interaction/end_interaction).
+SPEECH_CONTRACT_VERSION = "1.1.0"
 
 # First runtime release exposing the /speech/* surface.
 SPEECH_MIN_RUNTIME_VERSION = "0.8.0"
@@ -612,6 +630,9 @@ SPEECH_EVENTS = [
     "speech.activation.matched", "speech.activation.rejected",
     "speech.recognition.error",
     "speech.mode_changed", "speech.inhibited", "speech.resumed",
+    "speech.interaction.session_started",
+    "speech.interaction.session_ended",
+    "speech.interaction.matched", "speech.interaction.unmatched",
 ]
 
 # Conservative startup ceilings (percent).

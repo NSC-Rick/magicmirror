@@ -62,8 +62,23 @@ class RehearsalSession:
             playback_active=lambda: bool(self.audio._instances),
             now=lambda: self.clock, auto_tick=False)
         self.interaction.provider._stop.set()
+        # Real SpeechEngine on the injected clock + sim provider — the
+        # interaction session (classified response branching) rehearses
+        # exactly as shipped; transcripts inject via provider.feed_final.
+        from runtime.speech import (SpeechEngine,
+                                    SimulatedSpeechProvider)
+        self.speech = SpeechEngine(
+            provider=SimulatedSpeechProvider({"provider": "simulated"}),
+            cfg={"provider": "simulated", "mode": "armed"},
+            events_log=self.events,
+            playback_active=lambda: bool(self.audio._instances),
+            experience_active=lambda: bool(
+                getattr(self, "director", None)
+                and self.director._exec is not None),
+            now=lambda: self.clock, auto_tick=False)
         self.subs["interaction"] = InteractionSubsystem(
-            SimpleNamespace(interaction=self.interaction))
+            SimpleNamespace(interaction=self.interaction,
+                            speech=self.speech))
         for n in unavailable or []:
             if n == "audio":
                 self.audio.backend._available = False

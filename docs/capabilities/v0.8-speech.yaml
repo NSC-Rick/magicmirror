@@ -1,7 +1,9 @@
 # Speech Recognition Engine — shared contract, v0.8.0
-# SPEECH_MIN_RUNTIME_VERSION = "0.8.0" (shared/constants/__init__.py)
+# SPEECH_CONTRACT_VERSION = "1.1.0" (shared/constants/__init__.py)
+# 1.1.0: interaction mode implemented — scene-scoped response
+# recognition driven by the GIE's classify sessions.
 contract: speech
-version: "1.0.0"
+version: "1.1.0"
 runtime_min: "0.8.0"
 
 subsystem: speech_recognition
@@ -13,7 +15,7 @@ modes:
   - disabled                        # recognition inactive, frames dropped
   - monitor                         # transcribe only — diagnostics, never activates
   - armed                           # activation rules evaluated on final transcripts
-  - interaction                     # reserved: experience-scoped response recognition
+  - interaction                     # session-scoped response recognition (see below)
   - suspended                       # operator-inhibited (mode-level suppression)
 
 recognizing_modes: [monitor, armed, interaction]   # frames reach the recognizer
@@ -34,6 +36,31 @@ events:
   - speech.mode_changed             # data: {from, to}
   - speech.inhibited                # data: {reason}
   - speech.resumed
+  - speech.interaction.session_started   # data: {session, exec_id, from}
+  - speech.interaction.session_ended     # data: {session, reason,
+                                         #        restored_mode}
+  - speech.interaction.matched      # data: {category, phrase, score,
+                                    #        text, confidence}
+  - speech.interaction.unmatched    # data: {text, confidence, reason:
+                                    #        no_match|confidence|ambiguous}
+
+interaction_mode:
+  # opened by begin_interaction(spec, session, listening, on_classify)
+  # when the GIE arms a session carrying a responses spec
+  grammar: union of the session's category phrases (normalized)
+  rule_evaluation: none              # global activation rules cannot
+                                     # fire — finals only classify
+  frames_gate: session's listening state (armed/suppressed → dropped)
+  inhibition: disabled|suspended|maintenance + settle_ms only —
+              experience_active/playback_active do NOT inhibit inside
+              a session; recognizer still resets on inhibition edges
+  classification: each final scored per category (longest phrase wins,
+                  ambiguous ties rejected) → on_classify → the GIE owns
+                  the terminal outcome; unmatched finals log
+                  speech.interaction.unmatched and the session listens on
+  end: end_interaction restores the prior mode + global grammar and
+       resets the recognizer — runs on classified / unrecognized /
+       timeout / cancelled / abort alike
 
 inhibition_reasons:
   - disabled                        # mode is disabled

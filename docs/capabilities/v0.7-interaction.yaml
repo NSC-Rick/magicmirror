@@ -1,12 +1,29 @@
 # Guest Interaction Engine — shared contract, v0.7.0
-# INTERACTION_CONTRACT_VERSION = "1.0.0" (shared/constants/__init__.py)
+# INTERACTION_CONTRACT_VERSION = "1.1.0" (shared/constants/__init__.py)
+# 1.1.0: response classification — interaction.arm/await accept a
+# params.responses spec; the session then ends in classified /
+# unrecognized / timeout instead of bare response_complete.
 contract: interaction
-version: "1.0.0"
+version: "1.1.0"
 runtime_min: "0.7.0"
 
 subsystem: interaction
 cue_types: [arm, await, cancel]
 resource: microphone            # interaction.* cues share one mic resource
+
+session_params:
+  # params.responses on arm/await makes the session "classifying":
+  responses:
+    categories: {name: [phrases]}     # e.g. affirmative: [yes, yeah]
+    match: [exact, contains, fuzzy]   # word-boundary contains is default;
+                                      # longest matching phrase wins so
+                                      # "i have not" beats "i have"
+    fuzzy_threshold: 0.8
+    confidence_min: null              # recognizer confidence gate
+    timeout_s: null                   # response window; falls back to
+                                      # response_timeout_s
+  # without responses the session is detection-only (unchanged
+  # contract-1.0 behavior — EOS completes it)
 
 states:
   - idle
@@ -14,23 +31,33 @@ states:
   - listening                   # actively awaiting guest speech
   - speech_active               # speech in progress
   - end_of_speech_candidate     # silence after qualifying speech
-  - response_complete           # terminal — response detected
+                                # (classifying sessions recycle to
+                                # listening instead of completing)
+  - response_complete           # terminal — response detected/classified
+  - unrecognized                # terminal — speech heard, no category
+                                # matched before the window closed
   - timeout                     # terminal — no_response | max_duration
   - cancelled                   # terminal — cue/abort/departure/api
   - error                       # terminal — provider fault
 
 events:
-  - interaction.armed
+  - interaction.armed           # data.params echoes the responses spec
   - interaction.listening
   - interaction.speech_started
   - interaction.speech_ended
   - interaction.response_complete
+  - interaction.classified      # data: {category, text, normalized,
+                                #        phrase, confidence, score}
+  - interaction.unrecognized    # speech heard, window closed unmatched
   - interaction.timeout         # data.reason: no_response|max_duration
   - interaction.cancelled
   - interaction.error
   - interaction.device          # data.kind: disconnected|reconnected
 
-condition_fields: [interaction_state, interaction_result]
+condition_fields: [interaction_state, interaction_result,
+                   interaction_category,        # classified category
+                   interaction_text,            # classifying transcript
+                   interaction_confidence]      # recognizer confidence
 
 config:
   provider: [auto, simulated, arecord]   # auto: arecord if ALSA, else simulated

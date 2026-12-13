@@ -1,0 +1,194 @@
+{
+  "package": "magicmirror/experience-package",
+  "package_version": "1.0.0",
+  "exported_at": "2026-12-12T00:00:00Z",
+  "experience": {
+    "id": "onp-002",
+    "name": "Operation North Pole — The Verdict",
+    "description": "Santa asks whether the guest has been good and understands the answer: an affirmative reply plays the delighted response, a negative reply plays the reassuring response, and silence or an unrecognized answer plays the gentle couldn't-hear-you path. Reference package for scene-scoped response classification (interaction contract 1.1).",
+    "character_id": "santa",
+    "kind": "directed",
+    "tags": ["holiday", "family", "reference", "interaction", "speech"],
+    "intensity": "family"
+  },
+  "character": {
+    "id": "santa",
+    "name": "Santa Claus",
+    "title": "Keeper of the North Pole"
+  },
+  "requirements": {
+    "capabilities_required": ["media", "interaction"],
+    "capabilities_optional": ["lighting", "audio"],
+    "runtime_min": "0.10.0"
+  },
+  "assets": [
+    {"asset_id": "santa-question-good", "name": "Have you been good?",
+     "asset_type": "video", "required": true},
+    {"asset_id": "santa-listening-idle", "name": "Santa listening loop",
+     "asset_type": "video", "required": true},
+    {"asset_id": "santa-yes-response", "name": "Wonderful! Santa knew it",
+     "asset_type": "video", "required": true},
+    {"asset_id": "santa-no-response", "name": "There's always next year",
+     "asset_type": "video", "required": true},
+    {"asset_id": "santa-couldnt-hear", "name": "The wind was too loud",
+     "asset_type": "video", "required": true},
+    {"asset_id": "santa-farewell", "name": "Santa farewell",
+     "asset_type": "video", "required": true},
+    {"name": "sleigh_bells", "kind": "clip_name", "required": false},
+    {"category": "listening", "kind": "media_category",
+     "required": false}
+  ],
+  "definition": {
+    "entry_scene": "question",
+    "activation": {
+      "auto": true, "trigger": "presence_confirmed",
+      "confirm_ms": 800, "debounce_ms": 250,
+      "departure_delay_ms": 4000, "cooldown_s": 60
+    },
+    "capabilities_required": ["media", "interaction"],
+    "capabilities_optional": ["lighting", "audio"],
+    "max_duration_s": 300, "cooldown_s": 60,
+    "vars": {},
+    "scenes": [
+      {
+        "id": "question", "name": "Have you been good?",
+        "stage": "engagement", "completion": "all_cues_done",
+        "next": "listen",
+        "cues": [
+          {"id": "q_clip", "type": "media.play",
+           "params": {"asset_id": "santa-question-good",
+                      "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}},
+          {"id": "q_bells", "type": "audio.play",
+           "params": {"clip": "sleigh_bells", "bus": "sound_effects",
+                      "gain": 20, "duration_s": 3}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "listen"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "listen", "name": "Santa listens", "stage": "engagement",
+        "completion": "manual",
+        "cues": [
+          {"id": "l_arm", "type": "interaction.arm",
+           "params": {"responses": {
+             "match": "contains",
+             "confidence_min": 0.5,
+             "timeout_s": 10,
+             "categories": {
+               "affirmative": ["yes", "yep", "yeah", "i have",
+                               "of course"],
+               "negative": ["no", "nope", "not really", "i haven't",
+                            "i have not"]
+             }}}},
+          {"id": "l_await", "type": "interaction.await",
+           "completion": {"type": "adapter"}},
+          {"id": "l_loop", "type": "media.play",
+           "params": {"asset_id": "santa-listening-idle", "loop": true}},
+          {"id": "l_light", "type": "lighting.effect",
+           "params": {"effect": "breathing", "zone": "perimeter",
+                      "color": "#fbbf24"}}
+        ],
+        "transitions": [
+          {"event": "interaction.classified",
+           "condition": {"field": "interaction_category",
+                         "op": "eq", "value": "affirmative"},
+           "to_scene": "respond_yes"},
+          {"event": "interaction.classified",
+           "condition": {"field": "interaction_category",
+                         "op": "eq", "value": "negative"},
+           "to_scene": "respond_no"},
+          {"event": "interaction.unrecognized",
+           "to_scene": "respond_unsure"},
+          {"event": "interaction.timeout",
+           "to_scene": "respond_unsure"},
+          {"event": "interaction.error",
+           "to_scene": "respond_unsure"}
+        ],
+        "timeout_s": 45, "timeout_behavior": "departure"
+      },
+      {
+        "id": "respond_yes", "name": "Wonderful! I knew it",
+        "stage": "engagement", "completion": "all_cues_done",
+        "next": "farewell",
+        "cues": [
+          {"id": "y_clip", "type": "media.play",
+           "params": {"asset_id": "santa-yes-response",
+                      "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "farewell"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "respond_no", "name": "There's always next year",
+        "stage": "engagement", "completion": "all_cues_done",
+        "next": "farewell",
+        "cues": [
+          {"id": "n_clip", "type": "media.play",
+           "params": {"asset_id": "santa-no-response",
+                      "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "farewell"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "respond_unsure", "name": "Couldn't hear you",
+        "stage": "engagement", "completion": "all_cues_done",
+        "next": "farewell",
+        "cues": [
+          {"id": "u_clip", "type": "media.play",
+           "params": {"asset_id": "santa-couldnt-hear",
+                      "dialogue": true},
+           "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "farewell"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "farewell", "name": "Farewell", "stage": "departure",
+        "completion": "all_cues_done", "next": "recovery",
+        "cues": [
+          {"id": "f_clip", "type": "media.play",
+           "params": {"asset_id": "santa-farewell", "dialogue": true},
+           "completion": {"type": "adapter"}},
+          {"id": "f_fade", "type": "lighting.fade",
+           "params": {"color": "#000000", "zone": "perimeter",
+                      "duration_ms": 3000}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "recovery"},
+          {"event": "presence_lost", "to_scene": "recovery"}
+        ],
+        "timeout_s": 20, "timeout_behavior": "next"
+      },
+      {
+        "id": "recovery", "name": "Recovery", "stage": "recovery",
+        "completion": "all_cues_done",
+        "cues": [
+          {"id": "rc_black", "type": "media.black", "required": true},
+          {"id": "rc_lights", "type": "lighting.off"},
+          {"id": "rc_audio", "type": "audio.stop",
+           "params": {"fade_out_ms": 1500}, "required": true},
+          {"id": "rc_fx", "type": "physical.stop"}
+        ],
+        "timeout_s": 10, "timeout_behavior": "abort"
+      }
+    ]
+  },
+  "notes": {
+    "creative": "Santa's verdict: the guest's spoken yes or no picks the response clip; a gentle couldn't-hear-you path covers silence and anything unrecognizable. All three branches converge on the farewell.",
+    "production": "Production media assets (santa-*) are referenced by logical asset_id and intentionally ship unresolved — assign/deploy them in Media Library after import. Response categories, phrases, confidence threshold and the response window are data on the arm cue — nothing is Santa-specific.",
+    "pipeline": "The listening loop remains on screen until the next scene's media swaps over it — no black gap on response. Recognition uses the single-mic PCM tap and the offline Vosk provider; the session's category vocabulary becomes the recognizer grammar while armed, so off-vocabulary answers classify as unrecognized rather than mishearing a branch. 'i have not'/'i haven't' outrank 'i have' via longest-phrase precedence — negation can't fall into the affirmative branch.",
+    "events": "Branch events: interaction.classified (with interaction_category condition) selects the affirmative/negative scene; interaction.unrecognized = speech heard, no category match; interaction.timeout = silence. Both failure paths route to the same scene here but stay distinct in the event journal and Run Report."
+  }
+}

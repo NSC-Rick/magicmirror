@@ -294,7 +294,8 @@ class SimulatedRuntime:
             "audio": _SimAudio(self),
             "voice": SimulatedSubsystem("voice"),
             "interaction": InteractionSubsystem(
-                SimpleNamespace(interaction=self.interaction)),
+                SimpleNamespace(interaction=self.interaction,
+                                speech=self.speech)),
         }
         self.director = ExperienceDirector(
             self._sim_subs, _SimEventSink(self),

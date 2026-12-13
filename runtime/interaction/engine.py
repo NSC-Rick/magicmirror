@@ -26,6 +26,7 @@ Concurrency contract (mirrors the v0.6.x playback architecture):
 import logging
 import threading
 import time
+from collections import deque
 
 from shared import constants as C
 from .providers import (ArecordMicProvider, AudioInputProvider,
@@ -40,13 +41,14 @@ STATE_LISTENING = "listening"
 STATE_SPEECH = "speech_active"
 STATE_EOS = "end_of_speech_candidate"
 STATE_COMPLETE = "response_complete"
+STATE_UNRECOGNIZED = "unrecognized"
 STATE_TIMEOUT = "timeout"
 STATE_CANCELLED = "cancelled"
 STATE_ERROR = "error"
 
 ACTIVE_STATES = (STATE_ARMED, STATE_LISTENING, STATE_SPEECH, STATE_EOS)
-TERMINAL_STATES = (STATE_COMPLETE, STATE_TIMEOUT, STATE_CANCELLED,
-                   STATE_ERROR, STATE_IDLE)
+TERMINAL_STATES = (STATE_COMPLETE, STATE_UNRECOGNIZED, STATE_TIMEOUT,
+                   STATE_CANCELLED, STATE_ERROR, STATE_IDLE)
 
 INTERACTION_DEFAULTS = {
     "provider": "auto",            # auto | simulated | arecord
@@ -160,6 +162,17 @@ class InteractionEngine:
         self.state = STATE_IDLE
         self.session = 0                   # generation counter
         self.result = None                 # terminal outcome
+        self.category = None               # classified response category
+        self.last_classification = None    # {category, text, confidence}
+        self.on_terminal = None            # (state, session) -> called
+                                           # once, under lock, on any
+                                           # terminal transition
+        self._session_spec = None          # responses spec (classify)
+        self._session_timeout_s = None
+        self._session_exec_id = None
+        self._heard_speech = False
+        self._classify_inbox = deque()     # lock-free handoff from the
+                                           # speech engine's callback
         self._speech_ms = 0.0
         self._speech_started_at = None
         self._eos_at = None
@@ -180,6 +193,8 @@ class InteractionEngine:
     def _emit(self, etype, data=None):
         data = dict(data or {})
         data.setdefault("session", self.session)
+        if self._session_exec_id:
+            data.setdefault("exec_id", self._session_exec_id)
         self._last_event = {"type": etype, "ts": self._now(),
                             "data": data}
         if self._events:
@@ -203,6 +218,21 @@ class InteractionEngine:
             self.session += 1
             self.state = STATE_ARMED
             self.result = None
+            self.category = None
+            self.last_classification = None
+            self._heard_speech = False
+            self._classify_inbox.clear()
+            self._session_spec = params.get("responses") \
+                if isinstance(params.get("responses"), dict) else None
+            self._session_timeout_s = None
+            if self._session_spec:
+                try:
+                    ts = float(self._session_spec.get("timeout_s"))
+                    if 1 <= ts <= 120:
+                        self._session_timeout_s = ts
+                except (TypeError, ValueError):
+                    pass
+            self._session_exec_id = params.get("exec_id")
             self._armed_at = self._now()
             self._listen_at = None
             self._speech_ms = 0.0
@@ -241,6 +271,43 @@ class InteractionEngine:
         self.state = state
         self.result = state
         self._emit(etype, data)
+        cb = self.on_terminal            # InteractionSubsystem uses
+        if cb:                           # this to close the speech
+            try:                         # recognition session — runs
+                cb(state, self.session)  # under lock, must stay bounded
+            except Exception:
+                pass
+
+    # -- response classification (speech engine -> session) --------------------
+    def queue_classify(self, category, meta=None, session=None):
+        """Lock-free handoff for the speech engine's classify callback —
+        it runs under the speech lock and must never wait on ours.
+        Drained on the next tick/on_level, before deadline checks."""
+        self._classify_inbox.append(
+            (session, category, dict(meta or {})))
+
+    def classify(self, category, meta=None, session=None):
+        """Terminal classification — records the category and publishes
+        interaction.classified exactly once. Rejects stale sessions and
+        non-classifying/closed sessions."""
+        with self._lock:
+            return self._classify_locked(category, meta, session)
+
+    def _classify_locked(self, category, meta, session):
+        if session is not None and session != self.session:
+            return {"classified": False, "reason": "stale_session"}
+        if self.state not in ACTIVE_STATES or not self._session_spec:
+            return {"classified": False, "state": self.state}
+        meta = dict(meta or {})
+        self.category = category
+        self.last_classification = {
+            "category": category, "text": meta.get("text"),
+            "normalized": meta.get("normalized"),
+            "confidence": meta.get("confidence")}
+        self._finish_locked(STATE_COMPLETE, "interaction.classified",
+                            {"category": category, **meta})
+        return {"classified": True, "category": category,
+                "session": self.session}
 
     # -- provider callbacks (capture thread — bounded work only) ----------------
     def on_level(self, level_dbfs, speaking):
@@ -261,6 +328,7 @@ class InteractionEngine:
                     if self._speech_ms >= self._cfg["min_speech_ms"]:
                         self.state = STATE_EOS
                         self._eos_at = self._now()
+                        self._heard_speech = True   # qualified utterance
                     else:
                         # noise blip below min_speech — discard, still
                         # listening; does not count as a response
@@ -295,20 +363,45 @@ class InteractionEngine:
 
     def _check_deadlines_locked(self):
         now = self._now()
+        # drain queued classifications first — a match that arrived
+        # during an in-flight utterance wins over a same-tick timeout
+        while self._classify_inbox:
+            session, category, meta = self._classify_inbox.popleft()
+            self._classify_locked(category, meta, session)
+            if self.state in TERMINAL_STATES:
+                return
         if self.state == STATE_EOS and \
                 (now - self._eos_at) * 1000 >= self._cfg["end_silence_ms"]:
             data = {"speech_ms": int(self._speech_ms),
                     "duration_s": round(now - (self._listen_at or now), 2)}
             self._emit("interaction.speech_ended", data)
-            self._finish_locked(STATE_COMPLETE,
-                                "interaction.response_complete", data)
-            return
+            if self._session_spec:
+                # classifying session — an unmatched utterance does NOT
+                # close the window; recycle to listening (the window
+                # still measures from the original _listen_at)
+                self.state = STATE_LISTENING
+                self._speech_ms = 0.0
+                self._eos_at = None
+            else:
+                self._finish_locked(STATE_COMPLETE,
+                                    "interaction.response_complete",
+                                    data)
+                return
+        timeout_s = self._session_timeout_s or \
+            self._cfg["response_timeout_s"]
         if self.state == STATE_LISTENING and \
-                (now - self._listen_at) >= self._cfg["response_timeout_s"]:
-            self._finish_locked(STATE_TIMEOUT, "interaction.timeout",
-                                {"reason": "no_response",
-                                 "timeout_s":
-                                 self._cfg["response_timeout_s"]})
+                (now - self._listen_at) >= timeout_s:
+            if self._session_spec and self._heard_speech:
+                # speech was heard but never classified — distinct from
+                # silence even when both route to the same scene
+                self._finish_locked(
+                    STATE_UNRECOGNIZED, "interaction.unrecognized",
+                    {"reason": "no_category_match",
+                     "timeout_s": timeout_s})
+            else:
+                self._finish_locked(STATE_TIMEOUT, "interaction.timeout",
+                                    {"reason": "no_response",
+                                     "timeout_s": timeout_s})
             return
         armed_since = self._armed_at or now
         if self.state in ACTIVE_STATES and \
@@ -371,6 +464,10 @@ class InteractionEngine:
     def status(self):
         return {"state": self.state, "session": self.session,
                 "result": self.result,
+                "category": self.category,
+                "classifying": self._session_spec is not None,
+                "heard_speech": self._heard_speech,
+                "last_classification": self.last_classification,
                 "suppressed": self.suppressed(),
                 "provider": self.provider.status(),
                 "config": dict(self._cfg),
@@ -379,6 +476,7 @@ class InteractionEngine:
     def health(self):
         p = self.provider.status()
         return {"state": self.state,
+                "classifying": self._session_spec is not None,
                 "provider": p.get("provider"),
                 "simulated": p.get("simulated"),
                 "capturing": p.get("capturing"),

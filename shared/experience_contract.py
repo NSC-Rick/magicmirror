@@ -174,17 +174,23 @@ EVENT_TYPES = [
     "listening_started", "speech_detected", "speech_completed",
     "response_requested", "response_available", "speaking_completed",
     "conversation_timeout",
-    # guest interaction (v0.7 — Guest Interaction Engine)
+    # guest interaction (v0.7 — Guest Interaction Engine;
+    # classified/unrecognized — response classification, contract 1.1)
     "interaction.armed", "interaction.listening",
     "interaction.speech_started", "interaction.speech_ended",
-    "interaction.response_complete", "interaction.timeout",
+    "interaction.response_complete", "interaction.classified",
+    "interaction.unrecognized", "interaction.timeout",
     "interaction.cancelled", "interaction.error",
-    # speech recognition (v0.8 — Voice Activation)
+    # speech recognition (v0.8 — Voice Activation;
+    # interaction.* — session-scoped response classification)
     "speech.started", "speech.ended",
     "speech.recognition.partial", "speech.recognition.final",
     "speech.activation.matched", "speech.activation.rejected",
     "speech.recognition.error", "speech.mode_changed",
     "speech.inhibited", "speech.resumed",
+    "speech.interaction.session_started",
+    "speech.interaction.session_ended",
+    "speech.interaction.matched", "speech.interaction.unmatched",
     # experience (emitted by the Director)
     "experience_requested", "experience_started", "scene_entered",
     "scene_completed", "cue_started", "cue_completed", "cue_failed",
@@ -245,6 +251,11 @@ CONDITION_FIELDS = [
     # cond_ctx): engine state + last session outcome
     "interaction_state",   # idle|armed|listening|speech_active|...
     "interaction_result",  # response_complete|timeout|cancelled|error
+    # response classification (contract 1.1) — set when the session's
+    # responses spec classified a transcript
+    "interaction_category",     # category name from responses.categories
+    "interaction_text",         # transcript that classified
+    "interaction_confidence",   # recognizer confidence 0..1
 ]
 
 
@@ -296,6 +307,80 @@ def eval_condition(cond, ctx):
     except TypeError:
         return False
     return False
+
+
+# ---------------------------------------------------------------- responses
+# Response-classification spec on interaction.arm/await cue params:
+# {"responses": {"categories": {name: [phrases]}, "match": ...,
+#               "fuzzy_threshold": ..., "confidence_min": ...,
+#               "timeout_s": ...}}. Validated at authoring/import time;
+# the runtime normalizes the same shape on arm.
+def validate_responses_spec(spec):
+    """Validate + normalize a response-classification spec.
+    Returns (clean_spec, [errors]) — clean is None when unusable."""
+    from shared import constants as C
+    errors = []
+    if not isinstance(spec, dict):
+        return None, ["responses must be an object"]
+    clean = dict(C.INTERACTION_RESPONSE_DEFAULTS)
+    cats = spec.get("categories")
+    if not isinstance(cats, dict) or not cats:
+        errors.append("responses.categories must be a non-empty "
+                      "object of category -> [phrases]")
+        cats = {}
+    clean_cats = {}
+    for name, phrases in cats.items():
+        cname = str(name or "").strip()
+        if not cname:
+            errors.append("responses.categories: empty category name")
+            continue
+        plist = [str(p).strip() for p in (phrases or [])
+                 if str(p or "").strip()] \
+            if isinstance(phrases, (list, tuple)) else []
+        if not plist:
+            errors.append(f"responses category '{cname}' needs a "
+                          f"non-empty phrase list")
+            continue
+        clean_cats[cname] = plist
+    clean["categories"] = clean_cats
+    if cats and not clean_cats:
+        errors.append("responses.categories has no usable category")
+    m = spec.get("match", clean["match"])
+    if m not in C.INTERACTION_RESPONSE_MATCHES:
+        errors.append(f"responses.match must be one of "
+                      f"{C.INTERACTION_RESPONSE_MATCHES}, got {m!r}")
+        m = clean["match"]
+    clean["match"] = m
+    try:
+        ft = float(spec.get("fuzzy_threshold",
+                            clean["fuzzy_threshold"]))
+        if not (0.3 <= ft <= 1.0):
+            raise ValueError
+        clean["fuzzy_threshold"] = ft
+    except (TypeError, ValueError):
+        errors.append("responses.fuzzy_threshold must be 0.3..1.0")
+    cm = spec.get("confidence_min")
+    if cm is not None:
+        try:
+            cm = float(cm)
+            if not (0.0 <= cm <= 1.0):
+                raise ValueError
+            clean["confidence_min"] = cm
+        except (TypeError, ValueError):
+            errors.append("responses.confidence_min must be 0.0..1.0 "
+                          "or null")
+    ts = spec.get("timeout_s")
+    if ts is not None:
+        try:
+            ts = float(ts)
+            if not (1 <= ts <= 120):
+                raise ValueError
+            clean["timeout_s"] = ts
+        except (TypeError, ValueError):
+            errors.append("responses.timeout_s must be 1..120 or null")
+    if errors:
+        return None, errors
+    return clean, []
 
 
 # ---------------------------------------------------------------- validation
@@ -434,6 +519,11 @@ def validate_definition(defn, resolve=None):
                                       f"scene '{to}'")
             if t == "control.wait_event" and not p.get("event"):
                 errors.append(f"{cp}: wait_event needs params.event")
+            if t in ("interaction.arm", "interaction.await") and \
+                    p.get("responses") is not None:
+                _rs, _rerrs = validate_responses_spec(p["responses"])
+                for e in _rerrs:
+                    errors.append(f"{cp}: {e}")
             cond = cue.get("condition")
             if cond:
                 validate_condition(cond, f"{cp}.condition", errors)

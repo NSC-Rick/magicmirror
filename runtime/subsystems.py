@@ -321,12 +321,32 @@ class InteractionSubsystem(SubsystemAdapter):
     LISTENING on playback quiescence itself); `await` completes the cue
     when the session reaches any terminal state; `cancel` ends it.
     Scene-exit cancellation and `_safe_state_all` cancel the session —
-    abort and guest-departure teardown need no special-casing."""
+    abort and guest-departure teardown need no special-casing.
+
+    When the cue params carry a `responses` spec, arm/await also open a
+    scene-scoped speech-recognition session ('interaction' mode): the
+    speech engine classifies transcripts against the configured
+    response categories and reports matches back through a lock-free
+    queue; the GIE publishes the single terminal outcome. Session end —
+    classified, unrecognized, timeout, cancel, abort — always closes
+    the recognition session and restores global voice activation."""
     name = "interaction"
+
+    _LISTENING_STATES = ("listening", "speech_active",
+                         "end_of_speech_candidate")
 
     def __init__(self, ctx):
         self.ctx = ctx
         self.engine = getattr(ctx, "interaction", None)
+        self._speech_session = None
+        if self.engine is not None:
+            self.engine.on_terminal = self._on_terminal
+
+    @property
+    def _speech(self):
+        """Late binding — build_subsystems() runs before the speech
+        engine is constructed; resolve on use, not at init."""
+        return getattr(self.ctx, "speech", None)
 
     def available(self):
         return self.engine is not None
@@ -338,24 +358,63 @@ class InteractionSubsystem(SubsystemAdapter):
         if not self.engine:
             return False, "interaction engine unavailable"
         t = cue.get("type", "")
-        p = cue.get("params") or {}
+        p = dict(cue.get("params") or {})
+        if ctxvars and ctxvars.get("_exec_id"):
+            p.setdefault("exec_id", ctxvars["_exec_id"])
         if t == "interaction.arm":
             r = self.engine.arm(p)
+            self._begin_speech(p, r.get("session"))
             return True, f"armed session {r.get('session')}"
         if t == "interaction.await":
             # adopts the active/just-finished session; arms one when idle
             if self.engine.state == "idle":
-                self.engine.arm(p)
+                r = self.engine.arm(p)
+                self._begin_speech(p, r.get("session"))
             return True, f"awaiting session {self.engine.session}"
         if t == "interaction.cancel":
             r = self.engine.cancel("cue_cancel")
+            self._end_speech("cue_cancel")
             return True, f"cancelled={r.get('cancelled')}"
         return False, f"unknown interaction cue {t}"
+
+    # -- response-recognition session orchestration ------------------------------
+    def _begin_speech(self, params, session):
+        spec = params.get("responses")
+        if not spec or not self._speech:
+            return
+        r = self._speech.begin_interaction(
+            spec, session=session, exec_id=params.get("exec_id"),
+            on_classify=self._on_classified,
+            listening=lambda: self.engine.state in
+            self._LISTENING_STATES)
+        self._speech_session = session if r.get("started") else None
+
+    def _on_classified(self, session, category, meta):
+        """Speech-engine classify callback — invoked under the speech
+        lock, so it MUST NOT take the interaction lock: queue onto the
+        GIE's lock-free inbox; the engine drains it on its own tick."""
+        if not self.engine:
+            return
+        self.engine.queue_classify(category, meta, session=session)
+
+    def _on_terminal(self, state, session):
+        """GIE terminal hook (fires once per session, under the
+        interaction lock) — always releases the recognizer."""
+        self._end_speech(f"session_{state}")
+
+    def _end_speech(self, reason):
+        if self._speech and self._speech_session is not None:
+            try:
+                self._speech.end_interaction(reason)
+            except Exception:
+                pass
+        self._speech_session = None
 
     def cancel(self, cue):
         if self.engine and cue.get("type") in (
                 "interaction.arm", "interaction.await"):
             self.engine.cancel("scene_exit")
+            self._end_speech("scene_exit")
 
     def is_done(self, cue):
         if cue.get("type") == "interaction.await" and self.engine:
@@ -365,12 +424,18 @@ class InteractionSubsystem(SubsystemAdapter):
     def cond_ctx(self):
         if not self.engine:
             return {}
+        lc = getattr(self.engine, "last_classification", None) or {}
         return {"interaction_state": self.engine.state,
-                "interaction_result": self.engine.result}
+                "interaction_result": self.engine.result,
+                "interaction_category":
+                    getattr(self.engine, "category", None),
+                "interaction_text": lc.get("text"),
+                "interaction_confidence": lc.get("confidence")}
 
     def safe_state(self):
         if self.engine:
             self.engine.cancel("safe_state")
+        self._end_speech("safe_state")
 
 
 def build_subsystems(ctx):

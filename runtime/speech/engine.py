@@ -35,6 +35,19 @@ from .rules import (default_rules, grammar_phrases, match_transcript,
 
 log = logging.getLogger("runtime.speech")
 
+
+def _interaction_grammar(spec):
+    """Recognition grammar for an interaction session: the union of all
+    category phrases, normalized (Vosk grammars take lowercase
+    space-separated text)."""
+    out = []
+    for phrases in ((spec or {}).get("categories") or {}).values():
+        for p in phrases or []:
+            n = normalize_text(p)
+            if n and n not in out:
+                out.append(n)
+    return out
+
 SPEECH_DEFAULTS = {
     "enabled": True,
     "provider": "auto",          # auto | simulated | vosk
@@ -138,6 +151,8 @@ class SpeechEngine:
 
         self._inhibited = False
         self._inhibition_reason = None
+        self._isession = None           # active interaction session —
+                                        # scene-scoped response recog.
         self._last_playback_at = 0.0
         self._was_playing = False
         self._utterance_open = False
@@ -197,12 +212,17 @@ class SpeechEngine:
         st = self._runtime_state()
         if st == C.STATE_MAINTENANCE:
             return "maintenance"
-        if self._cfg["inhibit_during_experience"] and \
+        # In interaction mode a Director experience is EXPECTED to be
+        # running and the listening visual may be playing — neither
+        # inhibits. The post-playback settle window still applies (it
+        # suppresses the character's dialogue tail); the session's own
+        # listening gate decides when frames may reach the recognizer.
+        itx = self.mode == C.SPEECH_MODE_INTERACTION
+        if self._cfg["inhibit_during_experience"] and not itx and \
                 self._experience_active():
             return "experience_active"
         if self._cfg["inhibit_during_playback"]:
-            playing = self._playback_active()
-            if playing:
+            if not itx and self._playback_active():
                 return "playback_active"
             settle_s = self._cfg["settle_ms"] / 1000.0
             if (self._now() - self._last_playback_at) < settle_s:
@@ -251,10 +271,21 @@ class SpeechEngine:
     def feed_pcm(self, chunk):
         with self._lock:
             self._counters["frames"] += 1
-            if not self.recognizing():
+            if not self.recognizing() or self._session_gated():
                 self._counters["dropped_frames"] += 1
                 return
         self.provider.feed_pcm(chunk)
+
+    def _session_gated(self):
+        """Interaction sessions only accept audio while the GIE's
+        listening window is open — the character's own dialogue during
+        the armed/suppressed phase can never reach the recognizer.
+        The gate is an attribute read, never a blocking call."""
+        s = self._isession
+        if self.mode != C.SPEECH_MODE_INTERACTION or not s:
+            return False
+        gate = s.get("listening")
+        return bool(gate) and not gate()
 
     # -- provider callbacks (worker thread — bounded work only) ---------------------
     def _on_result(self, kind, res):
@@ -268,7 +299,8 @@ class SpeechEngine:
                     self._emit("speech.started", {})
                 self._last_partial = res
                 self._emit("speech.recognition.partial", res)
-                if res.get("text"):
+                if res.get("text") and \
+                        self.mode != C.SPEECH_MODE_INTERACTION:
                     self._evaluate(res["text"], res.get("confidence"),
                                    partial=True)
                 return
@@ -281,8 +313,16 @@ class SpeechEngine:
                 self._transcripts.append(res)
             self._emit("speech.recognition.final", res)
             if res.get("text"):
-                self._evaluate(res["text"], res.get("confidence"),
-                               partial=False)
+                if self.mode == C.SPEECH_MODE_INTERACTION:
+                    # session classification replaces global rule
+                    # evaluation — armed-mode activations cannot fire
+                    # inside an interaction
+                    self._classify_interaction(
+                        res["text"], res.get("confidence"),
+                        res.get("latency_ms"))
+                else:
+                    self._evaluate(res["text"], res.get("confidence"),
+                                   partial=False)
 
     def _on_error(self, info):
         with self._lock:
@@ -384,6 +424,134 @@ class SpeechEngine:
             return "cooldown"
         return None
 
+    # -- interaction sessions (reserved 'interaction' mode) -------------------------
+    def begin_interaction(self, spec=None, session=None, exec_id=None,
+                          on_classify=None, listening=None):
+        """Open a scene-scoped response-recognition session.
+
+        The reserved 'interaction' mode suspends the global activation
+        rules and grammar for the session's own category vocabulary;
+        the previous mode and grammar restore on end_interaction. The
+        mode change is deliberately NOT persisted — a restart must
+        never resurrect a stale session. `listening` is an attribute-
+        read gate (GIE state) deciding when frames reach the
+        recognizer; `on_classify(session, category, meta)` is invoked
+        on confident, unambiguous category matches — it must be
+        lock-free (the InteractionSubsystem queues onto the GIE)."""
+        with self._lock:
+            if self._isession:
+                self._end_interaction_locked("superseded")
+            if not self._cfg["enabled"]:
+                return {"started": False, "reason": "disabled"}
+            if self.mode in (C.SPEECH_MODE_DISABLED,
+                             C.SPEECH_MODE_SUSPENDED):
+                return {"started": False, "reason": f"mode:{self.mode}"}
+            prev = self.mode
+            self._isession = {
+                "spec": spec or {}, "session": session,
+                "exec_id": exec_id, "on_classify": on_classify,
+                "listening": listening, "restore_mode": prev,
+                "started_at": self._now()}
+            self.mode = C.SPEECH_MODE_INTERACTION
+            self._utterance_open = False
+            self.provider.reset()
+            self._push_grammar()
+            self._emit("speech.interaction.session_started",
+                       {"session": session, "exec_id": exec_id,
+                        "from": prev})
+            return {"started": True, "mode": self.mode,
+                    "restore_mode": prev}
+
+    def end_interaction(self, reason="ended"):
+        with self._lock:
+            return self._end_interaction_locked(reason)
+
+    def _end_interaction_locked(self, reason="ended"):
+        """Close the session and restore the prior recognition mode +
+        grammar. If the operator changed the mode externally, don't
+        fight it — grammar/reset still realign."""
+        s = self._isession
+        if not s:
+            return {"ended": False}
+        self._isession = None
+        if self.mode == C.SPEECH_MODE_INTERACTION:
+            restored = s.get("restore_mode")
+            self.mode = restored if restored in C.SPEECH_MODES \
+                else C.SPEECH_MODE_ARMED
+        self._utterance_open = False
+        self.provider.reset()
+        self._push_grammar()
+        self._emit("speech.interaction.session_ended",
+                   {"session": s.get("session"), "reason": reason,
+                    "restored_mode": self.mode})
+        return {"ended": True, "restored_mode": self.mode}
+
+    def _classify_interaction(self, text, confidence=None,
+                              latency_ms=None):
+        """Score a final transcript against the session's response
+        categories.
+
+        Longest matching phrase wins — a longer negative phrase
+        ("i have not") outranks a shorter affirmative prefix ("i have"),
+        so negation is handled by vocabulary, not by heuristics. A tie
+        between DIFFERENT categories is ambiguous and classifies
+        nothing; low-confidence and unmatched transcripts report an
+        unmatched diagnostic and the session keeps listening."""
+        s = self._isession
+        if not s:
+            return
+        normalized = normalize_text(text)
+        if not normalized:
+            return
+        spec = s["spec"]
+        base = {"session": s.get("session"),
+                "exec_id": s.get("exec_id"),
+                "text": text, "normalized": normalized,
+                "confidence": confidence, "latency_ms": latency_ms}
+        best = []                    # ((words, score), category, phrase)
+        for cat, phrases in (spec.get("categories") or {}).items():
+            pseudo = {"phrase": None, "phrases": phrases,
+                      "match": spec.get("match") or "contains",
+                      "fuzzy_threshold":
+                          spec.get("fuzzy_threshold", 0.8)}
+            m = match_transcript(pseudo, normalized)
+            if m["matched"]:
+                words = len((m["phrase"] or "").split())
+                best.append(((words, m["score"]), cat, m["phrase"]))
+        if not best:
+            self._emit("speech.interaction.unmatched",
+                       {**base, "reason": "no_match"})
+            return
+        best.sort(key=lambda b: b[0], reverse=True)
+        top = best[0]
+        tied = {b[1] for b in best
+                if b[0] == top[0] and b[1] != top[1]}
+        if tied:
+            self._emit("speech.interaction.unmatched",
+                       {**base, "reason": "ambiguous",
+                        "categories": sorted(tied | {top[1]})})
+            return
+        cmin = spec.get("confidence_min")
+        if cmin is not None and confidence is not None and \
+                confidence < cmin:
+            self._emit("speech.interaction.unmatched",
+                       {**base, "reason": "confidence",
+                        "category": top[1], "phrase": top[2],
+                        "confidence_min": cmin})
+            return
+        self._emit("speech.interaction.matched",
+                   {**base, "category": top[1], "phrase": top[2],
+                    "score": top[0][1]})
+        cb = s.get("on_classify")
+        if cb:
+            try:
+                cb(s.get("session"), top[1],
+                   {"text": text, "normalized": normalized,
+                    "phrase": top[2], "confidence": confidence,
+                    "score": top[0][1], "exec_id": s.get("exec_id")})
+            except Exception:
+                pass
+
     # -- diagnostics surface ---------------------------------------------------------
     def test_match(self, text):
         """Dry-run the rule set against text — never launches an
@@ -425,6 +593,8 @@ class SpeechEngine:
             prev = self.mode
             if mode == prev:
                 return {"mode": self.mode, "changed": False}
+            if self._isession and mode != C.SPEECH_MODE_INTERACTION:
+                self._end_interaction_locked("mode_changed")
             self.mode = mode
             if self.mode == C.SPEECH_MODE_DISABLED:
                 self._utterance_open = False
@@ -502,7 +672,10 @@ class SpeechEngine:
     def _push_grammar(self):
         if not self._cfg["enabled"]:
             return
-        if self._cfg["grammar_activation"] and \
+        if self.mode == C.SPEECH_MODE_INTERACTION and self._isession:
+            self.provider.set_grammar(
+                _interaction_grammar(self._isession["spec"]))
+        elif self._cfg["grammar_activation"] and \
                 self.mode == C.SPEECH_MODE_ARMED:
             self.provider.set_grammar(grammar_phrases(self._rules))
         else:
@@ -538,6 +711,13 @@ class SpeechEngine:
                 "suppressed": self._inhibited,
                 "provider": self.provider.status(),
                 "rules": self.rules(),
+                "interaction_session": (
+                    {"session": self._isession.get("session"),
+                     "exec_id": self._isession.get("exec_id"),
+                     "categories": sorted(
+                         (self._isession["spec"].get("categories")
+                          or {}).keys())}
+                    if self._isession else None),
                 "utterance_open": self._utterance_open,
                 "last_partial": self._last_partial,
                 "last_final": self._last_final,

@@ -149,9 +149,10 @@ Useful params: media — `asset_id`, `category`, `character_id`, `loop`,
 `gain` 0-100, `duration_s`, `fade_in_ms`, `fade_out_ms`, `dialogue`;
 lighting — `effect`, `zone`, `color` `#rrggbb`, `duration_ms`;
 interaction — no required params (timing lives in runtime config);
-control.wait_event — `event`, `timeout_s`; control.branch —
-`condition`; control.transition — `to_scene`; control.random —
-`options`.
+`arm`/`await` accept an optional `responses` classification spec
+(section 4.1); control.wait_event — `event`, `timeout_s`;
+control.branch — `condition`; control.transition — `to_scene`;
+control.random — `options`.
 
 **Triggers** (when a cue dispatches): `immediate` (default),
 `offset_ms`, `on_cue` (`cue` id), `on_event` (`event` name),
@@ -183,15 +184,19 @@ Common events: `presence_detected`, `presence_confirmed`,
 `playback_failed`, `audio_completed`, `cue_failed`, and the **GIE
 events**: `interaction.armed`, `interaction.listening`,
 `interaction.speech_started`, `interaction.speech_ended`,
-`interaction.response_complete`, `interaction.timeout`
+`interaction.response_complete`, `interaction.classified` (`data`:
+`category`, `text`, `confidence`, `score`), `interaction.unrecognized`,
+`interaction.timeout`
 (`data.reason`: `no_response`|`max_duration`), `interaction.cancelled`,
 `interaction.error`.
 
-Condition fields for `branch`/`on_condition`: `presence`,
-`proximity`, `presence_ms`, `scene_elapsed_ms`, `elapsed_ms`,
-`active_cues`, `completed_cues`, `cue_completed`, `var`
+Condition fields for `branch`/`on_condition`/transition `condition`:
+`presence`, `proximity`, `presence_ms`, `scene_elapsed_ms`,
+`elapsed_ms`, `active_cues`, `completed_cues`, `cue_completed`, `var`
 (`{name,equals}`), `random_pct`, `interaction_state`,
-`interaction_result`.
+`interaction_result`, and for classified sessions
+`interaction_category` (the category name that matched),
+`interaction_text`, `interaction_confidence`.
 
 ---
 
@@ -219,6 +224,80 @@ completes when the session reaches any terminal state; the listening
 media loops until the *next scene's* media cue seamlessly replaces it
 — do not stop it manually. Scene-exit always cancels the session, so
 abort/departure paths need no cleanup cues.
+
+### 4.1 The classified listening pattern (interaction contract 1.1)
+
+Give `interaction.arm` a `responses` spec and the same scene branches
+on what the guest *said* — the offline speech recognizer transcribes
+inside the session and classifies each final transcript against the
+category vocabularies:
+
+```jsonc
+{"id": "listen", "completion": "manual", "timeout_s": 45,
+ "timeout_behavior": "departure",
+ "cues": [
+   {"id": "l_arm", "type": "interaction.arm",
+    "params": {"responses": {
+      "match": "contains",          // word-boundary contains (default)
+                                    // | exact | fuzzy
+      "fuzzy_threshold": 0.8,       // fuzzy only
+      "confidence_min": 0.5,        // recognizer confidence gate
+      "timeout_s": 10,              // response window (defaults to the
+                                    // runtime's response_timeout_s)
+      "categories": {
+        "affirmative": ["yes", "yep", "yeah", "i have", "of course"],
+        "negative": ["no", "nope", "not really", "i haven't",
+                     "i have not"]
+      }}}},
+   {"id": "l_await", "type": "interaction.await",
+    "completion": {"type": "adapter"}},
+   {"id": "l_loop", "type": "media.play_category",
+    "params": {"category": "listening", "loop": true}}
+ ],
+ "transitions": [
+   {"event": "interaction.classified",
+    "condition": {"field": "interaction_category", "op": "eq",
+                  "value": "affirmative"},
+    "to_scene": "respond_yes"},
+   {"event": "interaction.classified",
+    "condition": {"field": "interaction_category", "op": "eq",
+                  "value": "negative"},
+    "to_scene": "respond_no"},
+   {"event": "interaction.unrecognized", "to_scene": "respond_unsure"},
+   {"event": "interaction.timeout",      "to_scene": "respond_unsure"}
+ ]}
+```
+
+Semantics, all enforced by the runtime — nothing Santa-specific lives
+in code:
+
+- **Classified** — a transcript matched exactly one category with
+  confidence ≥ `confidence_min` → `interaction.classified` with
+  `interaction_category` set; the scene branches on the condition.
+- **Unrecognized** — speech was heard but no category matched (or the
+  best match tied across categories, or fell below the confidence
+  gate) → the session keeps listening until the window closes, then
+  emits `interaction.unrecognized`. Ambiguous and low-confidence
+  answers never pick a branch by accident.
+- **Timeout** — silence for the whole window → `interaction.timeout`
+  (`no_response`) — a *distinct* event from `unrecognized` even when
+  both route to the same scene, so the run report can tell "guest was
+  quiet" from "guest said something we couldn't place".
+- **Negation safety** — matching is word-boundary aware and the
+  longest matching phrase wins: `"i have not"` classifies negative,
+  never affirmative. List negated forms explicitly.
+- **Self-dialogue** — the recognizer only accepts frames while the
+  session is listening (post-playback suppression + settle windows
+  still apply), so the character's own question can't trigger a
+  classification; a silent looping listening video does not inhibit
+  recognition.
+- **Restoration** — when the session ends (any outcome) or the scene
+  exits/aborts, the speech engine restores the previous mode and the
+  global voice-activation grammar automatically.
+
+While a session runs, the recognizer grammar is constrained to the
+category phrases, so off-vocabulary answers classify as `unrecognized`
+rather than being forced into the nearest branch.
 
 ---
 

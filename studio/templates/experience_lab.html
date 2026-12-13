@@ -155,9 +155,11 @@
       <h4 class="mt">Event transitions</h4>
       <div id="transitions"></div>
       <div class="form-row mt">
-        <div><label>When event</label><select id="tr_event">
+        <div><label>When event</label><select id="tr_event" onchange="trEvent()">
           <option value="">(otherwise)</option>
           {% for e in event_types %}<option>{{ e }}</option>{% endfor %}</select></div>
+        <div id="tr_catwrap" style="display:none"><label>Response category</label>
+          <input id="tr_cat" type="text" placeholder="e.g. affirmative"></div>
         <div><label>Go to</label><select id="tr_to"></select></div>
         <button class="btn sm" onclick="addTransition()">+ Add</button>
       </div>
@@ -416,6 +418,12 @@ function cueSummary(c){
   if(t==='control.wait_cues')return `Wait for: ${esc((p.cues||[]).join(', ')||'?')}`;
   if(t==='control.transition')return `→ ${esc(p.to_scene||'?')}`;
   if(t==='control.complete')return 'End experience';
+  if(t==='interaction.arm'||t==='interaction.await'){
+    const rs=p.responses;
+    if(rs&&rs.categories)
+      return `Recognize: ${Object.keys(rs.categories).map(k=>esc(k)+' ('+(rs.categories[k]||[]).length+')').join(' · ')}`+
+        `${rs.timeout_s?' · '+rs.timeout_s+'s window':''}`;
+    return t==='interaction.arm'?'Arm guest detection':'Await guest response';}
   if(t.startsWith('voice.'))return esc(p.text||p.clip||'');
   if(t.startsWith('physical.'))return `Effect: ${esc(p.effect||'?')}`;
   return '';}
@@ -478,13 +486,20 @@ function rmCue(i){const s=getScenes()[sel];
 // -------------------------------------------------------- transitions
 function renderTransitions(){const s=getScenes()[sel];if(!s)return;
   $('transitions').innerHTML=(s.transitions||[]).map((t,i)=>
-    `<div class="dim">${t.event?'When “'+esc(t.event)+'”':'Otherwise'} → ${esc(t.to_scene)}
+    `<div class="dim">${t.event?'When “'+esc(t.event)+'”':'Otherwise'}${t.condition&&t.condition.field==='interaction_category'?' · “'+esc(t.condition.value)+'”':''} → ${esc(t.to_scene)}
     <button class="btn sm danger" onclick="rmTr(${i})">×</button></div>`).join('')
     ||'<div class="dim">None — scene waits or follows its “then go to”.</div>';}
+function trEvent(){$('tr_catwrap').style.display=
+  tr_event.value==='interaction.classified'?'':'none';}
 function addTransition(){if(sel===null)return;const s=getScenes()[sel];
   s.transitions=s.transitions||[];
-  const tr={to_scene:tr_to.value};if(tr_event.value)tr.event=tr_event.value;
-  if(!tr.to_scene)return;s.transitions.push(tr);renderTransitions();}
+  const tr={to_scene:tr_to.value};
+  if(tr_event.value){tr.event=tr_event.value;
+    if(tr_event.value==='interaction.classified'&&tr_cat.value.trim())
+      tr.condition={field:'interaction_category',op:'eq',
+        value:tr_cat.value.trim()};}
+  if(!tr.to_scene)return;s.transitions.push(tr);
+  tr_cat.value='';renderTransitions();}
 function rmTr(i){getScenes()[sel].transitions.splice(i,1);renderTransitions();}
 
 // ---------------------------------------------------- cue editor modal
@@ -627,6 +642,24 @@ function ceType(){   // action-specific parameter fields
     h=`<div class="form-row"><div><label>Go to scene</label><select id="cp_toscene">${getScenes().map(s=>`<option ${p.to_scene===s.id?'selected':''}>${esc(s.name||s.id)}</option>`).join('')}</select></div></div>`;
   } else if(t==='control.branch'||t==='control.random'){
     h=`<div class="dim">Branch/random rules stay in the definition JSON — ask for these via advanced editing. Current: <span class="mono">${esc(JSON.stringify(p).slice(0,160))}</span></div>`;
+  } else if(t==='interaction.arm'||t==='interaction.await'){
+    const rs=p.responses||null;
+    h=`<div class="form-row"><div><label><input type="checkbox" id="cp_respon" ${rs?'checked':''} onchange="respToggle()"> Classify the spoken response</label>
+      <div class="dim">The guest's answer chooses the next scene. Leave off for simple spoke / didn't-speak detection.</div></div></div>
+    <div id="cp_respbody" style="display:${rs?'block':'none'}">
+      <div id="cp_respcats"></div>
+      <button type="button" class="btn sm" onclick="respCatRow()">+ Add response category</button>
+      <div class="form-row mt">
+        <div><label>Phrase matching</label><select id="cp_rmatch">
+          <option value="contains" ${!rs||rs.match==='contains'?'selected':''}>Contains phrase (word boundary)</option>
+          <option value="exact" ${rs&&rs.match==='exact'?'selected':''}>Exact transcript</option>
+          <option value="fuzzy" ${rs&&rs.match==='fuzzy'?'selected':''}>Fuzzy</option></select></div>
+        <div><label>Fuzzy threshold</label><input id="cp_rfuzzy" type="number" min="0.3" max="1" step="0.05" value="${rs&&rs.fuzzy_threshold!=null?rs.fuzzy_threshold:0.8}"></div>
+        <div><label>Min confidence (0–1)</label><input id="cp_rconf" type="number" min="0" max="1" step="0.05" value="${rs&&rs.confidence_min!=null?rs.confidence_min:''}"></div>
+        <div><label>Response window (s)</label><input id="cp_rtime" type="number" min="1" max="120" step="1" value="${rs&&rs.timeout_s!=null?rs.timeout_s:''}"></div>
+      </div>
+      <div class="dim">Route answers with <b>Event transitions</b>: event <b>interaction.classified</b> + a Response category; <b>interaction.unrecognized</b> = speech heard, no match; <b>interaction.timeout</b> = silence.</div>
+    </div>`;
   } else if(t.startsWith('voice.')){
     h=`<div class="form-row"><div style="flex:2"><label>Text / clip</label><input id="cp_text" type="text" value="${esc(p.text||p.clip||'')}"></div>
       <div><label>Sim duration (ms)</label><input id="cp_simd" type="number" value="${p.sim_duration_ms||''}"></div></div>`;
@@ -641,7 +674,23 @@ function ceType(){   // action-specific parameter fields
     $('cp_catrow').style.display=cat?'flex':'none';
     $('cp_assetrow').style.display=cat?'none':'flex';};
     mode.onchange=upd;upd();}
+  if(t==='interaction.arm'||t==='interaction.await'){
+    const el=$('cp_respcats');el.innerHTML='';
+    const cats=((CE.cue.params||{}).responses||{}).categories||{};
+    Object.keys(cats).forEach(k=>respCatRow(k,cats[k]));}
 }
+function respToggle(){$('cp_respbody').style.display=
+  $('cp_respon').checked?'block':'none';
+  if($('cp_respon').checked&&!$('cp_respcats').children.length){
+    respCatRow('affirmative',['yes','yeah','of course']);
+    respCatRow('negative',['no','nope','not really']);}}
+function respCatRow(name,phrases){
+  const el=$('cp_respcats');if(!el)return;
+  const d=document.createElement('div');d.className='form-row resp-cat';
+  d.innerHTML=`<div><label>Category</label><input class="rc_name" type="text" value="${esc(name||'')}" placeholder="e.g. affirmative"></div>
+    <div style="flex:2"><label>Recognized phrases (one per line)</label><textarea class="rc_ph" rows="2">${esc((phrases||[]).join('\n'))}</textarea></div>
+    <button type="button" class="btn sm danger" onclick="this.closest('.resp-cat').remove()">×</button>`;
+  el.appendChild(d);}
 function ceSave(){
   const c=CE.cue,t=ce_type.value;
   c.type=t;c.name=ce_name.value||undefined;
@@ -698,6 +747,22 @@ function ceSave(){
   else if(t==='control.wait_event'){p.event=gi('cp_evt');}
   else if(t==='control.wait_cues'){p.cues=[...$('cp_cues').selectedOptions].map(o=>o.value);}
   else if(t==='control.transition'){p.to_scene=gi('cp_toscene');}
+  else if(t==='interaction.arm'||t==='interaction.await'){
+    if($('cp_respon')&&$('cp_respon').checked){
+      const cats={};
+      document.querySelectorAll('#cp_respcats .resp-cat').forEach(r=>{
+        const n=r.querySelector('.rc_name').value.trim();
+        const ph=r.querySelector('.rc_ph').value.split('\n')
+          .map(x=>x.trim()).filter(Boolean);
+        if(n&&ph.length)cats[n]=ph;});
+      if(!Object.keys(cats).length){
+        toast('Add at least one response category with phrases','err');
+        return;}
+      p.responses={categories:cats,match:gi('cp_rmatch')||'contains'};
+      if(+gi('cp_rfuzzy'))p.responses.fuzzy_threshold=+gi('cp_rfuzzy');
+      if(gi('cp_rconf')!=null)p.responses.confidence_min=+gi('cp_rconf');
+      if(gi('cp_rtime')!=null)p.responses.timeout_s=+gi('cp_rtime');
+    }else delete p.responses;}
   else if(t.startsWith('voice.')){if(gi('cp_text'))p.text=gi('cp_text');if(gi('cp_simd'))p.sim_duration_ms=+gi('cp_simd');}
   else if(t.startsWith('physical.')){if(gi('cp_fx2'))p.effect=gi('cp_fx2');if(gi('cp_zone2'))p.zone=gi('cp_zone2');}
   if(gi('ce_timeout'))c.timeout_ms=+gi('ce_timeout');else delete c.timeout_ms;

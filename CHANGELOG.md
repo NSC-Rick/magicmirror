@@ -5,6 +5,44 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Interactive Response Branching (interaction contract 1.1)
+
+- **Scene-scoped response classification**: `interaction.arm` /
+  `interaction.await` cue params accept a declarative `responses` spec
+  (`categories → phrases`, `match` exact|contains|fuzzy,
+  `fuzzy_threshold`, `confidence_min`, `timeout_s`) — validated at
+  import/authoring (`validate_responses_spec`), nothing
+  experience-specific in code.
+- **Speech engine 'interaction' mode implemented** (previously
+  reserved): `begin_interaction` swaps the recognizer grammar to the
+  session's category vocabulary, gates frames on the session's
+  listening state (character dialogue can't classify; a silent
+  listening loop doesn't inhibit), skips global rule evaluation, and
+  classifies each final — longest matching phrase wins ("i have not"
+  never lands in "i have"), ties and sub-threshold matches reject to
+  `speech.interaction.unmatched` while the session keeps listening.
+  `end_interaction` restores the prior mode + global grammar — runs on
+  classified / unrecognized / timeout / cancelled / abort alike.
+- **GIE classify sessions**: end-of-speech recycles to listening while
+  the response window runs; `queue_classify`/`classify` accept the
+  speech engine's lock-free callback; terminal outcomes are now
+  `interaction.classified` (category + transcript + confidence),
+  `interaction.unrecognized` (speech heard, no match) and
+  `interaction.timeout` (`no_response`) — silence stays distinguishable
+  from unrecognized speech in the event journal.
+- **Director branching**: new condition fields `interaction_category`,
+  `interaction_text`, `interaction_confidence`; sessions carry
+  `exec_id` so stale-run events are dropped by the existing guard.
+- **Studio**: Experience Designer cue editor gains a response-category
+  editor (categories + phrase lists, match strategy, confidence,
+  response window) and the Event transitions editor gains a
+  Response-category field for `interaction.classified` transitions.
+- **Example package** `docs/examples/onp-002-nice-list-verdict.json`:
+  three-branch yes/no/timeout Santa choreography converging on a
+  shared farewell scene.
+- Detection-only sessions (no `responses` spec) are unchanged —
+  `onp-001` behaves exactly as before.
+
 ## [0.9.0] — 2026-12-15
 
 ### Added — Operational Resilience & Appliance Mode
