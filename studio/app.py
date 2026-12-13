@@ -58,6 +58,8 @@ def create_app(config_object=Config):
     app.register_blueprint(interaction_bp, url_prefix="/interaction")
     from .routes.health import bp as health_bp
     app.register_blueprint(health_bp, url_prefix="/health")
+    from .routes.reports import bp as reports_bp
+    app.register_blueprint(reports_bp, url_prefix="/reports")
 
     @app.context_processor
     def inject_globals():

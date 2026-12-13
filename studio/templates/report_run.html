@@ -1,0 +1,283 @@
+{% extends "base.html" %}
+{% block title %}Run {{ rep.execution.run_id or rep.execution.id if rep else exec_id }} — {{ app_name }}{% endblock %}
+{% block content %}
+{% if not rep %}
+<div class="card"><span class="badge err">{{ error or 'report not found' }}</span>
+  <a class="btn sm" href="/reports/{% if device %}?device_id={{ device.id }}{% endif %}">← Run Reports</a></div>
+{% else %}
+{% set ex = rep.execution %}
+{% set exp = ex.experience or {} %}
+<div class="page-head flex-between">
+  <div><h2>Run {{ ex.run_id or ex.id }}</h2>
+    <div class="desc">{{ ex.type }} · {{ exp.name or '—' }}
+      {% if ex.simulated %}<span class="badge violet">simulated</span>{% endif %}
+      <span class="badge {{ 'warn' if rep.status != 'completed' else 'ok' }}">{{ rep.status }}</span></div></div>
+  <div class="btn-row">
+    <a class="btn" href="/reports/{% if device %}?device_id={{ device.id }}{% endif %}">← History</a>
+    <a class="btn" href="/reports/api/{{ ex.id | urlencode }}/export.json?device_id={{ device.id if device }}">JSON</a>
+    <a class="btn" href="/reports/api/{{ ex.id | urlencode }}/events.csv?device_id={{ device.id if device }}">CSV</a>
+    <a class="btn" href="/reports/api/{{ ex.id | urlencode }}/report.pdf?device_id={{ device.id if device }}">PDF</a>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Execution summary</h3>
+  <div class="grid2">
+    <table class="kv">
+      <tr><td>Run / Exec ID</td><td class="mono">{{ ex.run_id or '—' }} / {{ ex.id }}</td></tr>
+      <tr><td>Outcome</td><td><span class="badge {{ 'ok' if ex.outcome == 'completed' else ('warn' if ex.outcome in ('aborted','timed_out','interrupted') else 'err') }}">{{ ex.outcome or rep.status }}</span>
+        {% if ex.termination_reason %}<span class="dim">{{ ex.termination_reason }}</span>{% endif %}</td></tr>
+      <tr><td>Started → ended (UTC)</td><td class="mono small">{{ ex.started_at }} → {{ ex.ended_at }}</td></tr>
+      <tr><td>Elapsed</td><td class="mono">{{ '%.2f'|format((ex.elapsed_ms or 0)/1000) }} s
+        {% if ex.runtime_uptime_s %}(uptime {{ ex.runtime_uptime_s }}s){% endif %}</td></tr>
+      <tr><td>Trigger</td><td>{{ ex.trigger.kind }} {% if ex.trigger.source %}<span class="dim">via {{ ex.trigger.source }}</span>{% endif %}</td></tr>
+      <tr><td>Experience</td><td>{{ exp.name or '—' }} <span class="dim mono">{{ exp.id }} v{{ exp.version }}</span></td></tr>
+      <tr><td>Definition hash</td><td class="mono small">{{ ex.definition_hash or '—' }}</td></tr>
+      <tr><td>Device / character</td><td>{{ ex.device_id or '—' }} / {{ ex.character_id or '—' }}</td></tr>
+    </table>
+    <table class="kv">
+      <tr><td>Runtime</td><td class="mono small">{{ rep.provenance.runtime.name }} {{ rep.provenance.runtime.version }}
+        git={{ (rep.provenance.runtime.git_commit or '—')[:10] }}
+        {% if rep.provenance.runtime.git_dirty %}<span class="badge warn">dirty tree</span>{% endif %}
+        {% if rep.provenance.runtime.git_commit is none %}<span class="badge warn">build unknown</span>{% endif %}</td></tr>
+      <tr><td>Studio</td><td class="mono small">{{ rep.provenance.studio.name or '—' }} {{ rep.provenance.studio.version or '' }}</td></tr>
+      <tr><td>Telemetry</td><td class="mono small">{{ rep.telemetry.events_total }} events · {{ rep.telemetry.events_dropped }} dropped · {{ rep.telemetry.samples }} samples · schema {{ rep.schema_version }}</td></tr>
+      <tr><td>Recording ref</td><td class="mono small">{{ rep.recording.reference or '—' }}</td></tr>
+      <tr><td>Acceptance</td><td><span class="badge">{{ (rep.observations[-1].acceptance if rep.observations else 'not_reviewed') }}</span></td></tr>
+    </table>
+  </div>
+</div>
+
+{% if rep.warnings %}
+<div class="card">
+  <h3>Warnings &amp; failures</h3>
+  {% for w in rep.warnings %}<div><span class="badge warn">!</span> {{ w }}</div>{% endfor %}
+</div>
+{% endif %}
+
+{% if milestones %}
+<div class="card">
+  <h3>Chronological milestones <span class="dim small">(video-correlation anchors)</span></h3>
+  <table class="tbl"><tbody>
+  {% for m in milestones %}
+    <tr><td class="mono" style="width:110px">{{ '%.3f'|format((m.elapsed_ms or 0)/1000) }}s</td>
+        <td>{{ m.label }}{% if m.detail %} <span class="dim">{{ m.detail }}</span>{% endif %}</td></tr>
+  {% endfor %}
+  </tbody></table>
+</div>
+{% endif %}
+
+{% if rep.timeline.scenes or rep.timeline.cues %}
+<div class="card">
+  <h3>Scene timeline &amp; cues</h3>
+  {% for s in rep.timeline.scenes %}
+  <div class="mono small" style="margin:6px 0 2px">
+    <b>{{ s.scene_id }}</b> — {{ s.stage or '' }}
+    <span class="badge {{ 'ok' if s.outcome == 'completed' else 'warn' }}">{{ s.outcome }}</span>
+    in={{ '%.1f'|format((s.entered_elapsed_ms or 0)/1000) }}s
+    {% if s.actual_duration_s is not none %}dur={{ s.actual_duration_s }}s{% endif %}
+    {% if s.expected_duration_s %}exp={{ s.expected_duration_s }}s{% endif %}
+    {% if s.destination %}→ {{ s.destination }}{% endif %}
+    {% if s.reason %}<span class="dim">({{ s.reason }})</span>{% endif %}
+  </div>
+  {% endfor %}
+  {% if rep.timeline.cues %}
+  <table class="tbl mt"><thead><tr>
+    <th>Cue</th><th>Type</th><th>Subsystem</th><th>Status</th>
+    <th>Attempts</th><th>Completion</th><th>Reason</th></tr></thead><tbody>
+    {% for c in rep.timeline.cues %}
+    <tr><td class="mono">{{ c.cue_id }}</td><td>{{ c.type }}</td>
+        <td>{{ c.subsystem or '—' }}</td>
+        <td><span class="badge {{ 'ok' if c.status == 'completed' else ('err' if c.status == 'failed' else 'warn') }}">{{ c.status }}</span></td>
+        <td>{{ c.attempts }}</td><td>{{ c.completion_policy or '—' }}</td>
+        <td class="dim">{{ c.reason or '' }}</td></tr>
+    {% endfor %}
+  </tbody></table>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if rep.decisions %}
+<div class="card">
+  <h3>Director decision trace</h3>
+  {% for d in rep.decisions %}
+  <details class="mono small" style="margin:4px 0">
+    <summary>{{ '%.1f'|format((d.elapsed_ms or 0)/1000) }}s — event <b>{{ d.event }}</b>
+      scene={{ d.scene_id }} → {{ d.selected or 'no transition' }}</summary>
+    {% for c in d.candidates %}
+    <div style="margin-left:18px">candidate → {{ c.to_scene }}
+      event={{ c.event }} cond={{ c.condition }} met={{ c.condition_met }}
+      → {{ 'SELECTED' if c.selected else 'rejected' }}</div>
+    {% endfor %}
+    <div class="dim" style="margin-left:18px">ctx: {{ d.context }} · state={{ d.director_state }}</div>
+  </details>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if rep.interaction.sessions %}
+<div class="card">
+  <h3>Guest interaction</h3>
+  {% for s in rep.interaction.sessions %}
+  <div class="mono small">
+    session {{ s.session }} — <b>{{ s.outcome or 'open' }}</b>
+    {% if s.category %}category=<b>{{ s.category }}</b>{% endif %}
+    thr={{ s.threshold_dbfs }}dBFS amb={{ s.ambient_dbfs }}dBFS
+    {% if s.speech_ms %}speech={{ s.speech_ms }}ms peak={{ s.peak_dbfs }}dBFS{% endif %}
+    {% if s.armed_to_listening_ms is not none %}arm→listen={{ s.armed_to_listening_ms }}ms{% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if rep.speech.attempts %}
+<div class="card">
+  <h3>Recognition &amp; classification</h3>
+  {% if rep.speech.session %}
+  <div class="small dim">session {{ rep.speech.session.session }} —
+    mode {{ rep.speech.session.restore_mode }} → interaction → restored
+    {{ rep.speech.session.restored_mode or '—' }} ({{ rep.speech.session.reason or 'open' }})</div>
+  {% endif %}
+  <table class="tbl mt"><thead><tr>
+    <th>t</th><th>Result</th><th>Transcript</th><th>Category</th>
+    <th>Score/Conf</th><th>Reason</th></tr></thead><tbody>
+    {% for a in rep.speech.attempts %}
+    <tr><td class="mono">{{ '%.1f'|format((a.elapsed_ms or 0)/1000) }}s</td>
+        <td class="mono small">{{ a.result }}</td>
+        <td>"{{ a.text or '—' }}"{% if a.normalized and a.normalized != a.text %} → {{ a.normalized }}{% endif %}</td>
+        <td>{{ a.category or '—' }}{% if a.phrase %} <span class="dim">({{ a.phrase }})</span>{% endif %}</td>
+        <td class="mono">{{ a.score or '—' }}/{{ a.confidence or '—' }}</td>
+        <td class="dim">{{ a.reason or '' }}
+          {% if a.candidates %}[{{ a.candidates | map(attribute='category') | join(', ') }}]{% endif %}</td></tr>
+    {% endfor %}
+  </tbody></table>
+</div>
+{% endif %}
+
+{% if rep.media.events or rep.media.av %}
+<details class="card"><summary><b>Media lifecycle &amp; AV sync</b>
+  <span class="dim small">{{ rep.media.events|length }} events</span></summary>
+  {% if rep.media.av %}<pre class="mono small dim">av: {{ rep.media.av | tojson }}</pre>{% endif %}
+  <table class="tbl"><tbody>
+    {% for e in rep.media.events %}
+    <tr><td class="mono" style="width:90px">{{ '%.2f'|format((e.elapsed_ms or 0)/1000) }}s</td>
+        <td class="mono small">{{ e.type }}</td>
+        <td class="small dim">{{ e.asset or '' }} {{ e.status or '' }}</td></tr>
+    {% endfor %}
+  </tbody></table>
+</details>
+{% endif %}
+
+{% if rep.audio.events or rep.audio.snapshot %}
+<details class="card"><summary><b>Audio pipeline</b>
+  <span class="dim small">{{ rep.audio.events|length }} events</span></summary>
+  {% if rep.audio.snapshot %}<pre class="mono small dim">snapshot: {{ rep.audio.snapshot | tojson(indent=1) }}</pre>{% endif %}
+  <table class="tbl"><tbody>
+    {% for e in rep.audio.events %}
+    <tr><td class="mono" style="width:90px">{{ '%.2f'|format((e.elapsed_ms or 0)/1000) }}s</td>
+        <td class="mono small">{{ e.type }}</td>
+        <td class="small dim">inst={{ e.instance }} bus={{ e.bus }}</td></tr>
+    {% endfor %}
+  </tbody></table>
+</details>
+{% endif %}
+
+<details class="card"><summary><b>Effective configuration snapshot</b></summary>
+  {% if rep.configuration.overrides %}
+  <h4 class="small">Overrides (config source ≠ effective)</h4>
+  <table class="tbl"><thead><tr><th>Key</th><th>YAML</th><th>Persisted</th><th>Effective</th><th>Source</th></tr></thead>
+  <tbody>{% for o in rep.configuration.overrides %}
+    <tr><td class="mono small">{{ o.key }}</td><td class="mono small">{{ o.yaml }}</td>
+        <td class="mono small">{{ o.persisted }}</td>
+        <td class="mono small"><b>{{ o.effective }}</b></td><td>{{ o.source }}</td></tr>
+  {% endfor %}</tbody></table>
+  {% endif %}
+  <pre class="mono small dim" style="max-height:320px;overflow:auto">{{ rep.configuration.effective | tojson(indent=1) }}</pre>
+</details>
+
+<details class="card"><summary><b>Environment &amp; resources</b></summary>
+  {% if rep.resource_summary %}
+  <table class="tbl"><thead><tr><th>Metric</th><th>min</th><th>max</th><th>avg</th><th>n</th></tr></thead>
+  <tbody>{% for k, v in rep.resource_summary.items() %}
+    <tr><td class="mono">{{ k }}</td>
+      {% if v.supported is defined and not v.supported %}<td colspan="4" class="dim">not supported</td>
+      {% else %}<td>{{ v.min }}</td><td>{{ v.max }}</td><td>{{ v.avg }}</td><td>{{ v.n }}</td>{% endif %}</tr>
+  {% endfor %}</tbody></table>
+  {% endif %}
+  <pre class="mono small dim" style="max-height:360px;overflow:auto">{{ rep.environment | tojson(indent=1) }}</pre>
+</details>
+
+<details class="card"><summary><b>Final state reconciliation</b>
+  {% if rep.final_state.findings %}<span class="badge warn">{{ rep.final_state.findings|length }} finding(s)</span>{% endif %}</summary>
+  {% for f in rep.final_state.findings or [] %}<div><span class="badge warn">!</span> {{ f }}</div>{% endfor %}
+  <pre class="mono small dim" style="max-height:320px;overflow:auto">{{ rep.final_state | tojson(indent=1) }}</pre>
+</details>
+
+<details class="card"><summary><b>Experience definition snapshot</b>
+  <span class="dim small">{{ rep.assets|length }} asset(s)</span></summary>
+  {% if rep.assets %}
+  <table class="tbl"><thead><tr><th>Asset</th><th>File</th><th>Type</th><th>Duration</th><th>Available</th></tr></thead>
+  <tbody>{% for a in rep.assets %}
+    <tr><td class="mono small">{{ a.asset_id or '—' }}</td><td class="small">{{ a.filename }}</td>
+        <td>{{ a.type }}</td><td>{{ a.duration_s }}</td>
+        <td>{% if a.available is sameas true %}<span class="badge ok">yes</span>
+            {% elif a.available is sameas false %}<span class="badge err">missing</span>
+            {% else %}<span class="dim">—</span>{% endif %}</td></tr>
+  {% endfor %}</tbody></table>
+  {% endif %}
+  <pre class="mono small dim" style="max-height:300px;overflow:auto">{{ rep.definition | tojson(indent=1) }}</pre>
+</details>
+
+<details class="card"><summary><b>Chronological event journal</b>
+  <span class="dim small">{{ rep.events|length }} events — context rows marked ○</span></summary>
+  <table class="tbl"><thead><tr><th>Δt</th><th>Type</th><th>Src</th><th>Sev</th><th>Scope</th><th>Message</th></tr></thead>
+  <tbody>{% for e in rep.events %}
+    <tr class="{{ 'dim' if e.scope == 'context' }}">
+      <td class="mono">{{ '%.2f'|format((e.elapsed_ms or 0)/1000) }}s</td>
+      <td class="mono small">{{ e.type }}</td><td class="small">{{ e.source }}</td>
+      <td>{% if e.severity != 'info' %}<span class="badge {{ 'err' if e.severity in ('error','critical') else 'warn' }}">{{ e.severity }}</span>{% endif %}</td>
+      <td class="mono small">{{ 'exec' if e.scope == 'execution' else 'ctx' }}</td>
+      <td class="small">{{ e.message }}</td></tr>
+  {% endfor %}</tbody></table>
+</details>
+
+<div class="card">
+  <h3>Operator observations</h3>
+  {% for o in rep.observations %}
+  <div class="small" style="margin-bottom:6px">
+    <span class="badge {{ 'ok' if o.acceptance == 'passed' else ('err' if o.acceptance == 'failed' else 'warn') }}">{{ o.acceptance or 'note' }}</span>
+    {{ o.observed_behavior or '' }} {{ o.notes or '' }}
+    <span class="dim mono">{{ (o.at or '')[:19] }}</span></div>
+  {% else %}<div class="dim small">none recorded</div>{% endfor %}
+  <form id="obsForm" class="btn-row" style="gap:10px;margin-top:10px;align-items:end">
+    <div><label>Acceptance</label><select name="acceptance">
+      {% for s in acceptance_statuses %}<option>{{ s }}</option>{% endfor %}</select></div>
+    <div><label>Observed behavior</label><input name="observed_behavior" style="width:200px"></div>
+    <div><label>Expected category</label><input name="expected_category" style="width:120px"></div>
+    <div><label>Observed branch</label><input name="observed_branch" style="width:120px"></div>
+    <div><label>Recording ref</label><input name="recording_reference" style="width:140px" placeholder="IMG_1234.mp4"></div>
+    <div><label>Notes</label><input name="notes" style="width:220px"></div>
+    <button class="btn sm primary" type="submit">Attach</button>
+    <span id="obsMsg" class="dim small"></span>
+  </form>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if rep %}
+<script>
+document.getElementById('obsForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const fd = new FormData(ev.target);
+  const body = {}; fd.forEach((v, k) => { if (v) body[k] = v; });
+  const r = await fetch('/reports/api/{{ rep.execution.id | urlencode }}/observations?device_id={{ device.id if device }}',
+    {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  const j = await r.json();
+  document.getElementById('obsMsg').textContent =
+    r.ok ? 'attached — refresh to render' : (j.error || 'failed');
+  if (r.ok) setTimeout(() => location.reload(), 600);
+});
+</script>
+{% endif %}
+{% endblock %}

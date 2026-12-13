@@ -18,13 +18,17 @@ from runtime.experience_director import (
 
 
 class _SimEventSink:
-    """EventManager-shaped shim feeding SimulatedRuntime._log."""
+    """EventManager-shaped shim feeding SimulatedRuntime._log — which
+    also mirrors into the sim's real EventManager bus so the run-report
+    recorder sees seq/t_mono-stamped entries exactly like hardware."""
     def __init__(self, sim):
         self.sim = sim
 
     def log(self, etype, message, severity="info", source="director",
             device_id=None, correlation_id=None, data=None):
-        self.sim._log(etype, message, severity=severity, data=data)
+        self.sim._log(etype, message, severity=severity, data=data,
+                      source=source, device_id=device_id,
+                      correlation_id=correlation_id)
 
 
 class _SimMedia(SimulatedSubsystem):
@@ -45,7 +49,8 @@ class _SimMedia(SimulatedSubsystem):
         if t in ("media.play", "media.play_loop"):
             r = self.sim.play(asset_id=p.get("asset_id"),
                               path=p.get("path"),
-                              loop=t.endswith("loop") or p.get("loop"))
+                              loop=t.endswith("loop") or p.get("loop"),
+                              exec_id=(ctx or {}).get("_exec_id"))
             return r.get("ok", False), str(r.get("error") or "playing")
         if t == "media.play_category":
             r = self.sim.play_category(
@@ -229,6 +234,10 @@ class SimulatedRuntime:
         self.started_at = time.time()
         self.current_asset = None
         self._events = []
+        # unified event bus — every _log entry lands here (seq + t_mono
+        # stamped) so the ExecutionRecorder assembles rehearsal reports
+        # identical in shape to hardware records.
+        self._events_bus = EventManager(capacity=1000)
         self._assets = {}  # asset_id -> meta
         self._experiences = {}
         self._profiles = {}
@@ -300,6 +309,58 @@ class SimulatedRuntime:
         self.director = ExperienceDirector(
             self._sim_subs, _SimEventSink(self),
             device_id=getattr(device, "id", "sim-device"))
+        # Execution Run Reports — same recorder as the live runtime;
+        # records carry simulated:true + type 'rehearsal' so they can
+        # never be mistaken for hardware evidence.
+        from runtime.reporting import (ExecutionRecorder,
+                                       REPORTING_DEFAULTS)
+        self.report_recorder = ExecutionRecorder(
+            store=None,
+            config=dict(REPORTING_DEFAULTS, flush_interval_s=0.5),
+            events=self._events_bus,
+            providers={
+                "device_id":
+                    lambda: getattr(self.device, "id", "sim-device"),
+                "character_id": lambda: self.character_id,
+                "uptime": lambda: round(time.time() - self.started_at, 1),
+                "simulated": lambda: True,
+                "exec_kind": lambda: "rehearsal",
+                "config": lambda: {
+                    "effective": {"simulated": True,
+                                  "interaction": dict(
+                                      self.interaction._cfg),
+                                  "speech": dict(self.speech._cfg)},
+                    "sources": {"yaml": None, "env": [],
+                                "persisted": {}, "defaults": "sim"},
+                    "overrides": []},
+                "environment": lambda: {
+                    "host": {"platform": "simulated", "simulated": True},
+                    "components": {"media_backend": "simulated",
+                                   "audio_backend": "simulated",
+                                   "interaction_provider":
+                                       self.interaction.provider.name,
+                                   "speech_provider":
+                                       self.speech.provider.name},
+                    "simulated": True},
+                "final_state": self._sim_final_state,
+                "av": lambda: None,
+                "audio": lambda: self.audio.snapshot(),
+                "definition": lambda eid:
+                    (self.director._defs or {}).get(eid),
+                "assets": lambda dfn: [
+                    {"asset_id": a.get("asset_id"),
+                     "available": True,
+                     "filename": a.get("filename"),
+                     "name": a.get("name"),
+                     "type": a.get("media_type"),
+                     "duration_s": (a.get("duration_ms") or 0) / 1000.0,
+                     "resolution": None, "category": a.get("category")}
+                    for s in (dfn or {}).get("scenes", [])
+                    for c in s.get("cues", [])
+                    for a in [self._assets.get(
+                        (c.get("params") or {}).get("asset_id")) or {}]
+                    if a],
+            })
         # SHDE — real engine + real ESP32 provider over a simulated
         # client; collected lazily at read time (no background thread).
         from runtime.health.engine import HealthEngine
@@ -334,6 +395,78 @@ class SimulatedRuntime:
     def _sim_playback_active(self):
         return self._playback.get("status") in (
             "starting", "active", "paused") or bool(self.audio._instances)
+
+    def _sim_final_state(self):
+        """Final-state reconciliation for rehearsal reports — same shape
+        as runtime.reporting.final_state, honestly labeled simulated."""
+        fs = {"runtime_state": self.state,
+              "maintenance": self._maintenance,
+              "director": None, "media": dict(self._playback),
+              "audio": None, "interaction": None, "speech": None,
+              "esp32": {"zones": self._esp32_zones},
+              "simulated": True, "findings": []}
+        try:
+            fs["director"] = self.director.snapshot()
+        except Exception:
+            pass
+        try:
+            fs["audio"] = self.audio.snapshot()
+        except Exception:
+            pass
+        try:
+            fs["interaction"] = self.interaction.status()
+        except Exception:
+            pass
+        try:
+            fs["speech"] = self.speech.status()
+        except Exception:
+            pass
+        try:
+            if self.audio._instances:
+                fs["findings"].append(
+                    f"{len(self.audio._instances)} audio instance(s) "
+                    "still active")
+        except Exception:
+            pass
+        if (fs["interaction"] or {}).get("state") in (
+                "armed", "listening", "speech_active",
+                "end_of_speech_candidate"):
+            fs["findings"].append("interaction session still active")
+        if (fs["speech"] or {}).get("mode") == "interaction":
+            fs["findings"].append(
+                "speech recognition still in interaction mode — "
+                "global activation not restored")
+        if self._playback.get("status") in ("starting", "active",
+                                            "paused"):
+            fs["findings"].append(
+                f"media playback still active "
+                f"({self._playback['status']})")
+        return fs
+
+    # -- run reports --------------------------------------------------------
+
+    def reports(self, filters=None):
+        return ok({"reports": self.report_recorder.list(filters or {}),
+                   "simulated": True})
+
+    def report(self, exec_id):
+        rep = self.report_recorder.get(exec_id)
+        if rep is None:
+            return err("not_found", f"report {exec_id} not found")
+        return ok({"report": rep, "simulated": True})
+
+    def report_annotate(self, exec_id, obs):
+        rep = self.report_recorder.annotate(exec_id, obs or {})
+        if rep is None:
+            return err("not_found", f"report {exec_id} not found")
+        return ok({"report_id": exec_id,
+                   "observations": rep.get("observations"),
+                   "simulated": True})
+
+    def report_delete(self, exec_id):
+        return ok({"deleted": bool(
+            self.report_recorder.delete(exec_id)),
+            "simulated": True})
 
     # -- interaction (real engine, simulated provider) ------------------------
 
@@ -584,19 +717,28 @@ class SimulatedRuntime:
 
     # -- helpers -----------------------------------------------------------
 
-    def _log(self, event_type, message, severity="info", data=None):
+    def _log(self, event_type, message, severity="info", data=None,
+             source="simulated_runtime", device_id=None,
+             correlation_id=None):
         self._events.append({
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "severity": severity,
-            "source": "simulated_runtime",
-            "device_id": getattr(self.device, "id", None),
+            "source": source,
+            "device_id": device_id or getattr(self.device, "id", None),
             "event_type": event_type,
             "message": message,
-            "correlation_id": new_correlation_id(),
+            "correlation_id": correlation_id or new_correlation_id(),
             "data": data or {},
             "simulated": True,
         })
         self._events = self._events[-500:]
+        try:
+            self._events_bus.log(
+                event_type, message, severity=severity, source=source,
+                device_id=device_id or getattr(self.device, "id", None),
+                correlation_id=correlation_id, data=data)
+        except Exception:
+            pass
 
     def _transition(self, target):
         if target not in C.RUNTIME_STATES:
@@ -695,7 +837,7 @@ class SimulatedRuntime:
                    "meta": dict(self._assets[asset_id])})
 
     def play(self, asset_id=None, path=None, loop=False, media_type=None,
-             category=None):
+             category=None, exec_id=None):
         if self.state in (C.STATE_DORMANT,):
             self._transition(C.STATE_AWAKENING)
         self.current_asset = asset_id or path
@@ -713,7 +855,8 @@ class SimulatedRuntime:
             "last_error": None,
         })
         self._log("playback_started", f"simulated playback of {self.current_asset}",
-                  data={"loop": loop})
+                  data={"loop": loop, "exec_id": exec_id,
+                        "internal": bool(exec_id)})
         return ok({"playing": self.current_asset, "state": self.state,
                    "playback": dict(self._playback)})
 

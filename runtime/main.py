@@ -43,6 +43,7 @@ log = logging.getLogger("runtime")
 class RuntimeContext:
     def __init__(self, config):
         self.config = config
+        self._boot_mono = time.monotonic()
         self.events = EventManager(config.log_file)
         # Operational resilience (v0.9): lifecycle journal first — it
         # records this boot against the previous run's termination, then
@@ -296,6 +297,56 @@ class RuntimeContext:
             self.readiness.record("health_engine", status="skipped",
                                   critical=False, detail="disabled")
 
+        # Execution Run Reports (v0.10 observability) — an EventManager
+        # listener assembles one canonical record per execution; the
+        # recorder's writer thread owns ALL I/O so producer callbacks
+        # (media drain, audio pump, mic capture) never touch disk.
+        from .reporting import (ExecutionRecorder, ReportStore,
+                                REPORTING_DEFAULTS, config_snapshot,
+                                environment_snapshot, final_state,
+                                asset_manifest)
+        rcfg = dict(REPORTING_DEFAULTS,
+                    **(dict(getattr(config, "reporting", {}) or {})))
+        self._env_cache = {}
+        store = None
+        try:
+            store = ReportStore(
+                config.media_dir,
+                max_reports=rcfg["retention_reports"],
+                max_bytes=int(rcfg["max_storage_mb"]) * 1024 * 1024)
+            recovered = store.recover()
+            if recovered:
+                self.events.log(
+                    "reports_recovered",
+                    f"{len(recovered)} interrupted report(s) recovered",
+                    severity="warning", device_id=config.device_id,
+                    data={"exec_ids": recovered})
+        except Exception as e:
+            log.warning("report store unavailable — in-memory only: %s",
+                        e)
+        self.reports = ExecutionRecorder(
+            store=store, config=rcfg, events=self.events,
+            providers={
+                "device_id": lambda: config.device_id,
+                "character_id":
+                    lambda: getattr(self, "active_character", None),
+                "uptime": lambda: round(
+                    time.monotonic() - self._boot_mono, 1),
+                "simulated": lambda: bool(
+                    getattr(self.media.backend, "simulated", False)
+                    and getattr(self.audio.backend, "simulated", False)),
+                "config": lambda: config_snapshot(self),
+                "environment":
+                    lambda: environment_snapshot(self, self._env_cache),
+                "final_state": lambda: final_state(self),
+                "av": lambda: (lambda av: av.snapshot() if av else None)(
+                    getattr(self.media, "_av", None)),
+                "audio": lambda: self.audio.snapshot(),
+                "definition": lambda eid:
+                    (self.director._defs or {}).get(eid),
+                "assets": lambda dfn: asset_manifest(self, dfn),
+            })
+
         self.active_character = None
         self.experiences = {}
         self._exp_file = Path(config.media_dir) / ".experiences.json"
@@ -491,6 +542,11 @@ class RuntimeContext:
                             device_id=self.config.device_id,
                             data={"backend": snapshot.get("backend"),
                                   "status": snapshot.get("status"),
+                                  "asset_name": snapshot.get("asset_name"),
+                                  "asset_id": snapshot.get("asset_id"),
+                                  "player": snapshot.get("player"),
+                                  "session": snapshot.get("session"),
+                                  "gen": snapshot.get("gen"),
                                   "error": snapshot.get("last_error")})
             # media events feed active cue completions — queued: the
             # media drain thread must never wait on director._lock
@@ -536,8 +592,11 @@ class RuntimeContext:
         from .experience_director import DirectorError
         ctx = context or {}
         try:
-            res = self.director.start(experience_id,
-                                      scene_id=ctx.get("scene_id"))
+            res = self.director.start(
+                experience_id, scene_id=ctx.get("scene_id"),
+                trigger={"kind": "voice_activation",
+                         "source": ctx.get("rule_id") or
+                                   ctx.get("rule")})
             return {"outcome": "activated", **(res or {})}
         except DirectorError as e:
             return {"outcome": "rejected", "reason": e.code,
@@ -604,6 +663,10 @@ class RuntimeContext:
                              lambda: None)()),
             ("interaction", 2.0,
              lambda: self.interaction.shutdown()),
+            # LAST — closes + persists any open execution records after
+            # every other subsystem's terminal events have been logged.
+            ("reports", 1.5,
+             lambda: self.reports.shutdown()),
         ]
         for name, cap, fn in steps:
             rem = min(cap, deadline - time.monotonic())
@@ -669,7 +732,8 @@ class RuntimeContext:
         self.sm.context["current_asset"] = asset_id or label or path
         self.events.log("playback_started", f"playing {label or path}",
                         device_id=self.config.device_id, correlation_id=corr,
-                        data={"loop": loop, "backend": self.media.backend.name})
+                        data={"loop": loop, "internal": bool(internal),
+                              "backend": self.media.backend.name})
 
     def play_category(self, category, character_id=None, asset_id=None,
                       loop=False, selection=None, corr=None, internal=False):
@@ -698,7 +762,8 @@ class RuntimeContext:
                             correlation_id=corr,
                             data={"category": category,
                                   "asset_id": result["asset_id"],
-                                  "loop": result["loop"]})
+                                  "loop": result["loop"],
+                                  "internal": bool(internal)})
         return result
 
     def update_asset_meta(self, asset_id, meta, corr=None):

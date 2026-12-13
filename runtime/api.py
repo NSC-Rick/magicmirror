@@ -9,7 +9,7 @@ The API exposes device control only — never OS shell access.
 
 import time
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
 from shared import constants as C
 from shared.schemas import ok, err, require_fields, new_correlation_id
@@ -450,7 +450,9 @@ def create_api(runtime):
         try:
             res = runtime.director.start(
                 p.get("experience_id"), scene_id=p.get("scene_id"),
-                auto=bool(p.get("auto")))
+                auto=bool(p.get("auto")),
+                trigger={"kind": "auto" if p.get("auto") else "api",
+                         "source": "experiences/start"})
         except DirectorError as e:
             return fail(e.code, str(e),
                         409 if e.code == "busy" else 400)
@@ -1085,5 +1087,79 @@ def create_api(runtime):
                                         "connected": None,
                                         "state": "disabled"}})
         return respond({"network": runtime.network.summary()})
+
+    # -- execution Run Reports (v0.10 observability) -----------------------------
+
+    @bp.route("/reports", methods=["GET"])
+    def reports_list():
+        """Run history — filterable summaries + in-progress records."""
+        rec = getattr(runtime, "reports", None)
+        if rec is None:
+            return respond({"reports": []})
+        f = {k: request.args.get(k) for k in
+             ("type", "outcome", "experience_id", "device_id",
+              "since", "limit") if request.args.get(k)}
+        return respond({"reports": rec.list(f)})
+
+    @bp.route("/reports/active", methods=["GET"])
+    def reports_active():
+        rec = getattr(runtime, "reports", None)
+        return respond({"active": rec.active() if rec else [],
+                        "status": rec.status() if rec else None})
+
+    @bp.route("/reports/<exec_id>", methods=["GET"])
+    def reports_get(exec_id):
+        rec = getattr(runtime, "reports", None)
+        rep = rec.get(exec_id) if rec else None
+        if rep is None:
+            return fail("not_found", f"report {exec_id} not found", 404)
+        return respond({"report": rep})
+
+    @bp.route("/reports/<exec_id>/events.csv", methods=["GET"])
+    def reports_csv(exec_id):
+        rec = getattr(runtime, "reports", None)
+        rep = rec.get(exec_id) if rec else None
+        if rep is None:
+            return fail("not_found", f"report {exec_id} not found", 404)
+        from shared.execution_report import events_csv
+        body = events_csv(rep)
+        ex = rep.get("execution") or {}
+        return Response(body, mimetype="text/csv", headers={
+            "Content-Disposition":
+                f"attachment; filename={ex.get('run_id') or exec_id}"
+                f"-events.csv"})
+
+    @bp.route("/reports/<exec_id>/report.pdf", methods=["GET"])
+    def reports_pdf(exec_id):
+        rec = getattr(runtime, "reports", None)
+        rep = rec.get(exec_id) if rec else None
+        if rep is None:
+            return fail("not_found", f"report {exec_id} not found", 404)
+        from shared.report_pdf import report_pdf_bytes, pdf_filename
+        return Response(report_pdf_bytes(rep), mimetype="application/pdf",
+                        headers={"Content-Disposition":
+                                 f"attachment; filename="
+                                 f"{pdf_filename(rep)}"})
+
+    @bp.route("/reports/<exec_id>/observations", methods=["POST"])
+    def reports_annotate(exec_id):
+        """Operator observations — attached INSIDE the record so every
+        export carries them."""
+        rec = getattr(runtime, "reports", None)
+        if rec is None:
+            return fail("unavailable", "reporting disabled", 503)
+        p = request.get_json(force=True, silent=True) or {}
+        rep = rec.annotate(exec_id, p)
+        if rep is None:
+            return fail("not_found", f"report {exec_id} not found", 404)
+        return respond({"report_id": exec_id,
+                        "observations": rep.get("observations")})
+
+    @bp.route("/reports/<exec_id>", methods=["DELETE"])
+    def reports_delete(exec_id):
+        rec = getattr(runtime, "reports", None)
+        ok = rec.delete(exec_id) if rec else False
+        return respond({"deleted": bool(ok)},
+                       200 if ok else 404)
 
     return bp

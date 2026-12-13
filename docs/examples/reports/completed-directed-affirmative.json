@@ -1,0 +1,909 @@
+{
+  "schema_version": "1.0",
+  "execution": {
+    "id": "fx-affirm",
+    "run_id": "R0002",
+    "type": "directed_experience",
+    "simulated": false,
+    "trigger": {
+      "kind": "api",
+      "source": "test"
+    },
+    "experience": {
+      "id": "onp-002",
+      "name": "T",
+      "version": 1
+    },
+    "definition_hash": "sha256:x",
+    "character_id": "santa",
+    "device_id": "test-mirror",
+    "outcome": "completed",
+    "termination_reason": "test",
+    "started_at": "2026-12-13T17:17:53.138344+00:00",
+    "ended_at": "2026-12-13T17:17:53.206048+00:00",
+    "elapsed_ms": 68,
+    "runtime_uptime_s": 42.0
+  },
+  "provenance": {
+    "runtime": {
+      "name": "Magic Mirror Runtime",
+      "version": "0.9.0",
+      "git_commit": "ba75b688e515f7c8cdb13d41c2749464d3b9e972",
+      "git_dirty": true,
+      "python": "3.13.1"
+    },
+    "studio": {
+      "name": null,
+      "version": null,
+      "git_commit": null
+    },
+    "generated_at": "2026-12-13T17:17:53.209527+00:00"
+  },
+  "status": "completed",
+  "configuration": {
+    "effective": {},
+    "sources": {},
+    "overrides": []
+  },
+  "environment": {
+    "host": {
+      "platform": "test"
+    }
+  },
+  "definition": null,
+  "assets": [],
+  "timeline": {
+    "scenes": [
+      {
+        "scene_id": "s1",
+        "name": null,
+        "stage": "engagement",
+        "entered_elapsed_ms": 68,
+        "expected_duration_s": null,
+        "reason": null,
+        "gen": null,
+        "exited_elapsed_ms": 68,
+        "actual_duration_s": 3.0,
+        "outcome": "completed",
+        "destination": null
+      }
+    ],
+    "cues": [
+      {
+        "cue_id": "c1",
+        "type": "media.play",
+        "subsystem": null,
+        "correlation": "corr:c1",
+        "attempts": 1,
+        "status": "completed",
+        "trigger": null,
+        "resource": null,
+        "eligible_at_ms": null,
+        "dispatched_at_ms": 68,
+        "dispatch_lag_ms": null,
+        "ack": true,
+        "ack_info": null,
+        "started_observed_ms": null,
+        "completed_at_ms": 68,
+        "completion_policy": null,
+        "reason": null,
+        "ack_at_ms": 68,
+        "exec_ms": null
+      }
+    ]
+  },
+  "decisions": [],
+  "media": {
+    "events": [],
+    "av": {
+      "comp_ms": 250
+    }
+  },
+  "audio": {
+    "events": [],
+    "snapshot": {
+      "instances": []
+    }
+  },
+  "interaction": {
+    "sessions": [
+      {
+        "session": 1,
+        "armed_ms": 68,
+        "params": {},
+        "threshold_dbfs": -40.0,
+        "ambient_dbfs": -57.0,
+        "exec_id": "fx-affirm",
+        "events": [
+          {
+            "elapsed_ms": 68,
+            "type": "interaction.listening",
+            "data": {
+              "exec_id": "fx-affirm",
+              "session": 1,
+              "armed_to_listening_ms": 62
+            }
+          },
+          {
+            "elapsed_ms": 68,
+            "type": "interaction.speech_started",
+            "data": {
+              "exec_id": "fx-affirm",
+              "session": 1,
+              "peak_dbfs": -21.0
+            }
+          },
+          {
+            "elapsed_ms": 68,
+            "type": "interaction.classified",
+            "data": {
+              "exec_id": "fx-affirm",
+              "session": 1,
+              "category": "affirmative",
+              "transcript": "yes",
+              "confidence": 0.9
+            }
+          }
+        ],
+        "outcome": "classified",
+        "category": "affirmative",
+        "listening_ms": 68,
+        "armed_to_listening_ms": 62,
+        "speech_started_ms": 68,
+        "ended_ms": 68,
+        "detail": {
+          "exec_id": "fx-affirm",
+          "session": 1,
+          "category": "affirmative",
+          "transcript": "yes",
+          "confidence": 0.9
+        }
+      }
+    ]
+  },
+  "speech": {
+    "attempts": [
+      {
+        "elapsed_ms": 68,
+        "result": "matched",
+        "text": "yes",
+        "normalized": "yes",
+        "confidence": 0.9,
+        "category": "affirmative",
+        "phrase": null,
+        "score": 0.93,
+        "reason": null,
+        "candidates": null,
+        "latency_ms": null,
+        "session": 1
+      }
+    ],
+    "session": null
+  },
+  "events": [
+    {
+      "seq": 0,
+      "ts": "2026-12-13T17:17:53.138287+00:00",
+      "elapsed_ms": 0,
+      "source": "runtime",
+      "type": "runtime_startup",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": null,
+      "scene_id": null,
+      "correlation_id": "ae2efd4eab09",
+      "message": "boot context",
+      "data": {}
+    },
+    {
+      "seq": 1,
+      "ts": "2026-12-13T17:17:53.138344+00:00",
+      "elapsed_ms": 0,
+      "source": "director",
+      "type": "experience_started",
+      "severity": "info",
+      "scope": "execution",
+      "exec_id": "fx-affirm",
+      "scene_id": null,
+      "correlation_id": "cf408328bcd2",
+      "message": "started",
+      "data": {
+        "exec_id": "fx-affirm",
+        "exp_id": "onp-002",
+        "exp_name": "T",
+        "version": 1,
+        "definition_hash": "sha256:x",
+        "trigger": {
+          "kind": "api",
+          "source": "test"
+        }
+      }
+    },
+    {
+      "seq": 2,
+      "ts": "2026-12-13T17:17:53.205845+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "scene_entered",
+      "severity": "info",
+      "scope": "execution",
+      "exec_id": "fx-affirm",
+      "scene_id": "s1",
+      "correlation_id": "76ad568854ce",
+      "message": "s1",
+      "data": {
+        "exec_id": "fx-affirm",
+        "scene_id": "s1",
+        "stage": "engagement"
+      }
+    },
+    {
+      "seq": 3,
+      "ts": "2026-12-13T17:17:53.205892+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "cue_started",
+      "severity": "info",
+      "scope": "execution",
+      "exec_id": "fx-affirm",
+      "scene_id": "s1",
+      "correlation_id": "corr:c1",
+      "message": "cue c1",
+      "data": {
+        "exec_id": "fx-affirm",
+        "scene_id": "s1",
+        "cue_id": "c1",
+        "cue": "media.play",
+        "attempt": 1
+      }
+    },
+    {
+      "seq": 4,
+      "ts": "2026-12-13T17:17:53.205912+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "cue_dispatched",
+      "severity": "info",
+      "scope": "execution",
+      "exec_id": "fx-affirm",
+      "scene_id": null,
+      "correlation_id": "corr:c1",
+      "message": "ack",
+      "data": {
+        "exec_id": "fx-affirm",
+        "cue_id": "c1",
+        "ack": true
+      }
+    },
+    {
+      "seq": 5,
+      "ts": "2026-12-13T17:17:53.205925+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "cue_completed",
+      "severity": "info",
+      "scope": "execution",
+      "exec_id": "fx-affirm",
+      "scene_id": null,
+      "correlation_id": "corr:c1",
+      "message": "done",
+      "data": {
+        "exec_id": "fx-affirm",
+        "cue_id": "c1",
+        "status": "completed"
+      }
+    },
+    {
+      "seq": 6,
+      "ts": "2026-12-13T17:17:53.205937+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "scene_completed",
+      "severity": "info",
+      "scope": "execution",
+      "exec_id": "fx-affirm",
+      "scene_id": "s1",
+      "correlation_id": "77d287fc93a7",
+      "message": "s1 done",
+      "data": {
+        "exec_id": "fx-affirm",
+        "scene_id": "s1",
+        "duration_s": 3.0,
+        "outcome": "completed"
+      }
+    },
+    {
+      "seq": 7,
+      "ts": "2026-12-13T17:17:53.205956+00:00",
+      "elapsed_ms": 68,
+      "source": "interaction",
+      "type": "interaction.armed",
+      "severity": "info",
+      "scope": "execution",
+      "exec_id": "fx-affirm",
+      "scene_id": null,
+      "correlation_id": "3b596988f918",
+      "message": "armed",
+      "data": {
+        "exec_id": "fx-affirm",
+        "session": 1,
+        "threshold_dbfs": -40.0,
+        "ambient_dbfs": -57.0,
+        "margin_db": 6.0
+      }
+    },
+    {
+      "seq": 8,
+      "ts": "2026-12-13T17:17:53.205975+00:00",
+      "elapsed_ms": 68,
+      "source": "interaction",
+      "type": "interaction.listening",
+      "severity": "info",
+      "scope": "execution",
+      "exec_id": "fx-affirm",
+      "scene_id": null,
+      "correlation_id": "65eae1d263dc",
+      "message": "listening",
+      "data": {
+        "exec_id": "fx-affirm",
+        "session": 1,
+        "armed_to_listening_ms": 62
+      }
+    },
+    {
+      "seq": 9,
+      "ts": "2026-12-13T17:17:53.205997+00:00",
+      "elapsed_ms": 68,
+      "source": "interaction",
+      "type": "interaction.speech_started",
+      "severity": "info",
+      "scope": "execution",
+      "exec_id": "fx-affirm",
+      "scene_id": null,
+      "correlation_id": "9df95aa977a2",
+      "message": "speech",
+      "data": {
+        "exec_id": "fx-affirm",
+        "session": 1,
+        "peak_dbfs": -21.0
+      }
+    },
+    {
+      "seq": 10,
+      "ts": "2026-12-13T17:17:53.206014+00:00",
+      "elapsed_ms": 68,
+      "source": "speech",
+      "type": "speech.interaction.matched",
+      "severity": "info",
+      "scope": "execution",
+      "exec_id": "fx-affirm",
+      "scene_id": null,
+      "correlation_id": "380c9e13d6e1",
+      "message": "yes",
+      "data": {
+        "exec_id": "fx-affirm",
+        "session": 1,
+        "text": "yes",
+        "normalized": "yes",
+        "category": "affirmative",
+        "score": 0.93,
+        "confidence": 0.9
+      }
+    },
+    {
+      "seq": 11,
+      "ts": "2026-12-13T17:17:53.206033+00:00",
+      "elapsed_ms": 68,
+      "source": "interaction",
+      "type": "interaction.classified",
+      "severity": "info",
+      "scope": "execution",
+      "exec_id": "fx-affirm",
+      "scene_id": null,
+      "correlation_id": "70193f2e0f5f",
+      "message": "classified",
+      "data": {
+        "exec_id": "fx-affirm",
+        "session": 1,
+        "category": "affirmative",
+        "transcript": "yes",
+        "confidence": 0.9
+      }
+    },
+    {
+      "seq": 12,
+      "ts": "2026-12-13T17:17:53.206048+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "experience_completed",
+      "severity": "info",
+      "scope": "execution",
+      "exec_id": "fx-affirm",
+      "scene_id": null,
+      "correlation_id": "323b94c4135b",
+      "message": "completed",
+      "data": {
+        "exec_id": "fx-affirm",
+        "outcome": "completed",
+        "reason": "test"
+      }
+    },
+    {
+      "seq": 13,
+      "ts": "2026-12-13T17:17:53.206069+00:00",
+      "elapsed_ms": 68,
+      "source": "runtime",
+      "type": "runtime_startup",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": null,
+      "scene_id": null,
+      "correlation_id": "ea1456c34f90",
+      "message": "boot context",
+      "data": {}
+    },
+    {
+      "seq": 14,
+      "ts": "2026-12-13T17:17:53.206080+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "experience_started",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-unrec",
+      "scene_id": null,
+      "correlation_id": "7cd6ec7ab517",
+      "message": "started",
+      "data": {
+        "exec_id": "fx-unrec",
+        "exp_id": "onp-002",
+        "exp_name": "T",
+        "version": 1,
+        "definition_hash": "sha256:x",
+        "trigger": {
+          "kind": "api",
+          "source": "test"
+        }
+      }
+    },
+    {
+      "seq": 15,
+      "ts": "2026-12-13T17:17:53.206137+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "scene_entered",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-unrec",
+      "scene_id": "s1",
+      "correlation_id": "f102d1d447c2",
+      "message": "s1",
+      "data": {
+        "exec_id": "fx-unrec",
+        "scene_id": "s1",
+        "stage": "engagement"
+      }
+    },
+    {
+      "seq": 16,
+      "ts": "2026-12-13T17:17:53.206154+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "cue_started",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-unrec",
+      "scene_id": "s1",
+      "correlation_id": "corr:c1",
+      "message": "cue c1",
+      "data": {
+        "exec_id": "fx-unrec",
+        "scene_id": "s1",
+        "cue_id": "c1",
+        "cue": "media.play",
+        "attempt": 1
+      }
+    },
+    {
+      "seq": 17,
+      "ts": "2026-12-13T17:17:53.206167+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "cue_dispatched",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-unrec",
+      "scene_id": null,
+      "correlation_id": "corr:c1",
+      "message": "ack",
+      "data": {
+        "exec_id": "fx-unrec",
+        "cue_id": "c1",
+        "ack": true
+      }
+    },
+    {
+      "seq": 18,
+      "ts": "2026-12-13T17:17:53.206176+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "cue_completed",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-unrec",
+      "scene_id": null,
+      "correlation_id": "corr:c1",
+      "message": "done",
+      "data": {
+        "exec_id": "fx-unrec",
+        "cue_id": "c1",
+        "status": "completed"
+      }
+    },
+    {
+      "seq": 19,
+      "ts": "2026-12-13T17:17:53.206186+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "scene_completed",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-unrec",
+      "scene_id": "s1",
+      "correlation_id": "999a3d0a9e1b",
+      "message": "s1 done",
+      "data": {
+        "exec_id": "fx-unrec",
+        "scene_id": "s1",
+        "duration_s": 3.0,
+        "outcome": "completed"
+      }
+    },
+    {
+      "seq": 20,
+      "ts": "2026-12-13T17:17:53.206201+00:00",
+      "elapsed_ms": 68,
+      "source": "interaction",
+      "type": "interaction.armed",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-unrec",
+      "scene_id": null,
+      "correlation_id": "f652af9b485d",
+      "message": "armed",
+      "data": {
+        "exec_id": "fx-unrec",
+        "session": 2,
+        "threshold_dbfs": -40.0
+      }
+    },
+    {
+      "seq": 21,
+      "ts": "2026-12-13T17:17:53.206214+00:00",
+      "elapsed_ms": 68,
+      "source": "interaction",
+      "type": "interaction.speech_started",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-unrec",
+      "scene_id": null,
+      "correlation_id": "1cc4def71d11",
+      "message": "speech",
+      "data": {
+        "exec_id": "fx-unrec",
+        "session": 2,
+        "peak_dbfs": -25.0
+      }
+    },
+    {
+      "seq": 22,
+      "ts": "2026-12-13T17:17:53.206227+00:00",
+      "elapsed_ms": 68,
+      "source": "speech",
+      "type": "speech.interaction.unmatched",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-unrec",
+      "scene_id": null,
+      "correlation_id": "51498a450e55",
+      "message": "blargh",
+      "data": {
+        "exec_id": "fx-unrec",
+        "session": 2,
+        "text": "blargh",
+        "normalized": "blargh",
+        "reason": "unmatched_vocabulary",
+        "candidates": []
+      }
+    },
+    {
+      "seq": 23,
+      "ts": "2026-12-13T17:17:53.206240+00:00",
+      "elapsed_ms": 68,
+      "source": "interaction",
+      "type": "interaction.unrecognized",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-unrec",
+      "scene_id": null,
+      "correlation_id": "383de1b5890e",
+      "message": "unrec",
+      "data": {
+        "exec_id": "fx-unrec",
+        "session": 2,
+        "transcript": "blargh"
+      }
+    },
+    {
+      "seq": 24,
+      "ts": "2026-12-13T17:17:53.206255+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "experience_completed",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-unrec",
+      "scene_id": null,
+      "correlation_id": "c138f3fe74aa",
+      "message": "completed",
+      "data": {
+        "exec_id": "fx-unrec",
+        "outcome": "completed",
+        "reason": "test"
+      }
+    },
+    {
+      "seq": 25,
+      "ts": "2026-12-13T17:17:53.206272+00:00",
+      "elapsed_ms": 68,
+      "source": "runtime",
+      "type": "runtime_startup",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": null,
+      "scene_id": null,
+      "correlation_id": "8fd6e0dddbcb",
+      "message": "boot context",
+      "data": {}
+    },
+    {
+      "seq": 26,
+      "ts": "2026-12-13T17:17:53.206282+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "experience_started",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-fault",
+      "scene_id": null,
+      "correlation_id": "fac8ac1ded9c",
+      "message": "started",
+      "data": {
+        "exec_id": "fx-fault",
+        "exp_id": "exp1",
+        "exp_name": "T",
+        "version": 1,
+        "definition_hash": "sha256:x",
+        "trigger": {
+          "kind": "api",
+          "source": "test"
+        }
+      }
+    },
+    {
+      "seq": 27,
+      "ts": "2026-12-13T17:17:53.206344+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "scene_entered",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-fault",
+      "scene_id": "s1",
+      "correlation_id": "7acad07b7f7d",
+      "message": "s1",
+      "data": {
+        "exec_id": "fx-fault",
+        "scene_id": "s1",
+        "stage": "engagement"
+      }
+    },
+    {
+      "seq": 28,
+      "ts": "2026-12-13T17:17:53.206373+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "cue_started",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-fault",
+      "scene_id": "s1",
+      "correlation_id": "corr:c1",
+      "message": "cue c1",
+      "data": {
+        "exec_id": "fx-fault",
+        "scene_id": "s1",
+        "cue_id": "c1",
+        "cue": "media.play",
+        "attempt": 1
+      }
+    },
+    {
+      "seq": 29,
+      "ts": "2026-12-13T17:17:53.206383+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "cue_dispatched",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-fault",
+      "scene_id": null,
+      "correlation_id": "corr:c1",
+      "message": "ack",
+      "data": {
+        "exec_id": "fx-fault",
+        "cue_id": "c1",
+        "ack": true
+      }
+    },
+    {
+      "seq": 30,
+      "ts": "2026-12-13T17:17:53.206391+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "cue_completed",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-fault",
+      "scene_id": null,
+      "correlation_id": "corr:c1",
+      "message": "done",
+      "data": {
+        "exec_id": "fx-fault",
+        "cue_id": "c1",
+        "status": "completed"
+      }
+    },
+    {
+      "seq": 31,
+      "ts": "2026-12-13T17:17:53.206399+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "scene_completed",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-fault",
+      "scene_id": "s1",
+      "correlation_id": "0e54184d5a98",
+      "message": "s1 done",
+      "data": {
+        "exec_id": "fx-fault",
+        "scene_id": "s1",
+        "duration_s": 3.0,
+        "outcome": "completed"
+      }
+    },
+    {
+      "seq": 32,
+      "ts": "2026-12-13T17:17:53.206411+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "experience_faulted",
+      "severity": "warning",
+      "scope": "context",
+      "exec_id": "fx-fault",
+      "scene_id": null,
+      "correlation_id": "b123cb72bf4d",
+      "message": "faulted",
+      "data": {
+        "exec_id": "fx-fault",
+        "outcome": "faulted",
+        "reason": "test"
+      }
+    },
+    {
+      "seq": 33,
+      "ts": "2026-12-13T17:17:53.206427+00:00",
+      "elapsed_ms": 68,
+      "source": "media",
+      "type": "playback_started",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": null,
+      "scene_id": null,
+      "correlation_id": "5230ce25d189",
+      "message": "clip",
+      "data": {
+        "loop": false,
+        "internal": false
+      }
+    },
+    {
+      "seq": 34,
+      "ts": "2026-12-13T17:17:53.206503+00:00",
+      "elapsed_ms": 68,
+      "source": "media",
+      "type": "media.first_frame",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": null,
+      "scene_id": null,
+      "correlation_id": "97e08307f082",
+      "message": "mapped",
+      "data": {
+        "asset_name": "clip.mp4"
+      }
+    },
+    {
+      "seq": 35,
+      "ts": "2026-12-13T17:17:53.206522+00:00",
+      "elapsed_ms": 68,
+      "source": "media",
+      "type": "playback_completed",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": null,
+      "scene_id": null,
+      "correlation_id": "d7f770ad0618",
+      "message": "ended",
+      "data": {
+        "status": "ended"
+      }
+    },
+    {
+      "seq": 36,
+      "ts": "2026-12-13T17:17:53.206541+00:00",
+      "elapsed_ms": 68,
+      "source": "director",
+      "type": "experience_started",
+      "severity": "info",
+      "scope": "context",
+      "exec_id": "fx-interrupt",
+      "scene_id": null,
+      "correlation_id": "4c961c87c9b6",
+      "message": "started",
+      "data": {
+        "exec_id": "fx-interrupt",
+        "exp_id": "onp-002",
+        "trigger": {
+          "kind": "presence",
+          "source": "pir"
+        }
+      }
+    }
+  ],
+  "resource_samples": [],
+  "resource_summary": {
+    "cpu_percent": {
+      "supported": false
+    },
+    "memory_percent": {
+      "supported": false
+    },
+    "cpu_temp_c": {
+      "supported": false
+    }
+  },
+  "warnings": [],
+  "final_state": {
+    "runtime_state": "DORMANT",
+    "findings": []
+  },
+  "observations": [],
+  "recording": {
+    "reference": null,
+    "notes": null
+  },
+  "privacy": {
+    "transcript_mode": "full",
+    "raw_audio": false
+  },
+  "telemetry": {
+    "events_total": 37,
+    "events_dropped": 0,
+    "journal_cap": 5000,
+    "context_truncated": false,
+    "persistence_errors": 0,
+    "samples": 0
+  }
+}

@@ -1,0 +1,152 @@
+# Execution Observability & Diagnostics — v0.10.0
+
+Design reference for the Run Report execution record: what is captured,
+where the evidence comes from, what cannot be measured, and the rules the
+instrumentation obeys.
+
+Companion documents:
+
+- `docs/run-report-guide.md` — operator guide + external video correlation.
+- `docs/schema/run-report.schema.json` — normative JSON Schema (v1.0).
+- `docs/capabilities/v0.10-observability.yaml` — capability contract.
+
+## 1. Architecture
+
+```text
+producer threads ──► EventManager.log() ──► ring buffer + file log
+        │                    │
+        │                    └─► listeners[] (post-lock, non-blocking)
+        │                           │
+        │                           ▼
+        │                  ExecutionRecorder (runtime/reporting.py)
+        │                    ├─ open executions (correlation matchers)
+        │                    ├─ per-exec event journal (bounded)
+        │                    ├─ incremental scene/cue/decision/
+        │                    │    media/audio/interaction/speech state
+        │                    ├─ resource sampler (coarse cadence)
+        │                    └─ writer thread → ReportStore
+        │                           │
+        │                           ▼
+        │                <media_dir>/reports/
+        │                     <exec>.open.json   (in-progress, atomic)
+        │                     <exec>.json        (finalized)
+        │                     index.json         (bounded summary list)
+        │
+        └─► enrichment edits (additive payloads only):
+             director   — trigger, scene/cue timing, transition evals
+             media      — all applied lifecycle events → event log
+             av_link    — attach/arm/hold/transition/release events
+             interaction— thresholds, levels, window timings
+             speech     — session grammar, classification candidates
+```
+
+Everything below derives from **one authoritative JSON record** per
+execution. Studio views, the printable report, the PDF and the CSV are
+renderings of that record — no parallel evidence pipeline exists.
+
+## 2. Evidence coverage matrix
+
+| Requirement (spec §) | Evidence source | Status |
+|---|---|---|
+| Execution identity & provenance (§5) | Director `experience_started` + RuntimeContext build info (version, git commit/dirty probed once at boot) | implemented |
+| Effective config snapshot (§6) | `config.to_safe_dict()` + `config._yaml_raw` + persisted `.audio/.interaction/.speech/.display.json`; override diff computed at exec start | implemented |
+| Hardware/ops environment (§7) | `diagnostics.collect()`, `probe_display()` (cached ≤120 s), `hw_ids` ALSA lists, `/sys/bus/usb` enumeration, health snapshot, readiness, network monitor | implemented |
+| Bounded resource samples (§7) | recorder sampler thread — psutil/thermal only, cadence `sample_interval_s` (default 5 s) | implemented |
+| Experience definition snapshot (§8) | deployed definition embedded verbatim + `definition_hash` (sha256 canonical) + asset manifest resolved via `runtime.assets` | implemented |
+| Director decision trace (§9) | enriched `scene_entered/completed/transition` payloads + `transition_evaluated` events (candidates, condition results, selected/rejected, ctx values) + `event_rejected` (stale/dup) | implemented |
+| Cue execution diagnostics (§10) | `cue_started/cue_completed/cue_failed` carry eligible/dispatch/ack/complete monotonic stamps, completion policy, attempts, resource | implemented |
+| Media lifecycle + AV sync (§11) | all verified `_drain` events logged (`media.first_frame`, `media.item_advance`, `media.paused`, `media.duration_known`, `playback_*`) + `media.av_*` milestones + `AvLink.snapshot()` at start/end | implemented |
+| Guest interaction (§12) | existing `interaction.*` lifecycle + added ambient/threshold/peak/wait fields | implemented |
+| Speech recognition (§13) | existing `speech.*` journal + added session grammar/spec + per-candidate scores | implemented |
+| Unified chronological journal (§14) | EventManager listener feed; `seq` + `t_mono` + UTC per entry; `scope` = execution\|context; ±context_s window | implemented |
+| Final state reconciliation (§15) | post-finish subsystem snapshots + findings rules | implemented |
+| Operator observations (§16) | `POST /reports/<id>/observations` — stored inside the record, acceptance statuses | implemented |
+| Video correlation (§17) | `recording` block (reference/notes) + chronological milestones; no runtime video | implemented (fields) |
+| Studio interface (§18) | `/reports` blueprint: history, filters, detail, observations, exports | implemented |
+| Exports (§19) | JSON (authoritative, runtime + Studio), CSV event export, printable HTML + PDF (shared/report_pdf.py, zero deps) | implemented |
+| Persistence & recovery (§20) | `.open.json` atomic partials, boot-time recovery → interrupted, retention bounds, delete API | implemented |
+| First-frame / audible-sound truth | `vout_mapped` distinguishes *mapped frame*; nothing claims physical display/sound — measured vs estimated flagged | limitation: physical presentation is never proven by software events |
+| USB device enumeration | `/sys/bus/usb/devices` walk — no lsusb dependency | implemented, unavailable on Windows dev (reported null) |
+| Recognition queue depth / dropped frames | speech provider counters already in `speech.status()` | existing |
+| Wall-clock ↔ monotonic skew | each event carries both `timestamp` (UTC) and `t_mono`; `elapsed_ms` computed from exec `t0_mono` | implemented |
+
+## 3. Timing model
+
+- Every journal event carries: `seq` (global append order), `timestamp`
+  (UTC ISO), `t_mono` (`time.monotonic()`).
+- `elapsed_ms` on report events = `t_mono − execution.t0_mono`.
+- Sub-second scene/cue intervals use monotonic stamps; wall clock is
+  display/correlation only.
+- VLC `time`/`length` callbacks are evidence writes, not lifecycle
+  verdicts — `time` is **not** journaled (per-frame volume); `length`,
+  `vout`, `next_item`, `paused` are.
+
+## 4. Correlation strategy
+
+- `data.exec_id` (director, interaction session, audio instance,
+  speech session) — primary key.
+- `correlation_id` (director exec corr, cue corr `exec_corr:cue_id`) —
+  secondary.
+- Manual/non-directed executions use scoped matchers:
+  playback events → open `manual_playback`; audio `instance` →
+  `audio_playback`; interaction `session` → `interaction_test`.
+- Events inside an open execution window that carry no matching
+  correlation land in the journal with `scope: "context"` (never
+  claimed as execution-owned). Pre/post `context_s` (default 30 s)
+  window attaches ambient evidence.
+
+## 5. Persistence & durability
+
+- `<exec_id>.open.json`: whole-record snapshot rewritten atomically
+  (tmp+replace) by a daemon writer thread — never on a producer thread.
+  Flush ≤ every `flush_interval_s` (2 s) per dirty record.
+- On terminal event: final write `<exec_id>.json`, `.open` removed,
+  `index.json` summary appended (bounded 500).
+- Boot recovery: orphan `*.open.json` → finalized `outcome:
+  interrupted`, `status: recovered`, preserving all captured evidence.
+- Retention: `retention_reports` (200) count cap + `max_storage_mb`
+  (256) size cap; oldest finalized evicted on finalize.
+- `persistence_error` is recorded into `telemetry` — disk loss never
+  raises into runtime paths; the in-memory record remains servable.
+
+## 6. Performance budget & guardrails
+
+- Listener work per event: O(1) dict appends; no I/O, no locks beyond a
+  short deque append. Producer threads (media drain, audio pump, mic
+  capture, director ingest) only call `EventManager.log` — the recorder
+  never holds director/audio/interaction locks.
+- Sampling: `sample_interval_s` ≥ 1 s, psutil cached interval + sysfs
+  thermal reads only — no subprocesses in the sampler.
+- Environment probing (`wlr-randr`, `aplay -l`, ffmpeg version, USB)
+  runs at exec **start** on the request thread and is cached
+  `environment_cache_s` (default 120 s).
+- Per-exec journal cap `max_events_per_exec` (5000) → overflow counted
+  in `telemetry.events_dropped`.
+- `transcript_mode`: `full` | `redacted` | `none` controls transcript
+  text retention in the record (audio is never captured).
+- Disabled via `reporting.enabled: false` — a no-op listener; runtime
+  behavior unchanged.
+
+Measured overhead (dev host, 2000-event burst, one open execution):
+`EventManager.log()` costs ~20 µs/event with the recorder listener
+attached vs ~14 µs bare — **~6 µs/event incremental**, all O(1) dict
+work on the calling thread. At the busiest realistic rate (~100
+events/s including VLC lifecycle chatter) that is ~0.6 ms/s of added
+work — under 0.1% CPU. The Pi 5 commissioning gate (spec §24.9) should
+re-measure under a real playback load.
+
+## 7. Known limitations
+
+- **Physical truth**: software events prove a frame was mapped to the
+  vout or PCM was submitted — not that the display lit or the speaker
+  sounded. External video is the physical witness (§17).
+- **Ack vs observable start**: `cue.dispatched_at` is the synchronous
+  subsystem ack; actual observable start comes from media/audio events
+  and may lag. Both are reported distinctly.
+- **Resource sampling**: 5 s cadence cannot see <5 s stalls; the media
+  executor's own stall detection remains the authority there.
+- **Events pre-dating recorder attach**: the pre-context window uses the
+  EventManager ring, which caps at 1000 entries — a very noisy boot can
+  truncate the context window; `telemetry.context_truncated` flags it.
+- **Rehearsal clock**: rehearsal records use the injected clock for
+  elapsed time; `t_mono` fields there are sim-clock seconds.

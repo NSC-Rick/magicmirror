@@ -1,0 +1,134 @@
+# Execution Observability & Diagnostics — contract, v0.10.0
+# One canonical Run Report JSON per execution; Studio views, PDF and
+# CSV are renderings of that record. Observational only — the recorder
+# owns no playback, mixing or capture lifecycle.
+contract: execution_observability
+version: "1.0.0"
+schema: docs/schema/run-report.schema.json
+schema_version: "1.0"
+
+execution_types:
+  - directed_experience        # Experience Director run
+  - manual_playback            # operator video/media playback
+  - audio_playback             # standalone audio play/test
+  - voice_activation           # voice-activation match attempt
+  - interaction_test           # guest-interaction session outside an exec
+  - rehearsal                  # simulated Studio run
+
+outcomes: [completed, aborted, faulted, timed_out, interrupted]
+statuses: [in_progress, completed, incomplete, interrupted, recovered]
+acceptance: [not_reviewed, passed, failed, conditional]
+trigger_kinds: [api, auto, presence, voice_activation, manual,
+                event, cue, maintenance, unknown]
+
+record:
+  identity: execution.id (unique), execution.run_id (R%04d per-device),
+    type, simulated, trigger{kind,source}, experience{id,name,version},
+    definition_hash (sha256 canonical JSON), character_id, device_id,
+    outcome, termination_reason, started_at/ended_at (UTC),
+    elapsed_ms (monotonic), runtime_uptime_s
+  provenance: runtime {name,version,git_commit,git_dirty}, studio,
+    generated_at
+  configuration: flattened effective config + per-key source
+    (yaml|override|default) + overrides[] — e.g. YAML av_sync_ms 250
+    vs persisted 1500 surfaces here; credentials never included
+  environment: SHDE diagnostics at exec start (host, cpu, memory,
+    storage, usb, display, alsa, network, component versions) —
+    unsupported = null, never fabricated
+  definition: deployed definition embedded verbatim + assets[] manifest
+  timeline: scenes[] {scene_id,stage,entered/expected/actual duration,
+    outcome}; cues[] {cue_id,type,corr,eligible/dispatch/ack/start/
+    complete stamps,policy,attempts,status}
+  decisions: transition_evaluated trace {event,scene_id,candidates[]
+    {to_scene,condition,values,met,selected},selected,state} +
+    event_rejected {reason: duplicate|stale exec|dormant}
+  media: lifecycle events[] (playback_*, media.first_frame,
+    media.item_advance, media.end_hold, av_*, errors) + av snapshot —
+    software-observable only; never claims physical presentation
+  audio: per-instance events[] {instance,bus,exec_id,gain,underruns} +
+    mixer snapshot at finalize
+  interaction: sessions[] {session,armed/listening stamps,threshold_dbfs,
+    margin_db,ambient_dbfs,peak levels,speech duration,outcome,
+    category,cancellation}
+  speech: attempts[] {text,normalized,confidence,score,category,
+    candidates[],reason,elapsed_ms} + session {grammar,from/to modes,
+    restored_mode}
+  events: unified journal — seq,ts(UTC),elapsed_ms,source,type,severity,
+    scope(execution|context),exec_id,scene_id,correlation_id,data
+  resource_samples: bounded {elapsed_ms,cpu_percent,memory_percent,
+    cpu_temp_c} at sample_interval_s cadence + min/max/avg summary
+  final_state: subsystem snapshot + findings[] at close
+  observations: operator-entered evidence (expected/observed behavior,
+    guest response, lip-sync, artifacts, acceptance, notes) — kept
+    distinct from runtime-measured evidence
+  recording: {reference,notes} — external video correlation only;
+    no runtime video capture, processing or storage
+  privacy: transcript_mode full|redacted|none; raw_audio always false
+  telemetry: events_total/dropped, journal_cap, context_truncated,
+    persistence_errors, samples, recovered
+
+correlation:
+  primary: data.exec_id
+  secondary: correlation_id (exec corr; cue corr = <exec_corr>:<cue_id>)
+  scoped: playback events→manual_playback, audio instance→audio_playback,
+    interaction session→interaction_test, activation rule→voice_activation
+  unmatched events inside an open window: journaled scope=context
+
+persistence:
+  dir: <media_dir>/reports/
+  in_progress: <exec>.open.json — atomic tmp+replace, flush ≤2 s dirty
+  finalized: <exec>.json + index.json (bounded 500 summaries)
+  recovery: orphan *.open.json → finalized outcome=interrupted,
+    status=interrupted, telemetry.recovered=true
+  retention: retention_reports count cap + max_storage_mb byte cap;
+    oldest-by-run-order evicted on finalize
+  guarantees: per-event journal survives crash up to last flush;
+    post-context tail appended after close; disk loss never raises
+    into runtime paths (telemetry.persistence_errors counts it)
+
+runtime_api:
+  GET    /api/reports            → {reports:[summary…], active:[…]}
+  GET    /api/reports/<id>       → {report}
+  POST   /api/reports/<id>/observations  → operator observation append
+  DELETE /api/reports/<id>
+  GET    /api/reports/<id>/export.json|.csv|.pdf
+  GET    /api/reports/status     → recorder health
+
+studio:
+  /reports/             history — filters: device,type,outcome,
+                        experience,since,limit
+  /reports/<id>         detail — progressive disclosure: summary,
+                        timeline, decisions, media/audio, interaction/
+                        speech, config, environment, journal, final
+                        state, observations
+  exports               JSON/CSV/PDF buttons fetch the canonical record
+                        then render — identical for live and simulated
+  observations          POST form on detail page; acceptance select
+
+configuration (reporting.*):
+  enabled: true
+  context_s: 30             # pre/post journal window
+  max_events_per_exec: 5000
+  flush_interval_s: 2
+  sample_interval_s: 5
+  max_open_s: 3600          # stale exec sweep → interrupted
+  retention_reports: 200
+  max_storage_mb: 256
+  transcript_mode: full     # full|redacted|none
+
+guardrails:
+  - listener path: O(1) appends only; zero I/O on producer threads
+  - no diagnostic locks shared with director/audio/interaction
+  - no per-frame logging (VLC 'time' callback is never journaled)
+  - resource sampler: psutil cached + sysfs only, no subprocesses
+  - environment probing cached 120 s, runs at exec start
+  - disabled → inert listener; runtime behavior identical
+  - production-av-accepted preserved; no AV/branching behavior change
+
+acceptance_proof:
+  automated: tests/test_execution_reports.py (28 tests) —
+    outcomes, types, correlation, journal ordering/cap, decisions,
+    classification evidence, persistence/recovery/retention,
+    annotate/delete, CSV/PDF, transcript privacy, schema validation
+  fixtures: docs/examples/reports/*.json — synthetic records
+  physical: pending on commissioned Pi 5 (spec §24 gates)

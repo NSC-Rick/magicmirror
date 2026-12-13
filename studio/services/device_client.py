@@ -406,3 +406,50 @@ class RuntimeClient:
 
     def health_snapshot(self):
         return self._request("GET", "/health/snapshot")
+
+    # -- execution Run Reports (v0.10) ---------------------------------------
+
+    def reports(self, **filters):
+        q = "&".join(f"{k}={v}" for k, v in filters.items() if v)
+        return self._request("GET", f"/reports{'?' + q if q else ''}")
+
+    def reports_active(self):
+        return self._request("GET", "/reports/active")
+
+    def report(self, exec_id):
+        from urllib.parse import quote
+        return self._request(
+            "GET", f"/reports/{quote(str(exec_id), safe='')}")
+
+    def report_annotate(self, exec_id, obs):
+        from urllib.parse import quote
+        return self._request(
+            "POST",
+            f"/reports/{quote(str(exec_id), safe='')}/observations",
+            json=obs or {})
+
+    def report_delete(self, exec_id):
+        from urllib.parse import quote
+        return self._request(
+            "DELETE", f"/reports/{quote(str(exec_id), safe='')}")
+
+    def report_file(self, exec_id, kind):
+        """Binary export: kind='events.csv' | 'report.pdf'.
+        Returns (bytes, headers) like screenshot()."""
+        from urllib.parse import quote
+        try:
+            resp = requests.get(
+                self._url(f"/reports/{quote(str(exec_id), safe='')}"
+                          f"/{kind}"),
+                headers=self._headers(), timeout=max(15, self.timeout))
+        except requests.RequestException as e:
+            raise DeviceError(f"connection failed: {e}",
+                              code="connection_error")
+        if resp.status_code != 200:
+            try:
+                msg = resp.json()["error"]["message"]
+            except (ValueError, KeyError):
+                msg = f"HTTP {resp.status_code}"
+            raise DeviceError(msg, code="export_failed",
+                              status=resp.status_code)
+        return resp.content, dict(resp.headers)

@@ -5,6 +5,66 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Execution Observability & Diagnostics (Run Report, report schema 1.0)
+
+- **Canonical execution record** (`shared/execution_report.py`): one
+  JSON Run Report per execution — directed experience, manual playback,
+  standalone audio, voice activation, interaction test, simulated
+  rehearsal — with identity/provenance (run id, trigger, definition
+  hash, build + dirty-tree flags), effective configuration snapshot
+  with YAML-vs-override discrepancy detection, environment snapshot,
+  embedded definition + asset manifest, scene/cue timeline, Director
+  decision trace, media/audio/interaction/speech evidence, unified
+  chronological journal (seq + UTC + monotonic elapsed, execution vs
+  context scope, ±30 s window), bounded resource samples, final-state
+  reconciliation, operator observations, external-recording reference,
+  privacy controls (transcript modes; raw audio never captured) and
+  telemetry self-reporting (dropped events, persistence failures).
+- **Runtime recorder** (`runtime/reporting.py`): `ExecutionRecorder`
+  subscribes as an EventManager listener — O(1) appends on producer
+  threads, all I/O/provider work serialized on a daemon writer thread;
+  `ReportStore` persists atomic `.open.json` partials (≤2 s flush),
+  finalized records + bounded index, boot-time recovery of
+  crash-interrupted runs, and count/byte retention. ~6 µs/event
+  measured incremental cost.
+- **Event bus**: every entry now stamps `seq` and `t_mono`; a
+  non-blocking listener hook feeds the recorder.
+- **Instrumentation** (observational only — no lifecycle ownership
+  changes): Director emits trigger provenance, `definition_hash`,
+  `transition_evaluated` decision trace (candidates, condition values,
+  selected/rejected — including zero-candidate events) and
+  `event_rejected` (duplicate/stale-exec); cue events carry
+  correlation ids, dispatch/ack and outcome evidence; interaction
+  events carry threshold/margin/ambient/peak levels; speech events
+  carry grammar, candidates, scores and session mode-restore evidence.
+- **Runtime API**: `GET /api/reports`, `GET/DELETE /api/reports/<id>`,
+  `POST /api/reports/<id>/observations`, export routes, and
+  `/api/reports/status`; experience start accepts trigger provenance.
+- **Studio**: `/reports` blueprint — searchable history with filters,
+  progressive-disclosure detail (timeline, decisions, media/audio,
+  interaction/speech, config diff, environment, journal, final state),
+  operator observation form with acceptance statuses, recording
+  reference/notes, and JSON/CSV/PDF export buttons — identical for
+  live and simulated devices.
+- **Exports**: JSON (authoritative), CSV journal export, and a
+  zero-dependency PDF (`shared/report_pdf.py`) — all rendered from the
+  same canonical record.
+- **Persistence & recovery**: crash mid-execution loses at most one
+  flush interval of journal; orphan partials finalize on next boot as
+  `interrupted` with `telemetry.recovered`.
+- **Docs**: `docs/observability.md` (architecture, coverage matrix,
+  timing/correlation/persistence model, limitations, measured
+  overhead), `docs/schema/run-report.schema.json` (normative v1.0),
+  `docs/run-report-guide.md` (operator guide + external video
+  correlation), `docs/capabilities/v0.10-observability.yaml`,
+  fixture records in `docs/examples/reports/`.
+- **Config**: `reporting.*` block — enabled, transcript_mode,
+  context_s, max_events_per_exec, flush/sample intervals, max_open_s,
+  retention_reports, max_storage_mb.
+- No changes to playback, mixing, capture or lifecycle ownership;
+  `production-av-accepted` preserved; AV compensation and Nice List
+  Check branching left as-is — the reports exist to diagnose them.
+
 ### Added — Interactive Response Branching (interaction contract 1.1)
 
 - **Scene-scoped response classification**: `interaction.arm` /

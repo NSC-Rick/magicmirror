@@ -178,6 +178,7 @@ class InteractionEngine:
         self._eos_at = None
         self._listen_at = None
         self._armed_at = None
+        self._peak_dbfs = None
         self._last_frame_at = None
         self._last_playback_at = 0.0
         self._last_event = None
@@ -238,7 +239,20 @@ class InteractionEngine:
             self._speech_ms = 0.0
             self._speech_started_at = None
             self._eos_at = None
-            self._emit("interaction.armed", {"params": params})
+            self._peak_dbfs = None
+            # capture-time detection geometry — the run report's answer
+            # to "what threshold was actually in effect when this armed"
+            try:
+                thr = round(self.provider.threshold_dbfs(), 1)
+            except Exception:
+                thr = None
+            self._emit("interaction.armed",
+                       {"params": params,
+                        "threshold_dbfs": thr,
+                        "ambient_dbfs": getattr(
+                            self.provider, "ambient_dbfs", None),
+                        "sensitivity": getattr(
+                            self.provider, "sensitivity", None)})
             # fast path — suppression may already be clear
             self._maybe_listen_locked()
         return {"armed": True, "session": self.session,
@@ -253,7 +267,11 @@ class InteractionEngine:
         if quiet:
             self.state = STATE_LISTENING
             self._listen_at = self._now()
-            self._emit("interaction.listening")
+            self._emit("interaction.listening",
+                       {"armed_to_listening_ms": round(
+                           (self._listen_at - (self._armed_at or
+                                               self._listen_at))
+                           * 1000)})
 
     def cancel(self, reason="cancelled"):
         with self._lock:
@@ -320,8 +338,12 @@ class InteractionEngine:
                 if self.state in (STATE_LISTENING, STATE_EOS):
                     self.state = STATE_SPEECH
                     self._eos_at = None
+                    self._peak_dbfs = level_dbfs
                     self._emit("interaction.speech_started",
                                {"level_dbfs": round(level_dbfs, 1)})
+                elif self._peak_dbfs is None or \
+                        level_dbfs > self._peak_dbfs:
+                    self._peak_dbfs = level_dbfs
                 self._speech_ms += _frame_ms(self._cfg)
             else:
                 if self.state == STATE_SPEECH:
@@ -373,7 +395,10 @@ class InteractionEngine:
         if self.state == STATE_EOS and \
                 (now - self._eos_at) * 1000 >= self._cfg["end_silence_ms"]:
             data = {"speech_ms": int(self._speech_ms),
+                    "peak_dbfs": round(self._peak_dbfs, 1)
+                    if self._peak_dbfs is not None else None,
                     "duration_s": round(now - (self._listen_at or now), 2)}
+            self._peak_dbfs = None
             self._emit("interaction.speech_ended", data)
             if self._session_spec:
                 # classifying session — an unmatched utterance does NOT

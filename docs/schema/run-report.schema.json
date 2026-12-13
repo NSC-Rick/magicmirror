@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://magicmirror.local/schema/run-report.schema.json",
+  "title": "Magic Mirror Execution Run Report",
+  "description": "Canonical execution diagnostic record, schema v1.0. One record per execution (directed experience, manual playback, audio playback, voice activation, interaction test, rehearsal). JSON export is authoritative; Studio views, PDF and CSV derive from it.",
+  "type": "object",
+  "required": [
+    "schema_version", "execution", "provenance", "status",
+    "configuration", "environment", "timeline", "decisions",
+    "media", "audio", "interaction", "speech", "events",
+    "resource_samples", "warnings", "final_state",
+    "observations", "privacy", "telemetry"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "execution": {
+      "type": "object",
+      "required": [
+        "id", "run_id", "type", "simulated", "outcome", "started_at"
+      ],
+      "properties": {
+        "id": {"type": "string",
+               "description": "Unique execution id (uuid hex or scoped id like 'pb:18', 'itx:3', 'act:wake')."},
+        "run_id": {"type": ["string", "null"],
+               "description": "Short human-readable id, R0001-style, per-device monotonic."},
+        "type": {"enum": [
+          "directed_experience", "manual_playback", "audio_playback",
+          "voice_activation", "interaction_test", "rehearsal"]},
+        "simulated": {"type": "boolean",
+                      "description": "true for simulated (Studio rehearsal) evidence."},
+        "trigger": {
+          "type": "object",
+          "properties": {
+            "kind": {"enum": ["api", "auto", "presence",
+                              "voice_activation", "manual", "event",
+                              "cue", "maintenance", "unknown"]},
+            "source": {"type": ["string", "null"]}},
+          "additionalProperties": true},
+        "experience": {
+          "type": ["object", "null"],
+          "properties": {
+            "id": {"type": ["string", "null"]},
+            "name": {"type": ["string", "null"]},
+            "version": {"type": ["integer", "string", "null"]}},
+          "additionalProperties": true},
+        "definition_hash": {"type": ["string", "null"],
+                            "description": "sha256:<16> of canonical JSON definition."},
+        "character_id": {"type": ["string", "null"]},
+        "device_id": {"type": ["string", "null"]},
+        "outcome": {"enum": ["completed", "aborted", "faulted",
+                             "timed_out", "interrupted", null]},
+        "termination_reason": {"type": ["string", "null"]},
+        "started_at": {"type": ["string", "null"], "format": "date-time"},
+        "ended_at": {"type": ["string", "null"], "format": "date-time"},
+        "elapsed_ms": {"type": ["number", "null"]},
+        "runtime_uptime_s": {"type": ["number", "null"]}},
+      "additionalProperties": true},
+    "provenance": {
+      "type": "object",
+      "properties": {
+        "runtime": {"type": "object",
+                    "properties": {
+                      "name": {"type": ["string", "null"]},
+                      "version": {"type": ["string", "null"]},
+                      "git_commit": {"type": ["string", "null"]},
+                      "git_dirty": {"type": ["boolean", "null"]}},
+                    "additionalProperties": true},
+        "studio": {"type": "object", "additionalProperties": true},
+        "generated_at": {"type": ["string", "null"]}},
+      "additionalProperties": true},
+    "status": {"enum": ["in_progress", "completed", "incomplete",
+                        "interrupted", "recovered"]},
+    "configuration": {
+      "type": "object",
+      "required": ["effective", "sources", "overrides"],
+      "properties": {
+        "effective": {"type": "object",
+                      "description": "Flattened effective config (dotted keys); credentials excluded."},
+        "sources": {"type": "object",
+                    "description": "Per-key source: yaml | override | default."},
+        "overrides": {"type": "array",
+                      "description": "Keys where effective differs from YAML — e.g. av_sync_ms yaml 250 vs persisted 1500."}},
+      "additionalProperties": true},
+    "environment": {"type": "object",
+                    "description": "SHDE-derived hardware/OS/display/audio capture at exec start; unsupported readings are null, never fabricated."},
+    "definition": {"type": ["object", "null"],
+                   "description": "Deployed experience definition verbatim (directed_experience/rehearsal)."},
+    "assets": {"type": "array",
+               "description": "Resolved asset manifest for the deployed definition."},
+    "timeline": {
+      "type": "object",
+      "required": ["scenes", "cues"],
+      "properties": {
+        "scenes": {"type": "array", "items": {"type": "object"}},
+        "cues": {"type": "array", "items": {"type": "object"}}},
+      "additionalProperties": true},
+    "decisions": {"type": "array",
+                  "description": "Director transition_evaluated trace: candidates, condition results, selected/rejected.",
+                  "items": {"type": "object"}},
+    "media": {
+      "type": "object",
+      "properties": {
+        "events": {"type": "array"},
+        "av": {"type": ["object", "null"],
+               "description": "AvLink snapshot: compensation, arm/hold timing."}},
+      "additionalProperties": true},
+    "audio": {
+      "type": "object",
+      "properties": {
+        "events": {"type": "array"},
+        "snapshot": {"type": ["object", "null"],
+                     "description": "Mixer snapshot at finalize."}},
+      "additionalProperties": true},
+    "interaction": {
+      "type": "object",
+      "properties": {
+        "sessions": {"type": "array", "items": {"type": "object"}}},
+      "additionalProperties": true},
+    "speech": {
+      "type": "object",
+      "properties": {
+        "attempts": {"type": "array"},
+        "session": {"type": ["object", "null"],
+                    "description": "Interaction recognition session + grammar restore evidence."}},
+      "additionalProperties": true},
+    "events": {
+      "type": "array",
+      "description": "Unified chronological journal, bounded by telemetry.journal_cap.",
+      "items": {
+        "type": "object",
+        "required": ["seq", "ts", "type", "scope"],
+        "properties": {
+          "seq": {"type": ["integer", "null"]},
+          "ts": {"type": ["string", "null"]},
+          "elapsed_ms": {"type": ["number", "null"]},
+          "source": {"type": ["string", "null"]},
+          "type": {"type": "string"},
+          "severity": {"type": "string"},
+          "scope": {"enum": ["execution", "context"]},
+          "exec_id": {"type": ["string", "null"]},
+          "scene_id": {"type": ["string", "null"]},
+          "correlation_id": {"type": ["string", "null"]},
+          "message": {"type": "string"},
+          "data": {"type": "object"}},
+        "additionalProperties": true}},
+    "resource_samples": {
+      "type": "array",
+      "description": "Bounded samples at reporting.sample_interval_s cadence.",
+      "items": {"type": "object"}},
+    "resource_summary": {"type": "object",
+                         "description": "min/max/avg per metric; {'supported': false} where unmeasurable."},
+    "warnings": {"type": "array", "items": {"type": "string"}},
+    "final_state": {"type": "object",
+                    "description": "Post-execution subsystem snapshot + findings rules."},
+    "observations": {
+      "type": "array",
+      "description": "Operator-entered evidence — distinct from runtime-measured.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "acceptance": {"enum": ["not_reviewed", "passed", "failed",
+                                  "conditional", null]},
+          "at": {"type": "string"}},
+        "additionalProperties": true}},
+    "recording": {
+      "type": "object",
+      "properties": {
+        "reference": {"type": ["string", "null"]},
+        "notes": {"type": ["string", "null"]}},
+      "additionalProperties": true},
+    "privacy": {
+      "type": "object",
+      "properties": {
+        "transcript_mode": {"enum": ["full", "redacted", "none"]},
+        "raw_audio": {"const": false}}},
+    "telemetry": {
+      "type": "object",
+      "properties": {
+        "events_total": {"type": "integer"},
+        "events_dropped": {"type": "integer"},
+        "journal_cap": {"type": "integer"},
+        "context_truncated": {"type": "boolean"},
+        "persistence_errors": {"type": "integer"},
+        "samples": {"type": "integer"},
+        "recovered": {"type": "boolean"}},
+      "additionalProperties": true}},
+  "additionalProperties": true
+}

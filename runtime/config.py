@@ -134,6 +134,9 @@ DEFAULTS = {
         # executor in native teardown before first user playback.
         "player_warmup": False,
     },
+    # v0.10 — execution Run Reports (observability). Keys are merged
+    # over runtime.reporting.REPORTING_DEFAULTS in main.py.
+    "reporting": {},
 }
 
 ENV_MAP = {
@@ -165,19 +168,28 @@ class Config:
         values = dict(DEFAULTS)
         cfg_path = Path(path or os.environ.get("MM_CONFIG",
                                                BASE_DIR / "config.yaml"))
+        yaml_raw = {}
         if cfg_path.exists() and yaml:
-            data = yaml.safe_load(cfg_path.read_text()) or {}
-            values.update({k: v for k, v in data.items() if k in DEFAULTS or True})
+            yaml_raw = yaml.safe_load(cfg_path.read_text()) or {}
+            values.update({k: v for k, v in yaml_raw.items() if k in DEFAULTS or True})
+        env_used = []
         for env_key, (attr, cast) in ENV_MAP.items():
             v = os.environ.get(env_key)
             if v is not None:
                 values[attr] = cast(v)
+                env_used.append(env_key)
         if not values.get("api_token"):
             # Development convenience: generate a throwaway token per start.
             # A warning is emitted by main(); production installs must set one.
             values["api_token"] = "dev-" + secrets.token_urlsafe(16)
             values["_token_ephemeral"] = True
-        return cls(values)
+        inst = cls(values)
+        # provenance for the run-report effective-config snapshot —
+        # what came from YAML vs defaults vs env vs persisted overrides
+        inst._yaml_raw = yaml_raw
+        inst._yaml_path = str(cfg_path)
+        inst._env_used = env_used
+        return inst
 
     def to_safe_dict(self):
         """Config view safe for diagnostics — no secrets."""

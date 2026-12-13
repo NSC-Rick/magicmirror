@@ -458,7 +458,8 @@ class SpeechEngine:
             self._push_grammar()
             self._emit("speech.interaction.session_started",
                        {"session": session, "exec_id": exec_id,
-                        "from": prev})
+                        "from": prev, "spec": spec or {},
+                        "grammar": _interaction_grammar(spec or {})})
             return {"started": True, "mode": self.mode,
                     "restore_mode": prev}
 
@@ -520,10 +521,16 @@ class SpeechEngine:
                 best.append(((words, m["score"]), cat, m["phrase"]))
         if not best:
             self._emit("speech.interaction.unmatched",
-                       {**base, "reason": "no_match"})
+                       {**base, "reason": "no_match",
+                        "candidates": []})
             return
         best.sort(key=lambda b: b[0], reverse=True)
         top = best[0]
+        # candidate evidence — which categories the transcript scored
+        # against, so a report can show WHY 'yes' was/wasn't affirmative
+        base["candidates"] = [
+            {"category": b[1], "phrase": b[2], "score": b[0][1],
+             "words": b[0][0]} for b in best[:4]]
         tied = {b[1] for b in best
                 if b[0] == top[0] and b[1] != top[1]}
         if tied:

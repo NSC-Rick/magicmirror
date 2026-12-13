@@ -1,0 +1,532 @@
+"""Execution Run Reports — recorder, store, exports and director
+instrumentation tests (v0.10 observability sprint)."""
+
+import json
+import time
+
+import pytest
+
+from runtime.event_manager import EventManager
+from runtime.experience_director import ExperienceDirector, SimulatedSubsystem
+from runtime.reporting import (
+    ExecutionRecorder, ReportStore, REPORTING_DEFAULTS)
+from shared.execution_report import (
+    EXECUTION_REPORT_SCHEMA_VERSION, blank_report, events_csv,
+    milestones, redact_transcripts, resource_summary, summary,
+    validate_report)
+
+
+# ------------------------------------------------------------------- helpers
+def recorder(providers=None, store=None, **cfg):
+    prov = {
+        "device_id": lambda: "test-mirror",
+        "character_id": lambda: "santa",
+        "uptime": lambda: 42.0,
+        "simulated": lambda: False,
+        "config": lambda: {"effective": {}, "sources": {},
+                           "overrides": []},
+        "environment": lambda: {"host": {"platform": "test"}},
+        "final_state": lambda: {"runtime_state": "DORMANT",
+                                "findings": []},
+        "av": lambda: {"comp_ms": 250},
+        "audio": lambda: {"instances": []},
+        "definition": lambda eid: None,
+        "assets": lambda dfn: [],
+    }
+    prov.update(providers or {})
+    evts = EventManager(capacity=400)
+    rec = ExecutionRecorder(
+        store=store, config=dict(REPORTING_DEFAULTS, **cfg),
+        providers=prov, events=evts)
+    return rec, evts
+
+
+def exec_events(evts, eid="e1", exp_id="exp1", outcome="completed",
+                terminal="experience_completed", pre_terminal=None):
+    """Emit a minimal directed-experience event sequence. The optional
+    pre_terminal callable runs after scene_completed, before the exec
+    terminal event — for mid-execution subsystem events."""
+    evts.log("runtime_startup", "boot context")
+    evts.log("experience_started", "started", source="director",
+             data={"exec_id": eid, "exp_id": exp_id, "exp_name": "T",
+                   "version": 1, "definition_hash": "sha256:x",
+                   "trigger": {"kind": "api", "source": "test"}})
+    evts.log("scene_entered", "s1", source="director",
+             data={"exec_id": eid, "scene_id": "s1", "stage": "engagement"})
+    evts.log("cue_started", "cue c1", source="director",
+             correlation_id="corr:c1",
+             data={"exec_id": eid, "scene_id": "s1", "cue_id": "c1",
+                   "cue": "media.play", "attempt": 1})
+    evts.log("cue_dispatched", "ack", source="director",
+             correlation_id="corr:c1",
+             data={"exec_id": eid, "cue_id": "c1", "ack": True})
+    evts.log("cue_completed", "done", source="director",
+             correlation_id="corr:c1",
+             data={"exec_id": eid, "cue_id": "c1", "status": "completed"})
+    evts.log("scene_completed", "s1 done", source="director",
+             data={"exec_id": eid, "scene_id": "s1",
+                   "duration_s": 3.0, "outcome": "completed"})
+    if pre_terminal is not None:
+        pre_terminal()
+    evts.log(terminal, outcome, source="director",
+             severity="warning" if outcome != "completed" else "info",
+             data={"exec_id": eid, "outcome": outcome, "reason": "test"})
+
+
+def drain(rec):
+    rec._drain()
+
+
+# ------------------------------------------------------------------- record
+def test_successful_experience_report():
+    rec, evts = recorder()
+    exec_events(evts)
+    drain(rec)
+    rep = rec.get("e1")
+    ex = rep["execution"]
+    assert ex["type"] == "directed_experience"
+    assert ex["outcome"] == "completed"
+    assert ex["trigger"] == {"kind": "api", "source": "test"}
+    assert ex["device_id"] == "test-mirror"
+    assert ex["simulated"] is False
+    assert rep["status"] == "completed"
+    assert rep["schema_version"] == EXECUTION_REPORT_SCHEMA_VERSION
+    # timeline assembled
+    assert rep["timeline"]["scenes"][0]["scene_id"] == "s1"
+    assert rep["timeline"]["scenes"][0]["outcome"] == "completed"
+    cue = rep["timeline"]["cues"][0]
+    assert cue["cue_id"] == "c1" and cue["ack"] is True
+    assert cue["status"] == "completed"
+    # journal scopes + ordering
+    scopes = [e["scope"] for e in rep["events"]]
+    assert "context" in scopes and "execution" in scopes
+    monos = [e["elapsed_ms"] for e in rep["events"]]
+    assert monos == sorted(monos)
+    assert validate_report(rep) == []
+
+
+def test_failed_and_aborted_outcomes():
+    rec, evts = recorder()
+    exec_events(evts, eid="f1", outcome="faulted",
+                terminal="experience_faulted")
+    exec_events(evts, eid="a1", outcome="aborted",
+                terminal="experience_aborted")
+    drain(rec)
+    assert rec.get("f1")["execution"]["outcome"] == "faulted"
+    assert rec.get("a1")["execution"]["outcome"] == "aborted"
+    assert rec.get("a1")["execution"]["termination_reason"] == "test"
+
+
+def test_manual_playback_report():
+    rec, evts = recorder()
+    evts.log("playback_started", "playing clip", source="media",
+             data={"loop": False, "internal": False})
+    evts.log("media.end_hold", "holding frame", source="media",
+             data={"asset_name": "clip.mp4"})
+    evts.log("playback_completed", "ended", source="media",
+             data={"status": "ended"})
+    drain(rec)
+    rows = rec.list()
+    assert rows[0]["type"] == "manual_playback"
+    assert rows[0]["outcome"] == "completed"
+    rep = rec.get(rows[0]["id"])
+    assert [e["type"] for e in rep["media"]["events"]] == [
+        "playback_started", "media.end_hold", "playback_completed"]
+
+
+def test_internal_playback_opens_no_manual_record():
+    """Director-owned plays are evidence INSIDE the exec record, not
+    standalone manual-playback records."""
+    rec, evts = recorder()
+    exec_events(evts)
+    drain(rec)
+    assert len(rec.list()) == 1
+
+
+def test_audio_playback_report():
+    rec, evts = recorder()
+    evts.log("audio_started", "clip on sound_effects", source="audio",
+             data={"instance": "a01", "bus": "sound_effects",
+                   "exec_id": None})
+    evts.log("audio_completed", "done", source="audio",
+             data={"instance": "a01", "bus": "sound_effects"})
+    drain(rec)
+    rows = [r for r in rec.list() if r["type"] == "audio_playback"]
+    assert len(rows) == 1 and rows[0]["outcome"] == "completed"
+
+
+def test_director_audio_stays_in_exec_record():
+    rec, evts = recorder()
+    exec_events(evts, pre_terminal=lambda: (
+        evts.log("audio_started", "cue audio", source="audio",
+                 data={"instance": "a02", "bus": "character_media",
+                       "exec_id": "e1"}),
+        evts.log("audio_completed", "done", source="audio",
+                 data={"instance": "a02", "exec_id": "e1"})))
+    drain(rec)
+    assert len(rec.list()) == 1          # no standalone audio record
+    rep = rec.get("e1")
+    assert any(e["instance"] == "a02"
+               for e in rep["audio"]["events"])
+
+
+def test_interaction_test_report():
+    rec, evts = recorder()
+    evts.log("interaction.armed", "armed", source="interaction",
+             data={"session": 3, "params": {},
+                   "threshold_dbfs": -40.0, "ambient_dbfs": -55.0})
+    evts.log("interaction.listening", "listening", source="interaction",
+             data={"session": 3, "armed_to_listening_ms": 50})
+    evts.log("interaction.timeout", "timeout", source="interaction",
+             data={"session": 3, "reason": "no_response"})
+    drain(rec)
+    rep = rec.get("itx:3")
+    assert rep["execution"]["type"] == "interaction_test"
+    assert rep["execution"]["outcome"] == "timed_out"
+    sess = rep["interaction"]["sessions"][0]
+    assert sess["outcome"] == "timeout"
+    assert sess["threshold_dbfs"] == -40.0
+
+
+def test_voice_activation_report():
+    rec, evts = recorder()
+    evts.log("speech.activation.matched", "wake phrase", source="speech",
+             data={"rule_id": "wake", "text": "hello santa",
+                   "normalized": "hello santa", "score": 0.91,
+                   "confidence": 0.9})
+    drain(rec)
+    rows = [r for r in rec.list() if r["type"] == "voice_activation"]
+    assert len(rows) == 1 and rows[0]["outcome"] == "completed"
+
+
+def test_speech_classification_evidence():
+    rec, evts = recorder()
+    def itx():
+        evts.log("interaction.armed", "armed", source="interaction",
+                 data={"exec_id": "e1", "session": 9,
+                       "threshold_dbfs": -40.0})
+        evts.log("speech.interaction.matched", "yes", source="speech",
+                 data={"exec_id": "e1", "session": 9, "text": "yes",
+                       "normalized": "yes", "category": "affirmative",
+                       "score": 0.9})
+        evts.log("speech.interaction.unmatched", "maybe", source="speech",
+                 data={"exec_id": "e1", "session": 9, "text": "maybe",
+                       "normalized": "maybe", "reason": "ambiguous",
+                       "candidates": [{"category": "affirmative"},
+                                      {"category": "negative"}]})
+        evts.log("interaction.classified", "classified",
+                 source="interaction",
+                 data={"exec_id": "e1", "session": 9,
+                       "category": "affirmative"})
+    exec_events(evts, pre_terminal=itx)
+    drain(rec)
+    rep = rec.get("e1")
+    sess = rep["interaction"]["sessions"][0]
+    assert sess["category"] == "affirmative"
+    assert sess["outcome"] == "classified"
+    attempts = rep["speech"]["attempts"]
+    assert attempts[0]["category"] == "affirmative"
+    assert attempts[1]["reason"] == "ambiguous"
+
+
+def test_decision_trace_recorded():
+    rec, evts = recorder()
+    exec_events(evts, pre_terminal=lambda: evts.log(
+        "transition_evaluated", "event go", source="director",
+        severity="debug",
+        data={"exec_id": "e1", "event": "go", "scene_id": "s1",
+              "candidates": [{"to_scene": "s2", "event": "go",
+                              "condition_met": True,
+                              "selected": True}],
+              "selected": "s2", "director_state": "engagement"}))
+    drain(rec)
+    rep = rec.get("e1")
+    assert rep["decisions"][0]["selected"] == "s2"
+    assert rep["decisions"][0]["candidates"][0]["selected"] is True
+
+
+def test_speech_session_restoration_evidence():
+    rec, evts = recorder()
+    def sess_events():
+        evts.log("speech.interaction.session_started", "begin",
+                 source="speech",
+                 data={"exec_id": "e1", "session": 5, "from": "armed"})
+        evts.log("speech.interaction.session_ended", "end",
+                 source="speech",
+                 data={"exec_id": "e1", "session": 5,
+                       "reason": "classified",
+                       "restored_mode": "armed"})
+    exec_events(evts, pre_terminal=sess_events)
+    drain(rec)
+    rep = rec.get("e1")
+    s = rep["speech"]["session"]
+    assert s["restore_mode"] == "armed"
+    assert s["restored_mode"] == "armed"
+
+
+def test_journal_cap_drops_reported():
+    rec, evts = recorder(max_events_per_exec=5)
+    exec_events(evts)
+    drain(rec)
+    rep = rec.get("e1")
+    assert len(rep["events"]) <= 8
+    assert rep["telemetry"]["events_dropped"] > 0
+    assert any("dropped" in w for w in rep["warnings"])
+
+
+# ------------------------------------------------------------------- store
+def test_store_persist_and_reload(tmp_path):
+    store = ReportStore(str(tmp_path), max_reports=10)
+    rec, evts = recorder(store=store)
+    exec_events(evts)
+    drain(rec)
+    rep = store.get("e1")
+    assert rep["execution"]["outcome"] == "completed"
+    assert rep["execution"]["run_id"] == "R0001"
+    assert (tmp_path / "reports" / "e1.json").exists()
+    assert not (tmp_path / "reports" / "e1.open.json").exists()
+    rows = store.list()
+    assert rows[0]["id"] == "e1"
+
+
+def test_store_open_partial_and_recovery(tmp_path):
+    """A crash mid-execution must leave a recoverable partial —
+    recover() finalizes it as interrupted with captured evidence."""
+    store = ReportStore(str(tmp_path))
+    rec, evts = recorder(store=store)
+    evts.log("experience_started", "started", source="director",
+             data={"exec_id": "crash1", "exp_id": "exp1",
+                   "trigger": {"kind": "auto"}})
+    drain(rec)                                  # flush partial
+    partial = tmp_path / "reports" / "crash1.open.json"
+    assert partial.exists()
+    # simulate process death — a NEW store instance recovers orphans
+    store2 = ReportStore(str(tmp_path))
+    recovered = store2.recover()
+    assert "crash1" in recovered
+    rep = store2.get("crash1")
+    assert rep["status"] == "interrupted"
+    assert rep["execution"]["outcome"] == "interrupted"
+    assert rep["telemetry"]["recovered"] is True
+    assert any("interrupted" in w for w in rep["warnings"])
+
+
+def test_store_eviction_bound(tmp_path):
+    store = ReportStore(str(tmp_path), max_reports=3)
+    rec, evts = recorder(store=store)
+    for i in range(5):
+        exec_events(evts, eid=f"e{i}")
+    drain(rec)
+    finals = list((tmp_path / "reports").glob("e*.json"))
+    assert len(finals) <= 3
+    rows = store.list()
+    assert len(rows) <= 3
+    # newest retained
+    assert rows[0]["id"] == "e4"
+
+
+def test_store_annotate(tmp_path):
+    store = ReportStore(str(tmp_path))
+    rec, evts = recorder(store=store)
+    exec_events(evts)
+    drain(rec)
+    rep = store.annotate("e1", {
+        "acceptance": "passed", "observed_behavior": "lip sync ok",
+        "recording_reference": "IMG_0001.mp4"})
+    assert rep["observations"][-1]["acceptance"] == "passed"
+    assert rep["recording"]["reference"] == "IMG_0001.mp4"
+    rep2 = store.get("e1")
+    assert rep2["observations"][-1]["acceptance"] == "passed"
+    rows = store.list()
+    assert rows[0]["acceptance"] == "passed"
+
+
+def test_report_delete(tmp_path):
+    store = ReportStore(str(tmp_path))
+    rec, evts = recorder(store=store)
+    exec_events(evts)
+    drain(rec)
+    assert rec.delete("e1") is True
+    assert store.get("e1") is None
+
+
+# ------------------------------------------------------------------- exports
+def test_csv_and_pdf_export_consistency():
+    rec, evts = recorder()
+    exec_events(evts)
+    drain(rec)
+    rep = rec.get("e1")
+    csv_text = events_csv(rep)
+    lines = csv_text.strip().splitlines()
+    assert lines[0].startswith("seq,ts,elapsed_ms")
+    assert len(lines) == len(rep["events"]) + 1
+    from shared.report_pdf import report_pdf_bytes
+    pdf = report_pdf_bytes(rep)
+    assert pdf.startswith(b"%PDF")
+    assert b"Run Report" in pdf
+
+
+def test_milestones_anchor_video():
+    rec, evts = recorder()
+    exec_events(evts)
+    drain(rec)
+    ms = milestones(rec.get("e1"))
+    labels = [m["label"] for m in ms]
+    assert "experience started" in labels
+    assert "experience completed" in labels
+    assert ms == sorted(ms, key=lambda m: m["elapsed_ms"])
+
+
+def test_transcript_privacy_modes():
+    rep = blank_report("x", "R0001", "directed_experience")
+    rep["speech"]["attempts"].append(
+        {"text": "yes santa", "normalized": "yes santa"})
+    rep["events"].append({"type": "speech.interaction.matched",
+                          "ts": "t", "data": {"text": "yes santa"}})
+    rep["privacy"]["transcript_mode"] = "redacted"
+    red = redact_transcripts(rep)
+    assert red["speech"]["attempts"][0]["text"] == "<9 chars>"
+    assert rep["speech"]["attempts"][0]["text"] == "yes santa"  # orig safe
+    rep["privacy"]["transcript_mode"] = "none"
+    none = redact_transcripts(rep)
+    assert none["speech"]["attempts"][0]["text"] is None
+
+
+def test_schema_validation():
+    rep = blank_report("x", "R0001", "bogus_type")
+    errs = validate_report(rep)
+    assert any("bogus_type" in e for e in errs)
+    rep = blank_report("x", "R0001", "rehearsal")
+    rep["execution"]["outcome"] = "completed"
+    rep["status"] = "completed"
+    assert validate_report(rep) == []
+
+
+def test_resource_summary_supported_flag():
+    s = resource_summary([{"cpu_percent": 10, "memory_percent": None,
+                           "cpu_temp_c": 50.0},
+                          {"cpu_percent": 20, "memory_percent": None,
+                           "cpu_temp_c": 60.0}])
+    assert s["cpu_percent"]["min"] == 10
+    assert s["cpu_percent"]["max"] == 20
+    assert s["memory_percent"]["supported"] is False
+
+
+def test_summary_row():
+    rep = blank_report("x", "R0007", "manual_playback")
+    rep["execution"]["outcome"] = "completed"
+    rep["status"] = "completed"
+    s = summary(rep)
+    assert s["run_id"] == "R0007"
+    assert s["acceptance"] == "not_reviewed"
+
+
+# ------------------------------------------------------------ director trace
+class _Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def adv(self, s):
+        self.t += s
+
+
+def _director():
+    clk = _Clock()
+    subs = {n: SimulatedSubsystem(n) for n in
+            ("media", "lighting", "audio", "voice", "physical")}
+    for s in subs.values():
+        s.set_clock(clk)
+    evts = EventManager(capacity=400)
+    d = ExperienceDirector(subs, evts, now=clk, device_id="t",
+                           rng_seed=1, auto_thread=False)
+    return d, clk, evts
+
+
+def _defn():
+    return {
+        "experience": {"id": "exp1", "name": "T", "version": 1,
+                       "entry_scene": "s1",
+                       "activation": {"auto": False}},
+        "scenes": [
+            {"id": "s1", "stage": "engagement", "completion": "manual",
+             "cues": [],
+             "transitions": [{"event": "go", "to_scene": "s2"}]},
+            {"id": "s2", "stage": "departure",
+             "completion": "all_cues_done",
+             "cues": [{"id": "c9", "type": "media.black"}],
+             "transitions": []},
+        ]}
+
+
+def test_director_transition_evaluated_event():
+    d, clk, evts = _director()
+    d.deploy(_defn())
+    d.start("exp1")
+    d.handle_event({"type": "go", "source": "test", "data": {}})
+    rows = [e for e in evts.list(200)
+            if e["event_type"] == "transition_evaluated"]
+    assert rows
+    last = rows[-1]["data"]
+    assert last["event"] == "go"
+    assert last["selected"] == "s2"
+    assert last["candidates"][0]["selected"] is True
+
+
+def test_director_no_candidate_trace():
+    """An event with zero matching transitions is still recorded — the
+    'why didn't yes do anything' evidence."""
+    d, clk, evts = _director()
+    d.deploy(_defn())
+    d.start("exp1")
+    d.handle_event({"type": "unheard", "source": "test", "data": {}})
+    rows = [e for e in evts.list(200)
+            if e["event_type"] == "transition_evaluated"]
+    last = rows[-1]["data"]
+    assert last["event"] == "unheard"
+    assert last["candidates"] == []
+    assert last["selected"] is None
+
+
+def test_director_duplicate_event_rejected_log():
+    d, clk, evts = _director()
+    d.deploy(_defn())
+    d.start("exp1")
+    evt = {"type": "noise", "source": "t", "id": "dup1", "data": {}}
+    d.handle_event(evt)
+    d.handle_event(evt)
+    rows = [e for e in evts.list(200)
+            if e["event_type"] == "event_rejected"]
+    assert rows[0]["data"]["reason"] == "duplicate"
+
+
+def test_director_started_payload():
+    d, clk, evts = _director()
+    d.deploy(_defn())
+    d.start("exp1", trigger={"kind": "api", "source": "x"})
+    row = [e for e in evts.list(200)
+           if e["event_type"] == "experience_started"][0]
+    assert row["data"]["exec_id"]
+    assert row["data"]["exp_id"] == "exp1"
+    assert row["data"]["definition_hash"].startswith("sha256:")
+    assert row["data"]["trigger"]["kind"] == "api"
+
+
+def test_cue_correlation_ids():
+    d, clk, evts = _director()
+    dfn = _defn()
+    dfn["scenes"][0]["cues"] = [{"id": "cq", "type": "media.play",
+                                 "params": {"asset_id": "a1"}}]
+    d.deploy(dfn)
+    d.start("exp1")
+    rows = [e for e in evts.list(200)
+            if e["event_type"] in ("cue_started", "cue_dispatched",
+                                   "cue_completed")]
+    assert rows
+    for r in rows:
+        assert r["data"]["cue_id"] == "cq"
+        assert r["correlation_id"].endswith(":cq")
+    ack = [r for r in rows if r["event_type"] == "cue_dispatched"][0]
+    assert ack["data"]["ack"] is True

@@ -19,6 +19,7 @@ import uuid
 from shared.experience_contract import (
     EXPERIENCE_STAGES, cue_defaults, cue_resource,
     cue_type, eval_condition, validate_definition)
+from shared.execution_report import definition_hash
 
 CUE_PENDING, CUE_SCHED, CUE_DISP, CUE_DONE = (
     "pending", "scheduled", "dispatched", "completed")
@@ -117,6 +118,7 @@ class ExperienceDirector:
         self.device_id = device_id
         self._seed = rng_seed
         self._defs = {}                    # exp_id -> deployed definition
+        self._defs_hash = {}               # exp_id -> definition hash
         self._exec = None                  # active execution state
         self._lock = threading.RLock()
         self._seen_events = []             # bounded dedup buffer
@@ -170,6 +172,7 @@ class ExperienceDirector:
             raise DirectorError("active_experience",
                                 "cannot redeploy active experience")
         self._defs[exp_id] = definition
+        self._defs_hash[exp_id] = definition_hash(definition)
         exp = definition.get("experience") or {}
         groups = exp.get("audio_groups") or {}
         audio = self.subsystems.get("audio")
@@ -236,6 +239,13 @@ class ExperienceDirector:
         eid = evt.get("id")
         with self._lock:
             if eid and eid in self._seen_set:
+                if self._exec:
+                    self._log("event_rejected",
+                              f"duplicate event dropped: {etype}",
+                              severity="debug",
+                              data={"event_type": etype,
+                                    "reason": "duplicate",
+                                    "event_source": evt.get("source")})
                 return {"handled": False, "reason": "duplicate"}
             if eid:
                 self._seen_events.append(eid)
@@ -246,6 +256,13 @@ class ExperienceDirector:
             d = evt.get("data") or {}
             if self._exec and d.get("exec_id") and \
                     d["exec_id"] != self._exec["id"]:
+                self._log("event_rejected",
+                          f"stale-exec event dropped: {etype}",
+                          severity="debug",
+                          data={"event_type": etype,
+                                "reason": "stale exec",
+                                "event_source": evt.get("source"),
+                                "event_exec_id": d.get("exec_id")})
                 return {"handled": False, "reason": "stale exec"}
 
             self._update_presence(etype, d)
@@ -309,7 +326,9 @@ class ExperienceDirector:
             if not self._exec:
                 try:
                     self.start(d.get("experience_id"),
-                               scene_id=d.get("scene_id"))
+                               scene_id=d.get("scene_id"),
+                               trigger={"kind": "event",
+                                        "source": "experience_requested"})
                 except DirectorError as e:
                     self._log("experience_faulted",
                               f"request rejected: {e}", severity="error")
@@ -327,7 +346,9 @@ class ExperienceDirector:
                     act.get("trigger", "presence_confirmed") == \
                     "presence_confirmed":
                 try:
-                    self.start(d["experience"]["id"], auto=True)
+                    self.start(d["experience"]["id"], auto=True,
+                               trigger={"kind": "auto",
+                                        "source": "presence_confirmed"})
                 except DirectorError as e:
                     self._log("experience_faulted",
                               f"auto-activation failed: {e}",
@@ -342,7 +363,8 @@ class ExperienceDirector:
             self.abort("maintenance mode entered")
 
     # ------------------------------------------------------------- execution
-    def start(self, exp_id=None, scene_id=None, auto=False):
+    def start(self, exp_id=None, scene_id=None, auto=False,
+              trigger=None):
         with self._lock:
             if self._exec:
                 raise DirectorError("busy", "experience already active")
@@ -385,7 +407,16 @@ class ExperienceDirector:
             }
             self._log("experience_started",
                       f"{exp.get('name', exp['id'])} v{exp.get('version')} "
-                      f"started{' (auto)' if auto else ''}")
+                      f"started{' (auto)' if auto else ''}",
+                      data={"exp_id": exp["id"],
+                            "exp_name": exp.get("name"),
+                            "version": exp.get("version"),
+                            "definition_hash":
+                                self._defs_hash.get(exp["id"]),
+                            "auto": auto,
+                            "trigger": trigger or {
+                                "kind": "auto" if auto else "api",
+                                "source": "director"}})
             exec_id = self._exec["id"]
             self._enter_scene(entry)
             self._ensure_thread()
@@ -421,7 +452,9 @@ class ExperienceDirector:
                 "corr": f"{ex['corr']}:{cd['id']}"}
         self._log("scene_entered", f"scene {scene_id} "
                   f"(stage {ex['stage']})",
-                  data={"from": prev})
+                  data={"from": prev, "stage": ex["stage"],
+                        "gen": ex["gen"],
+                        "expected_duration_s": scene.get("timeout_s")})
         self._schedule_scene(scene)
         self._pump()
 
@@ -434,7 +467,9 @@ class ExperienceDirector:
             for c in scene.get("cues", []):
                 if (c.get("trigger") or {}).get("type") == "scene_exit":
                     cd = cue_defaults(c)
-                    self._log("cue_started", f"exit cue {cd['id']}")
+                    self._log("cue_started", f"exit cue {cd['id']}",
+                              data={"cue_id": cd["id"],
+                                    "trigger": "scene_exit"})
                     sub = self._sub_for(cd)
                     if sub and sub.available():
                         try:
@@ -446,7 +481,12 @@ class ExperienceDirector:
                 self._cancel_cue(cs, "scene exit")
         ex["cues"] = {}
         ex["resources"] = {}               # scene-owned resources released
-        self._log("scene_completed", f"scene {ex['scene_id']} completed")
+        self._log("scene_completed",
+                  f"scene {ex['scene_id']} completed",
+                  data={"scene_id": ex["scene_id"],
+                        "duration_s": round(
+                            self.now() - ex["scene_started"], 3),
+                        "outcome": "completed"})
 
     def _cancel_cue(self, cs, why):
         if cs["status"] == CUE_DISP:
@@ -461,7 +501,9 @@ class ExperienceDirector:
         if res and self._exec["resources"].get(res) == cs["def"]["id"]:
             del self._exec["resources"][res]
         self._log("cue_completed", f"cue {cs['def']['id']} cancelled ({why})",
-                  data={"status": CUE_CANCELLED})
+                  data={"cue_id": cs["def"]["id"], "status": CUE_CANCELLED,
+                        "reason": why, "cancelled": True},
+                  corr=cs.get("corr"))
 
     def _schedule_scene(self, scene):
         ex = self._exec
@@ -582,7 +624,12 @@ class ExperienceDirector:
         behavior = scene.get("timeout_behavior", "abort")
         self._log("scene_completed",
                   f"scene {scene['id']} timeout -> {behavior}",
-                  severity="warning")
+                  severity="warning",
+                  data={"scene_id": scene["id"],
+                        "duration_s": round(
+                            self.now() - self._exec["scene_started"], 3),
+                        "outcome": "timeout",
+                        "timeout_behavior": behavior})
         if behavior == "departure":
             self._goto_stage_scene("departure") or self._finish("aborted")
         elif behavior.startswith("scene:"):
@@ -641,7 +688,11 @@ class ExperienceDirector:
                     eval_condition(tr["condition"], self._cond_ctx()):
                 self._log("scene_transition",
                           f"{scene['id']} -> {tr['to_scene']} "
-                          f"(condition)")
+                          f"(condition)",
+                          data={"scene_id": scene["id"],
+                                "to_scene": tr["to_scene"],
+                                "via": "condition",
+                                "condition": tr.get("condition")})
                 return self._enter_scene(tr["to_scene"])
 
     def _check_event_transitions(self, etype, data):
@@ -652,15 +703,55 @@ class ExperienceDirector:
                       if s["id"] == ex["scene_id"]), None)
         if not scene:
             return
+        # decision trace — which transitions applied to this inbound
+        # event, what their conditions evaluated to, and what was
+        # selected. Emitted for EVERY routed event while an exec is
+        # active: an event with zero candidates is itself the key
+        # diagnostic (e.g. a response category nobody listens for).
+        cands = []
+        selected = None
         for tr in scene.get("transitions", []):
-            if tr.get("event") == etype:
-                cond = tr.get("condition")
-                if cond and not eval_condition(cond, self._cond_ctx()):
-                    continue
-                self._log("scene_transition",
-                          f"{scene['id']} -> {tr['to_scene']} "
-                          f"(event {etype})")
-                return self._enter_scene(tr["to_scene"])
+            if tr.get("event") != etype:
+                continue
+            cond = tr.get("condition")
+            ok = True if cond is None else bool(
+                eval_condition(cond, self._cond_ctx()))
+            cand = {"to_scene": tr.get("to_scene"), "event": etype,
+                    "condition": cond, "condition_met": ok,
+                    "selected": False}
+            if ok and selected is None:
+                selected = tr
+                cand["selected"] = True
+            cands.append(cand)
+        ctx = self._cond_ctx()
+        self._log("transition_evaluated",
+                  f"event {etype}: {len(cands)} candidate(s)"
+                  f"{'' if selected else ' — no transition'}",
+                  severity="debug",
+                  data={"event": etype,
+                        "event_source": data.get("source")
+                        or data.get("source_subsystem"),
+                        "scene_id": scene["id"],
+                        "candidates": cands,
+                        "selected": selected["to_scene"] if selected
+                        else None,
+                        "context": {"presence": ctx.get("presence"),
+                                    "interaction_state":
+                                        ctx.get("interaction_state"),
+                                    "interaction_result":
+                                        ctx.get("interaction_result"),
+                                    "vars": {k: v for k, v in
+                                             (ctx.get("vars") or {})
+                                             .items()}},
+                        "director_state": ex["stage"]})
+        if selected is not None:
+            self._log("scene_transition",
+                      f"{scene['id']} -> {selected['to_scene']} "
+                      f"(event {etype})",
+                      data={"scene_id": scene["id"],
+                            "to_scene": selected["to_scene"],
+                            "via": "event", "event": etype})
+            return self._enter_scene(selected["to_scene"])
 
     def _fire_event_triggers(self, etype, data):
         ex = self._exec
@@ -727,14 +818,19 @@ class ExperienceDirector:
                     cs["status"] = CUE_SCHED
                     self._log("cue_started",
                               f"cue {cd['id']} waiting on {res}",
-                              severity="debug", data={"conflict": res})
+                              severity="debug",
+                              data={"cue_id": cd["id"], "conflict": res},
+                              corr=cs.get("corr"))
                     return
             ex["resources"][res] = cd["id"]
         if cd.get("condition") and not eval_condition(
                 cd["condition"], self._cond_ctx()):
             cs["status"] = CUE_SKIPPED
             self._log("cue_completed", f"cue {cd['id']} skipped "
-                      f"(condition false)", data={"status": CUE_SKIPPED})
+                      f"(condition false)",
+                      data={"cue_id": cd["id"], "status": CUE_SKIPPED,
+                            "reason": "condition false"},
+                      corr=cs.get("corr"))
             if res and ex["resources"].get(res) == cd["id"]:
                 del ex["resources"][res]
             return
@@ -744,8 +840,20 @@ class ExperienceDirector:
         cd = cs["def"]
         cs["attempts"] += 1
         t = cue_type(cd)
+        due = cs.get("due")
         self._log("cue_started", f"cue {cd['id']}: {t}",
-                  data={"cue": t, "attempt": cs["attempts"]})
+                  data={"cue_id": cd["id"], "cue": t,
+                        "attempt": cs["attempts"],
+                        "subsystem": cd.get("subsystem"),
+                        "completion": cd["completion"].get("type", "ack"),
+                        "resource": cs["resource"],
+                        "trigger": (cd.get("trigger") or {}).get("type"),
+                        "eligible_at_ms": round(due * 1000)
+                        if due is not None else None,
+                        "dispatch_lag_ms": round(
+                            (self.now() - due) * 1000)
+                        if due is not None else None},
+                  corr=cs["corr"])
         if t.startswith("control."):
             return self._run_control(cs)
         sub = self._sub_for(cd)
@@ -755,14 +863,20 @@ class ExperienceDirector:
             ack, info = sub.execute(cd, self._cond_ctx())
         except Exception as e:
             return self._fail_cue(cs, f"dispatch error: {e}")
+        # acknowledgement != execution — recorded separately so the
+        # report can distinguish dispatch ack from observed completion
+        self._log("cue_dispatched",
+                  f"cue {cd['id']} {'ack' if ack else 'nack'}: {info}",
+                  severity="debug" if ack else "warning",
+                  data={"cue_id": cd["id"], "ack": bool(ack),
+                        "info": info},
+                  corr=cs["corr"])
         if not ack:
             retry = cd.get("retry") or {}
             if cs["attempts"] <= retry.get("count", 0):
                 cs["status"] = CUE_SCHED
                 cs["retry_at"] = self.now() + retry.get("delay_ms", 500) \
                     / 1000.0
-                self._log("cue_started", f"cue {cd['id']} retry pending "
-                          f"({info})", severity="warning")
                 return
             return self._fail_cue(cs, f"not acknowledged: {info}")
         cs["status"] = CUE_DISP
@@ -793,7 +907,10 @@ class ExperienceDirector:
             if res and ex["resources"].get(res) == cd["id"]:
                 del ex["resources"][res]
             ex["completed"].add(cd["id"])
-            self._log("cue_completed", f"cue {cd['id']} completed")
+            self._log("cue_completed", f"cue {cd['id']} completed",
+                      data={"cue_id": cd["id"], "status": "completed",
+                            "via": cue_type(cd)},
+                      corr=cs.get("corr"))
             if t == "control.transition":
                 return self._enter_scene(p["to_scene"])
             if t == "control.branch":
@@ -823,7 +940,14 @@ class ExperienceDirector:
         if res and ex["resources"].get(res) == cs["def"]["id"]:
             del ex["resources"][res]        # release for the next owner
         ex["completed"].add(cs["def"]["id"])
-        self._log("cue_completed", f"cue {cs['def']['id']} completed")
+        self._log("cue_completed", f"cue {cs['def']['id']} completed",
+                  data={"cue_id": cs["def"]["id"], "status": "completed",
+                        "completion":
+                            cs["def"]["completion"].get("type", "ack"),
+                        "exec_ms": round((self.now() - cs.get(
+                            "dispatched_at", self.now())) * 1000)
+                        if cs.get("dispatched_at") else None},
+                  corr=cs.get("corr"))
         self._pump()                       # completion-driven execution
 
     def _fail_cue(self, cs, why):
@@ -840,7 +964,10 @@ class ExperienceDirector:
         required = cs["def"].get("required")
         self._log("cue_failed", f"cue {cs['def']['id']} failed: {why}",
                   severity="error" if required else "warning",
-                  data={"required": required})
+                  data={"cue_id": cs["def"]["id"], "required": required,
+                        "reason": why,
+                        "attempts": cs["attempts"]},
+                  corr=cs.get("corr"))
         if cs["def"].get("on_failure") == "abort" or \
                 (required and cs["def"].get("on_failure") != "continue"):
             pass                           # handled at scene eval
@@ -925,7 +1052,7 @@ class ExperienceDirector:
                "faulted": "experience_faulted"}[outcome]
         self._log(evt, f"{ex['exp_id']} {outcome}: {reason}",
                   severity="warning" if outcome != "completed" else "info",
-                  data={"outcome": outcome,
+                  data={"outcome": outcome, "reason": reason,
                         "duration_ms": round(
                             (self.now() - ex["started"]) * 1000)})
         result = {"outcome": outcome, "exec_id": ex["id"],

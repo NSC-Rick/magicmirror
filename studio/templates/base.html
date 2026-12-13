@@ -30,6 +30,7 @@
       <div class="sep">Operate</div>
       <a href="/devices/" class="{{ 'active' if request.path.startswith('/devices') }}"><span class="icon">▤</span>Device Manager</a>
       <a href="/health/" class="{{ 'active' if request.path.startswith('/health') }}"><span class="icon">♥</span>System Health</a>
+      <a href="/reports/" class="{{ 'active' if request.path.startswith('/reports') }}"><span class="icon">▤</span>Run Reports</a>
       <a href="/diagnostics/" class="{{ 'active' if request.path.startswith('/diagnostics') }}"><span class="icon">≡</span>Diagnostics</a>
       <a href="/mobile" class="{{ 'active' if request.path == '/mobile' }}"><span class="icon">▢</span>Mobile Remote</a>
       <a href="/settings/" class="{{ 'active' if request.path.startswith('/settings') }}"><span class="icon">⚙</span>Settings</a>

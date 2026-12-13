@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}Run Reports — {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div><h2>Run Reports</h2>
+    <div class="desc">Execution observability — one canonical record per
+      run {% if simulated %}<span class="badge violet">simulated</span>{% endif %}</div></div>
+  <div class="btn-row">
+    <select id="devSel" onchange="location.search='?device_id='+this.value">
+      {% for d in devices_all %}
+      <option value="{{ d.id }}" {{ 'selected' if device and d.id == device.id }}>
+        {{ d.name }} — {{ 'live' if d.mode == 'live' else 'simulated' }}</option>
+      {% endfor %}
+    </select>
+    <button class="btn" onclick="location.reload()">Refresh</button>
+  </div>
+</div>
+
+{% if error %}<div class="card"><span class="badge err">{{ error }}</span></div>{% endif %}
+
+<div class="card">
+  <form method="get" class="btn-row" style="gap:14px;align-items:end">
+    {% if device %}<input type="hidden" name="device_id" value="{{ device.id }}">{% endif %}
+    <div><label>Type</label><select name="type" style="width:170px">
+      <option value="">all</option>
+      {% for t in exec_types %}<option value="{{ t }}"
+        {{ 'selected' if filters.get('type') == t }}>{{ t }}</option>{% endfor %}
+    </select></div>
+    <div><label>Outcome</label><select name="outcome" style="width:140px">
+      <option value="">all</option>
+      {% for o in outcomes %}<option value="{{ o }}"
+        {{ 'selected' if filters.get('outcome') == o }}>{{ o }}</option>{% endfor %}
+    </select></div>
+    <div><label>Experience</label><input name="experience_id"
+      value="{{ filters.get('experience_id') or '' }}" style="width:150px"></div>
+    <div><label>Since (ISO)</label><input name="since"
+      value="{{ filters.get('since') or '' }}" style="width:170px"
+      placeholder="2026-01-01"></div>
+    <div><label>Limit</label><input name="limit" type="number"
+      value="{{ filters.get('limit') or 100 }}" style="width:80px"></div>
+    <button class="btn sm primary" type="submit">Apply</button>
+    <span class="dim">{{ reports|length }} run(s)</span>
+  </form>
+</div>
+
+<div class="card mt">
+  <table class="tbl"><thead><tr>
+    <th>Run</th><th>Started (UTC)</th><th>Type</th><th>Experience</th>
+    <th>Outcome</th><th>Elapsed</th><th>Warn</th><th>Acceptance</th><th></th>
+  </tr></thead><tbody>
+    {% for r in reports %}
+    <tr>
+      <td class="mono">{{ r.run_id or '—' }}
+        {% if r.status in ('in_progress','interrupted','incomplete') %}
+          <span class="badge warn">{{ r.status }}</span>{% endif %}
+        {% if r.simulated %}<span class="badge violet">sim</span>{% endif %}</td>
+      <td class="mono small">{{ (r.started_at or '—')[:19].replace('T',' ') }}</td>
+      <td>{{ r.type }}</td>
+      <td>{{ r.experience_name or r.experience_id or '—' }}
+          {% if r.version %}<span class="dim">v{{ r.version }}</span>{% endif %}</td>
+      <td><span class="badge {{ 'ok' if r.outcome == 'completed' else ('warn' if r.outcome in ('aborted','timed_out','interrupted') else ('err' if r.outcome == 'faulted' else '')) }}">{{ r.outcome or r.status }}</span></td>
+      <td class="mono">{{ '%.1f'|format((r.elapsed_ms or 0)/1000) }}s</td>
+      <td>{{ r.warnings or '' }}</td>
+      <td><span class="badge {{ 'ok' if r.acceptance == 'passed' else ('err' if r.acceptance == 'failed' else ('warn' if r.acceptance == 'conditional' else '')) }}">{{ r.acceptance }}</span></td>
+      <td><a class="btn sm" href="/reports/{{ r.id | urlencode }}?device_id={{ device.id if device }}">Open</a></td>
+    </tr>
+    {% else %}
+    <tr><td colspan="9" class="dim">no runs recorded yet — execute an
+      experience, playback, audio test or interaction session</td></tr>
+    {% endfor %}
+  </tbody></table>
+</div>
+{% endblock %}
