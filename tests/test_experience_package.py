@@ -301,7 +301,9 @@ def test_schema_and_guide_endpoints(client):
 def test_example_packages_validate():
     """The shipped examples must pass the real analyzer."""
     for f in ("docs/examples/minimal-package.json",
-              "docs/examples/onp-001-nice-list-check.json"):
+              "docs/examples/onp-001-nice-list-check.json",
+              "docs/examples/r0073-replacement-fixture.json",
+              "docs/examples/magical-awakening-calibration.json"):
         with open(f) as fh:
             r = analyze_package(json.load(fh), resolve={})
         assert not r["errors"], f"{f}: {r['errors']}"

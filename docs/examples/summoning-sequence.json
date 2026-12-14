@@ -1,0 +1,71 @@
+{
+  "_comment": "Summoning-sequence example — PUT /speech/rules payload (Studio Speech Lab or the runtime API). One phrase summons Santa; each successful summon delivers the NEXT encounter in order. Experience ids must exist as published Director experiences on the target runtime.",
+  "rules": [
+    {
+      "id": "summon-santa",
+      "name": "Summon Santa",
+      "enabled": true,
+      "phrase": "bring santa",
+      "phrases": ["bring santa", "summon santa", "call santa"],
+      "match": "contains",
+      "confidence_min": null,
+      "cooldown_s": 20,
+      "required_state": "dormant",
+      "experience_id": "exp-nice-list-check",
+      "group": {
+        "id": "santa-encounters",
+        "mode": "ordered",
+        "members": [
+          "exp-nice-list-check",
+          "exp-santas-workshop",
+          "exp-reindeer-stables",
+          "exp-elf-council",
+          "exp-sleigh-barn"
+        ],
+        "wrap": false,
+        "cooldown_s": 45,
+        "max_failures": 2,
+        "unavailable_experience_id": "exp-santa-away",
+        "unavailable_cooldown_s": 120
+      }
+    },
+    {
+      "id": "summon-santa-party",
+      "name": "Summon Santa (party mode)",
+      "enabled": false,
+      "phrase": "surprise me santa",
+      "match": "exact",
+      "cooldown_s": 20,
+      "required_state": "dormant",
+      "experience_id": "exp-nice-list-check",
+      "group": {
+        "id": "santa-encounters",
+        "mode": "random",
+        "members": [
+          "exp-nice-list-check",
+          "exp-santas-workshop",
+          "exp-reindeer-stables",
+          "exp-elf-council",
+          "exp-sleigh-barn"
+        ],
+        "cooldown_s": 45,
+        "max_failures": 2,
+        "unavailable_experience_id": "exp-santa-away",
+        "unavailable_cooldown_s": 120
+      }
+    }
+  ],
+  "_operator_runbook": {
+    "sequence_behavior": [
+      "1st summon -> exp-nice-list-check, 2nd -> exp-santas-workshop, ... in member order.",
+      "Only a COMPLETED experience consumes the encounter; an aborted/faulted run leaves the same member next.",
+      "After max_failures consecutive failures the member is recorded 'failed' and the sequence advances — a broken encounter cannot wedge the evening.",
+      "During group cooldown_s or after the last member (wrap=false), the theatrical unavailable experience (exp-santa-away) plays instead of a bare rejection — rate-limited by unavailable_cooldown_s.",
+      "Set wrap=true to restart at member 0 when the sequence is exhausted instead of the unavailable experience.",
+      "mode=random picks from all members but never repeats the immediately previous encounter.",
+      "A second summon while an experience is in flight is rejected group_in_flight — overlapping launches are impossible."
+    ],
+    "reset": "POST /api/speech/groups/reset {\"group_id\": \"santa-encounters\"} clears history (Studio Speech Lab or runtime /speech/groups/reset). Omit group_id to reset all groups. Persists across restart.",
+    "observability": "GET /api/speech/groups shows history, pending, cooldown_remaining_s per group; Run Reports record selection candidates, reason, history and rejected reasons via speech.activation.matched/rejected data.group."
+  }
+}

@@ -176,6 +176,11 @@ class PlaybackTracker:
         self.hw_accel = None  # None=unknown, True/False when detectable
         self.vout_mapped = False  # True only after a real frame mapped —
                                  # distinguishes "active" from "on screen"
+        # presentation-timing observability (long-uptime AV-sync watch):
+        # monotonic stamps for the Playing event and the first mapped
+        # vout frame — playing→vout drift over uptime is a sync suspect
+        self.played_at = None      # mono stamp, verified Playing
+        self.vout_at = None        # mono stamp, first mapped frame
         # Audio truth (defect #005): commissioned device the media path
         # pinned + the playing clip's real audio-track count — silence
         # is diagnosable, not assumed.
@@ -208,6 +213,9 @@ class PlaybackTracker:
             "backend": self.backend,
             "hw_accel": self.hw_accel,
             "vout_mapped": self.vout_mapped,
+            "playing_to_vout_ms": (
+                None if self.played_at is None or self.vout_at is None
+                else round((self.vout_at - self.played_at) * 1e3, 1)),
             "audio_output": self.audio_output,
             "audio_tracks": self.audio_tracks,
         }
@@ -1033,10 +1041,14 @@ class LibVlcBackend(PlayerBackend):
         if name == "playing":
             t.status = C.PB_ACTIVE
             self._item_played_at = time.monotonic()
+            if t.played_at is None:
+                t.played_at = self._item_played_at
             self._schedule_geometry()
         elif name == "vout":
             t.vout_mapped = True   # first frame actually mapped —
                                    # the on-screen truth bit
+            if t.vout_at is None:
+                t.vout_at = time.monotonic()
             log.info("first frame mapped %dms into play",
                      int((time.time() - (t.started_at or
                                          time.time())) * 1000))

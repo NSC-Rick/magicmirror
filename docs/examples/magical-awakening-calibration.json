@@ -1,0 +1,138 @@
+{
+  "package": "magicmirror/experience-package",
+  "package_version": "1.0.0",
+  "exported_at": "2026-12-19T00:00:00Z",
+  "experience": {
+    "id": "magical-awakening-calibration",
+    "name": "Magical Awakening — Ambient Calibration Ritual",
+    "description": "Acceptance fixture for experience-driven ambient calibration (P1a). A magical summoning plays particle effects, then the Mirror performs a quiet-room ambient measurement as an orchestrated cue — voice activation is suspended for the window and restored at the outcome. Success triggers a confirmation chime and visual flourish; a noisy room retries gracefully and falls back to the last valid floor. The Mirror returns to dormant, ready for voice activation. No operator touches Studio in front of guests.",
+    "character_id": "santa",
+    "kind": "directed",
+    "tags": ["commissioning", "fixture", "calibration", "awakening",
+             "interaction", "acceptance"],
+    "intensity": "family"
+  },
+  "character": {
+    "id": "santa",
+    "name": "Santa Claus",
+    "title": "Keeper of the North Pole"
+  },
+  "requirements": {
+    "capabilities_required": ["media", "interaction"],
+    "capabilities_optional": ["audio", "lighting"],
+    "runtime_min": "0.12.0"
+  },
+  "assets": [
+    {"asset_id": "awakening-particles", "name": "Summoning particles",
+     "asset_type": "video", "required": true,
+     "notes": "Looping particle/magic effect — placeholder art acceptable for automated testing."},
+    {"asset_id": "awakening-listening", "name": "Quiet observation loop",
+     "asset_type": "video", "required": true,
+     "notes": "Subtle 'magic is listening' visual shown during the measurement window."},
+    {"asset_id": "awakening-chime", "name": "Confirmation chime + flourish",
+     "asset_type": "video", "required": true,
+     "notes": "Success confirmation — non-looping."},
+    {"asset_id": "awakening-fallback", "name": "Graceful fallback",
+     "asset_type": "video", "required": true,
+     "notes": "Shown when the room is too loud — non-looping."}
+  ],
+  "definition": {
+    "entry_scene": "summoning",
+    "activation": {"auto": false},
+    "capabilities_required": ["media", "interaction"],
+    "max_duration_s": 180, "cooldown_s": 15,
+    "vars": {},
+    "scenes": [
+      {
+        "id": "summoning", "name": "Summoning magical connection",
+        "stage": "anticipation", "completion": "all_cues_done",
+        "next": "observation",
+        "cues": [
+          {"id": "s_particles", "type": "media.play",
+           "params": {"asset_id": "awakening-particles", "loop": true},
+           "required": true},
+          {"id": "s_hold", "type": "control.wait_cues",
+           "params": {"cues": ["s_particles"]},
+           "completion": {"type": "duration_ms", "duration_ms": 3000}}
+        ],
+        "transitions": [],
+        "timeout_s": 15, "timeout_behavior": "next"
+      },
+      {
+        "id": "observation", "name": "Quiet observation + calibration",
+        "stage": "engagement", "completion": "manual",
+        "cues": [
+          {"id": "o_visual", "type": "media.play",
+           "params": {"asset_id": "awakening-listening", "loop": true}},
+          {"id": "o_cal", "type": "interaction.calibrate",
+           "params": {
+             "seconds": 3.0,
+             "timeout_s": 20.0,
+             "retries": 2,
+             "retry_delay_s": 1.0,
+             "min_samples": 10,
+             "max_peak_dbfs": -35.0,
+             "max_contaminated_ms": 250,
+             "unstable_db": 12.0,
+             "suspend_activation": true},
+           "required": true,
+           "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "interaction.calibration_completed",
+           "to_scene": "confirmed"},
+          {"event": "interaction.calibration_failed",
+           "to_scene": "fallback"},
+          {"event": "interaction.calibration_cancelled",
+           "to_scene": "recovery"}
+        ],
+        "timeout_s": 45, "timeout_behavior": "departure"
+      },
+      {
+        "id": "confirmed", "name": "Calibration confirmed",
+        "stage": "engagement", "completion": "all_cues_done",
+        "next": "recovery",
+        "cues": [
+          {"id": "c_chime", "type": "media.play",
+           "params": {"asset_id": "awakening-chime", "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "recovery"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "fallback", "name": "Graceful fallback",
+        "stage": "engagement", "completion": "all_cues_done",
+        "next": "recovery",
+        "cues": [
+          {"id": "f_clip", "type": "media.play",
+           "params": {"asset_id": "awakening-fallback"},
+           "required": true, "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "recovery"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "recovery", "name": "Return to dormant",
+        "stage": "recovery", "completion": "all_cues_done",
+        "cues": [
+          {"id": "r_black", "type": "media.black", "required": true},
+          {"id": "r_audio", "type": "audio.stop",
+           "params": {"fade_out_ms": 500}}
+        ],
+        "timeout_s": 10, "timeout_behavior": "abort"
+      }
+    ]
+  },
+  "notes": {
+    "purpose": "P1a acceptance fixture — ambient calibration as a guest-visible magical ritual rather than an operator action. Validates the calibration cue lifecycle end-to-end: summon → particles → quiet measurement → chime on success / graceful fallback on noise → dormant.",
+    "expected_physical": "During observation: the room must be quiet — the measurement samples only unsuppressed frames (feedback audio excluded). On success: calibration_completed event → chime + flourish → dormant; Run Report calibration section shows prev/resulting ambient, threshold, quality and persisted=true. On a noisy room: calibration_retry then calibration_failed → fallback scene → dormant; prior ambient floor retained.",
+    "expected_report": "Run Report 'calibration' section: started_ms, observe_s/timeout_s, attempts[] with reject_reason + per-attempt quality, outcome, ambient_dbfs/prev_ambient_dbfs/ambient_retained, threshold_dbfs/margin_db, persisted, speech_restored_mode, quality {samples, observed_ms, suppressed_ms, peak_dbfs, spread_db, contaminated_ms}. Journal shows calibration_started/progress/retry/completed as execution-scope events.",
+    "activation_modes": "The cue suspends global voice activation (mode 'suspended') for the measurement window and restores the prior mode at the terminal event — including failure and cancellation paths.",
+    "branches": "interaction.calibration_completed → confirmed; interaction.calibration_failed → fallback; interaction.calibration_cancelled → recovery; observation scene timeout → departure (recovery)."
+  }
+}

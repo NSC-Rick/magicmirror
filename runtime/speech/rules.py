@@ -10,6 +10,8 @@ import re
 import unicodedata
 from difflib import SequenceMatcher
 
+from .sequencer import validate_group
+
 # Word-boundary substring matching needs padding spaces on both sides.
 _WS = re.compile(r"\s+")
 
@@ -38,6 +40,9 @@ RULE_DEFAULTS = {
     "scene_id": None,
     "allow_partial": False,        # partials never activate by default
     "priority": 0,
+    "group": None,                 # optional experience-sequence spec —
+                                   # {id, members[], mode, wrap,
+                                   #  cooldown_s, unavailable_*}
 }
 
 _RULE_BOUNDS = {
@@ -142,6 +147,9 @@ def validate_rule(rule):
     sc = rule.get("scene_id")
     clean["scene_id"] = str(sc) if sc else None
     clean["allow_partial"] = bool(rule.get("allow_partial", False))
+    grp, gerrs = validate_group(rule.get("group"), rid)
+    errors.extend(gerrs)
+    clean["group"] = grp
     return clean, errors
 
 

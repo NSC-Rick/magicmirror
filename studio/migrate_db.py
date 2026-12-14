@@ -51,6 +51,8 @@ ADDITIVE_COLUMNS = [
     ("media_assets", "default_gain", "INTEGER"),
     ("media_assets", "is_dialogue", "BOOLEAN"),
     ("characters", "acoustic_profile", "TEXT"),
+    # Asset revision workflow — prior file content retained for rollback
+    ("media_assets", "revision_history", "TEXT"),
 ]
 
 

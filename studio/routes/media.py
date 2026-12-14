@@ -1,13 +1,16 @@
 import json
 import os
 import uuid
+from datetime import datetime, timezone
 
 from flask import (
     Blueprint, jsonify, render_template, request, send_file,
 )
 
 from ..extensions import db
-from ..models import Character, CharacterResponse, ExperienceStep, MediaAsset
+from ..models import (
+    Character, CharacterResponse, Experience, ExperienceStep, MediaAsset,
+)
 from ..services import media_inspect
 from ..services.adapter import (
     get_adapter, default_device, resolve_runtime_device)
@@ -75,15 +78,18 @@ def serve_raw(key):
 
 # -- JSON API ---------------------------------------------------------------
 
-def _runtime_deployed_ids(device):
-    """Asset ids present on the device's index — the same authoritative
-    deployment check the Control Center uses. Returns None when the
-    runtime is unreachable (status unknown, not 'not deployed')."""
+def _runtime_deployed_map(device):
+    """{asset_id: checksum_sha256|None} for assets on the device's index —
+    the same authoritative deployment check the Control Center uses,
+    extended with content identity so Studio can flag a deployed copy
+    that is an older revision. None when the runtime is unreachable."""
     if not device:
         return None
     try:
-        return {e.get("asset_id") for e in
-                get_adapter(device).assets()
+        return {e.get("asset_id"): (e.get("checksum_sha256")
+                                   or (e.get("meta") or {})
+                                   .get("checksum_sha256"))
+                for e in get_adapter(device).assets()
                 .get("data", {}).get("assets", [])}
     except DeviceError:
         return None
@@ -109,15 +115,23 @@ def api_list():
                   if s in (a.name or "").lower()
                   or s in (a.original_filename or "").lower()
                   or s in " ".join(a.tags_list).lower()]
-    deployed_ids = _runtime_deployed_ids(default_device())
+    deployed_map = _runtime_deployed_map(default_device())
     out = []
     for a in assets:
         d = _serialize(a)
-        d["deployed"] = (None if deployed_ids is None
-                         else a.id in deployed_ids)
+        deployed = None if deployed_map is None else a.id in deployed_map
+        d["deployed"] = deployed
+        # studio-vs-runtime deployment status: a deployed copy whose
+        # checksum differs from Studio's current revision is stale and
+        # needs an explicit transfer — never auto-synced
+        d["deployed_stale"] = (
+            bool(deployed) and deployed_map is not None
+            and bool(a.checksum_sha256)
+            and deployed_map.get(a.id) is not None
+            and deployed_map[a.id] != a.checksum_sha256)
         out.append(d)
     return jsonify(ok({"assets": out,
-                       "runtime": {"reachable": deployed_ids is not None}}))
+                       "runtime": {"reachable": deployed_map is not None}}))
 
 
 @bp.route("/api/upload", methods=["POST"])
@@ -211,18 +225,45 @@ def _meta_payload(asset):
         if asset.default_gain is not None else 100,
         "is_dialogue": bool(asset.is_dialogue),
         "duration_sec": asset.duration_sec,
+        # revision identity — lets the runtime index + Run Reports pin
+        # the exact content a cue played (P2 asset integrity)
+        "version": asset.version or 1,
+        "checksum_sha256": asset.checksum_sha256,
     }
 
 
 def _references(asset_id):
-    """Local references (responses + experience steps) — surfaced to the
-    operator as a warning when reassigning the asset."""
+    """All local references to an asset: character responses, legacy
+    sequence steps AND directed-experience definitions (draft and
+    published — asset refs live inside the compiled scene JSON, which is
+    what the confirmed delete-then-reimport defect slipped past).
+    Returns counts plus per-dependent detail for operator review."""
+    from shared.experience_package import collect_asset_refs
     responses = CharacterResponse.query.filter_by(
         media_asset_id=asset_id).count()
     steps = sum(1 for s in ExperienceStep.query.all()
                 if s.params_dict.get("asset_id") == asset_id)
+    dependents = []
+    for exp in Experience.query.all():
+        hit = {"draft": False, "published": False}
+        try:
+            if asset_id in collect_asset_refs(
+                    exp.definition_dict)["asset_ids"]:
+                hit["draft"] = True
+            if asset_id in collect_asset_refs(
+                    exp.published_dict)["asset_ids"]:
+                hit["published"] = True
+        except Exception:
+            continue
+        if hit["draft"] or hit["published"]:
+            dependents.append({
+                "experience_id": exp.id, "name": exp.name,
+                "status": exp.status or "draft",
+                "in_draft": hit["draft"],
+                "in_published": hit["published"]})
     return {"responses": responses, "experience_steps": steps,
-            "total": responses + steps}
+            "experiences": dependents,
+            "total": responses + steps + len(dependents)}
 
 
 def _sync_to_runtime(asset, device):
@@ -373,20 +414,199 @@ def api_delete(asset_id):
     asset = db.session.get(MediaAsset, asset_id)
     if not asset:
         return jsonify(err(C.ERR_NOT_FOUND, "asset not found")), 404
-    # Dependency validation: responses and experience steps referencing it.
-    refs = CharacterResponse.query.filter_by(media_asset_id=asset_id).count()
-    steps = [s for s in ExperienceStep.query.all()
-             if s.params_dict.get("asset_id") == asset_id]
-    if refs or steps:
-        return jsonify(err(
+    # Referential integrity: refuse deletion while anything references the
+    # asset — responses, sequence steps, or directed definitions (draft or
+    # published). The dependents are returned so the operator can reassign
+    # or retire them; there is no force-delete — use /replace to ship a
+    # revised file under the same asset identity instead.
+    refs = _references(asset.id)
+    if refs["total"]:
+        dep_names = [d["name"] for d in refs["experiences"]]
+        body = err(
             C.ERR_CONFLICT,
-            f"asset is referenced by {refs} response(s) and "
-            f"{len(steps)} experience step(s)",
-        )), 409
+            f"asset is referenced by {refs['responses']} response(s), "
+            f"{refs['experience_steps']} experience step(s)"
+            + (f" and {len(dep_names)} experience definition(s): "
+               + ", ".join(dep_names[:6]) if dep_names else "")
+            + " — reassign or retire the dependents, or use "
+              "/replace to publish a new revision under the same id")
+        body["error"]["details"] = {"references": refs}
+        return jsonify(body), 409
     get_storage().delete(asset.storage_path)
     db.session.delete(asset)
     db.session.commit()
     return jsonify(ok({"deleted": asset_id}))
+
+
+# -- explicit revision workflow -----------------------------------------------
+#
+# Replacing a file used to mean delete + re-import, which minted a NEW
+# asset_id and silently orphaned every cue referencing the old one (the
+# R0092–R0098 defect: published experiences kept playing stale content,
+# editors showed "none selected"). /replace ships revised content under
+# the SAME identity — every reference keeps working; the prior file is
+# archived so /rollback can restore it. Published experiences on the
+# runtime are untouched until an explicit transfer/deploy — Studio never
+# destructive-syncs content.
+
+
+def _archive_revision(asset, storage):
+    """Move the current stored file aside as a retained revision blob."""
+    old_key = asset.storage_path
+    old_path = storage.path_for(old_key)
+    if not old_key or not os.path.exists(old_path):
+        return None
+    rev_key = f"{asset.id}.rev{asset.version or 1}{asset.file_ext or ''}"
+    os.replace(old_path, storage.path_for(rev_key))
+    return rev_key
+
+
+def _revision_entry(asset, storage_key):
+    return {
+        "version": asset.version or 1,
+        "storage_key": storage_key,
+        "checksum_sha256": asset.checksum_sha256,
+        "original_filename": asset.original_filename,
+        "duration_sec": asset.duration_sec,
+        "file_size": asset.file_size,
+        "replaced_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@bp.route("/api/<asset_id>/replace", methods=["POST"])
+def api_replace(asset_id):
+    """Upload revised file content for an existing asset. Identity,
+    references and published definitions are preserved; version bumps,
+    checksum/meta refresh, and the prior file is retained for rollback."""
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset:
+        return jsonify(err(C.ERR_NOT_FOUND, "asset not found")), 404
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return jsonify(err(C.ERR_VALIDATION, "no file provided")), 400
+    original = safe_filename(f.filename)
+    ext = "." + original.rsplit(".", 1)[-1].lower() if "." in original else ""
+    if ext not in C.ALLOWED_EXTENSIONS:
+        return jsonify(err(C.ERR_VALIDATION,
+                           f"unsupported file type '{ext}'")), 400
+    if asset.file_ext and ext != asset.file_ext:
+        return jsonify(err(
+            C.ERR_VALIDATION,
+            f"revision must keep the same container type "
+            f"('{asset.file_ext}'), got '{ext}' — retire and re-import "
+            "for a different format")), 400
+
+    storage = get_storage()
+    rev_key = _archive_revision(asset, storage)
+    key = f"{asset.id}{ext or asset.file_ext or ''}"
+    try:
+        storage.save_stream(f.stream, key)
+    except Exception:
+        # failed store must not strand the asset without a file — put
+        # the archived revision back
+        if rev_key:
+            os.replace(storage.path_for(rev_key),
+                       storage.path_for(asset.storage_path))
+        raise
+    path = storage.path_for(key)
+    checksum = sha256_file(path)
+    size = os.path.getsize(path)
+    meta = media_inspect.inspect(path)
+
+    history = asset.revisions
+    history.append(_revision_entry(asset, rev_key))
+    asset.revision_history = json.dumps(history[-5:])
+    asset.version = (asset.version or 1) + 1
+    asset.storage_path = key
+    asset.original_filename = f.filename
+    asset.name = request.form.get("name") or asset.name
+    asset.checksum_sha256 = checksum
+    asset.file_size = size
+    for f_, v in (("duration_sec", meta["duration_sec"]),
+                  ("width", meta["width"]), ("height", meta["height"]),
+                  ("orientation", meta["orientation"]),
+                  ("codec", meta["codec"]),
+                  ("audio_codec", meta["audio_codec"]),
+                  ("frame_rate", meta["frame_rate"]),
+                  ("aspect_ratio", meta["aspect_ratio"]),
+                  ("has_audio", meta["has_audio"])):
+        if v is not None:
+            setattr(asset, f_, v)
+    # content changed — a deployed copy is stale until retransferred
+    refs = _references(asset.id)
+    asset.sync_state = "pending"
+    db.session.commit()
+    log_event("asset_replaced",
+              f"asset {asset.name} replaced as rev {asset.version}",
+              data={"asset_id": asset.id, "version": asset.version,
+                    "checksum_sha256": checksum,
+                    "references": refs["total"]})
+    return jsonify(ok({
+        "asset": _serialize(asset),
+        "references": refs,
+        "sync": {"state": "pending",
+                 "detail": "content revision — retransfer to deploy"},
+        "warnings": [
+            f"asset is referenced by {refs['total']} dependent(s) — "
+            "published experiences adopt this revision only after an "
+            "explicit transfer/deploy"] if refs["total"] else [],
+    }))
+
+
+@bp.route("/api/<asset_id>/rollback", methods=["POST"])
+def api_asset_rollback(asset_id):
+    """Restore the most recent retained revision — swap the archived file
+    back and roll the version/history forward honestly."""
+    asset = db.session.get(MediaAsset, asset_id)
+    if not asset:
+        return jsonify(err(C.ERR_NOT_FOUND, "asset not found")), 404
+    history = asset.revisions
+    if not history:
+        return jsonify(err(C.ERR_NOT_FOUND,
+                           "no prior revision to restore")), 404
+    prev = history[-1]
+    storage = get_storage()
+    rev_key = prev.get("storage_key")
+    if not rev_key or not storage.exists(rev_key):
+        return jsonify(err(C.ERR_ASSET_MISSING,
+                           "retained revision file is no longer in "
+                           "storage — rollback unavailable")), 410
+    # current content becomes the newest history entry, then the
+    # archived revision is swapped back in
+    cur_key = _archive_revision(asset, storage)
+    history[-1] = _revision_entry(asset, cur_key)
+    os.replace(storage.path_for(rev_key),
+               storage.path_for(asset.storage_path))
+    path = storage.path_for(asset.storage_path)
+    meta = media_inspect.inspect(path)
+    history.append({**prev, "restored_from": prev["version"]})
+    history[-2]["superseded_by"] = prev["version"]
+    asset.revision_history = json.dumps(history[-5:])
+    asset.version = (asset.version or 1) + 1
+    asset.checksum_sha256 = sha256_file(path)
+    asset.file_size = os.path.getsize(path)
+    for f_, v in (("duration_sec", meta["duration_sec"]),
+                  ("width", meta["width"]), ("height", meta["height"]),
+                  ("orientation", meta["orientation"]),
+                  ("codec", meta["codec"]),
+                  ("audio_codec", meta["audio_codec"]),
+                  ("frame_rate", meta["frame_rate"]),
+                  ("aspect_ratio", meta["aspect_ratio"]),
+                  ("has_audio", meta["has_audio"])):
+        if v is not None:
+            setattr(asset, f_, v)
+    asset.sync_state = "pending"
+    db.session.commit()
+    log_event("asset_rollback",
+              f"asset {asset.name} rolled back to rev {prev['version']}",
+              data={"asset_id": asset.id, "version": asset.version,
+                    "restored": prev["version"],
+                    "checksum_sha256": asset.checksum_sha256})
+    return jsonify(ok({"asset": _serialize(asset),
+                       "restored_version": prev["version"],
+                       "sync": {"state": "pending",
+                                "detail": "rollback — retransfer to "
+                                          "deploy"}}))
 
 
 @bp.route("/api/<asset_id>/transfer", methods=["POST"])
@@ -412,6 +632,7 @@ def api_transfer(asset_id):
             "height": asset.height or "",
             "duration_ms": int(asset.duration_sec * 1000) if asset.duration_sec else "",
             "checksum_sha256": asset.checksum_sha256,
+            "version": asset.version or 1,
         })
     except DeviceError as e:
         log_event("api_error",

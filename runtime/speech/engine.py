@@ -32,6 +32,7 @@ from shared import constants as C
 from .providers import make_speech_provider
 from .rules import (default_rules, grammar_phrases, match_transcript,
                     normalize_text, validate_rule, validate_rules)
+from .sequencer import ExperienceSequencer
 
 log = logging.getLogger("runtime.speech")
 
@@ -129,7 +130,8 @@ class SpeechEngine:
                  rules=None, pcm_source=None, playback_active=None,
                  experience_active=None, runtime_state=None,
                  request_activation=None, on_director_event=None,
-                 now=None, auto_tick=True, persist_cb=None):
+                 now=None, auto_tick=True, persist_cb=None,
+                 groups_state=None, rng=None):
         self._lock = threading.RLock()
         self._events = events_log
         self._director_event = on_director_event
@@ -181,6 +183,13 @@ class SpeechEngine:
                           "partials": 0, "finals": 0,
                           "activations": 0, "rejections": 0}
         self._last_event = None
+        # experience sequencing (P1b) — group-bearing rules resolve
+        # their target through the sequencer: ordered/random member
+        # selection, completion history, cooldowns, theatrical
+        # unavailability. Persisted snapshot rides inside .speech.json.
+        self._sequencer = ExperienceSequencer(now=self._now, rng=rng)
+        if groups_state:
+            self._sequencer.restore(groups_state)
         self._stop = threading.Event()
         self._ticker = None
         if auto_tick:
@@ -381,16 +390,42 @@ class SpeechEngine:
                     "rejected", {**base, "reason": reason})
             return {"matched": True, "activated": False,
                     "reason": reason, **base}
+        # experience sequencing (P1b) — a group-bearing rule resolves
+        # WHICH encounter launches here: next-in-sequence / random
+        # pick, or the theatrical 'unavailable' experience during
+        # cooldown/exhaustion. Selection evidence rides the events so
+        # Run Reports show candidates, reason, history and cooldown.
+        sel = None
+        target = rule["experience_id"]
+        if rule.get("group"):
+            sel = self._sequencer.select(rule["group"])
+            base["group"] = sel
+            if sel["selected"] is None:
+                reason = f"group_{sel['reason']}"
+                self._last_match = {"matched": True, "reason": reason,
+                                    **base}
+                if not dry_run:
+                    self._counters["rejections"] += 1
+                    self._emit("speech.activation.rejected",
+                               {**base, "reason": reason})
+                    self._record_journal(
+                        "rejected", {**base, "reason": reason})
+                return {"matched": True, "activated": False,
+                        "reason": reason, **base}
+            target = sel["selected"]
+            base["experience_id"] = target
         if dry_run:
             return {"matched": True, "activated": False,
                     "would_activate": True, **base}
         self._last_match = {"matched": True, **base}
         self._emit("speech.activation.matched", base)
         result = self._request_activation(
-            rule["experience_id"],
+            target,
             {"rule_id": rule["id"], "scene_id": rule["scene_id"],
              "normalized": normalized, "confidence": confidence,
-             "score": m["score"]})
+             "score": m["score"],
+             "group_id": (sel or {}).get("group_id"),
+             "theatrical": bool((sel or {}).get("theatrical"))})
         result = result or {}
         if result.get("outcome") == "activated":
             now = self._now()
@@ -399,8 +434,22 @@ class SpeechEngine:
             self._rule_cooldowns[rule["id"]] = now + rule["cooldown_s"]
             self._active_activation = {
                 "rule_id": rule["id"],
-                "experience_id": rule["experience_id"],
+                "experience_id": target,
                 "exec_id": result.get("exec_id"), "at": now}
+            if sel:
+                # sequence bookkeeping — the pending member only lands
+                # in history when the execution completes (see
+                # handle_exec_event); the theatrical unavailable exp
+                # gets its own re-trigger guard, never consumes
+                self._sequencer.note_activated(
+                    sel["group_id"], target, result.get("exec_id"),
+                    theatrical=sel.get("theatrical"))
+                if sel.get("theatrical"):
+                    self._sequencer.mark_unavailable_shown(
+                        sel["group_id"],
+                        rule["group"].get(
+                            "unavailable_cooldown_s", 120))
+                self._persist()
             self._counters["activations"] += 1
             self._record_journal(
                 "activated", {**base,
@@ -438,6 +487,54 @@ class SpeechEngine:
                 now < self._rule_cooldowns.get(rule["id"], 0.0):
             return "cooldown"
         return None
+
+    # -- experience sequencing: terminal feedback ------------------------------------
+    def handle_exec_event(self, entry):
+        """Runtime event-bus feed — experience terminal events resolve
+        pending group activations. 'completed' consumes the encounter
+        (history + group cooldown); aborted/faulted do NOT silently
+        consume — the member stays next unless it keeps failing."""
+        t = (entry or {}).get("event_type")
+        outcome = {"experience_completed": "completed",
+                   "experience_aborted": "aborted",
+                   "experience_faulted": "faulted"}.get(t)
+        if outcome is None:
+            return
+        eid = ((entry or {}).get("data") or {}).get("exec_id")
+        if not eid:
+            return
+        with self._lock:
+            res = self._sequencer.note_terminal(eid, outcome)
+            if not res:
+                return
+            if res["recorded"] == "completed":
+                grp = self._group_cfg(res["gid"])
+                self._sequencer.mark_completed(
+                    res["gid"], (grp or {}).get("cooldown_s", 0))
+            self._emit("speech.sequence_updated", {
+                "group_id": res["gid"],
+                "experience_id": res["exp_id"],
+                "exec_id": eid, "outcome": outcome,
+                "recorded": res["recorded"]})
+            self._persist()
+
+    def _group_cfg(self, gid):
+        return next((r["group"] for r in self._rules
+                     if (r.get("group") or {}).get("id") == gid), None)
+
+    def reset_group_history(self, group_id=None):
+        """Operator reset — Studio clears encounter history (all groups
+        or one). Persists so restart preserves the reset."""
+        with self._lock:
+            self._sequencer.reset(group_id)
+            self._emit("speech.sequence_reset",
+                       {"group_id": group_id})
+            self._persist()
+            return {"reset": True, "group_id": group_id}
+
+    def group_status(self):
+        with self._lock:
+            return self._sequencer.status()
 
     # -- interaction sessions (reserved 'interaction' mode) -------------------------
     def begin_interaction(self, spec=None, session=None, exec_id=None,
@@ -667,7 +764,11 @@ class SpeechEngine:
             try:
                 self._persist_cb({"config": dict(self._cfg),
                                   "mode": self.mode,
-                                  "rules": list(self._rules)})
+                                  "rules": list(self._rules),
+                                  # encounter history/cooldowns survive
+                                  # restart — reset is an operator act
+                                  "groups":
+                                      self._sequencer.snapshot()})
             except Exception:
                 pass
 
@@ -759,6 +860,7 @@ class SpeechEngine:
                 "transcripts": list(self._transcripts),
                 "journal_size": len(self._journal),
                 "counters": dict(self._counters),
+                "groups": self._sequencer.status(),
                 "cooldown_until": self._cooldown_until,
                 "config_errors": self._cfg_errors,
                 "rule_errors": self._rule_errors,

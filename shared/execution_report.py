@@ -117,6 +117,9 @@ def blank_report(exec_id, run_id, exec_type):
         "media": {"events": [], "av": None},
         "audio": {"events": [], "snapshot": None},
         "interaction": {"sessions": []},
+        # ambient calibration performed inside this execution — null
+        # when none ran; populated from interaction.calibration_*
+        "calibration": None,
         "speech": {"attempts": [], "session": None},
         "events": [],
         "resource_samples": [],
@@ -316,6 +319,10 @@ def milestones(rep):
             "interaction.classified": "response classified",
             "interaction.unrecognized": "response unrecognized",
             "interaction.timeout": "response window expired",
+            "interaction.calibration_completed":
+                "ambient calibration completed",
+            "interaction.calibration_failed":
+                "ambient calibration failed",
             "speech.interaction.matched": "category matched",
         }.get(t)
         if label:

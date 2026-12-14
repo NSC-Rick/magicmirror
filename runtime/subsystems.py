@@ -345,8 +345,12 @@ class InteractionSubsystem(SubsystemAdapter):
         self.ctx = ctx
         self.engine = getattr(ctx, "interaction", None)
         self._speech_session = None
+        self._calib_restore_mode = None   # speech mode captured when a
+        #                                   # calibration cue suspends
+        #                                   # activation
         if self.engine is not None:
             self.engine.on_terminal = self._on_terminal
+            self.engine.on_calibration = self._on_calibration
 
     @property
     def _speech(self):
@@ -369,18 +373,34 @@ class InteractionSubsystem(SubsystemAdapter):
             p.setdefault("exec_id", ctxvars["_exec_id"])
         if t == "interaction.arm":
             r = self.engine.arm(p)
+            if not r.get("armed"):
+                return False, r.get("reason") or "arm rejected"
             self._begin_speech(p, r.get("session"))
             return True, f"armed session {r.get('session')}"
         if t == "interaction.await":
             # adopts the active/just-finished session; arms one when idle
             if self.engine.state == "idle":
                 r = self.engine.arm(p)
+                if not r.get("armed"):
+                    return False, r.get("reason") or "arm rejected"
                 self._begin_speech(p, r.get("session"))
             return True, f"awaiting session {self.engine.session}"
         if t == "interaction.cancel":
             r = self.engine.cancel("cue_cancel")
             self._end_speech("cue_cancel")
             return True, f"cancelled={r.get('cancelled')}"
+        if t == "interaction.calibrate":
+            # ambient measurement as an orchestrated cue — suspend
+            # global voice activation for the measurement window so
+            # feedback audio or chatter can't summon; restored at the
+            # calibration terminal event via the on_calibration hook
+            if p.get("suspend_activation", True):
+                self._suspend_speech()
+            r = self.engine.calibrate(p)
+            if not r.get("calibrating"):
+                self._restore_speech()   # never started — undo suspend
+                return False, r.get("reason") or "calibration rejected"
+            return True, f"calibrating (id {r.get('id')})"
         return False, f"unknown interaction cue {t}"
 
     # -- response-recognition session orchestration ------------------------------
@@ -424,27 +444,83 @@ class InteractionSubsystem(SubsystemAdapter):
                 pass
         self._speech_session = None
 
+    # -- calibration speech-mode orchestration ------------------------------------
+    def _suspend_speech(self):
+        """Suspend global activation for the measurement window —
+        'suspended' keeps capture running (frames still reach the
+        calibration sampler) while recognition is inert."""
+        sp = self._speech
+        if not sp:
+            return
+        try:
+            self._calib_restore_mode = getattr(sp, "mode", None)
+            if self._calib_restore_mode not in (None, "disabled",
+                                                "suspended"):
+                sp.set_mode("suspended")
+            else:
+                # already inert — nothing to restore
+                self._calib_restore_mode = None
+        except Exception:
+            self._calib_restore_mode = None
+
+    def _restore_speech(self):
+        prev = self._calib_restore_mode
+        self._calib_restore_mode = None
+        sp = self._speech
+        if not sp or prev is None:
+            return None
+        try:
+            # don't fight an operator/external mode change
+            if getattr(sp, "mode", None) == "suspended":
+                sp.set_mode(prev)
+            return getattr(sp, "mode", None)
+        except Exception:
+            return None
+
+    def _on_calibration(self, outcome, result):
+        """Engine calibration-terminal hook — runs UNDER the engine
+        lock (bounded only); restores the prior speech activation mode
+        and reports the restoration into the terminal event payload."""
+        restored = self._restore_speech()
+        return {"speech_restored_mode": restored} \
+            if restored is not None else None
+
     def cancel(self, cue):
-        if self.engine and cue.get("type") in (
-                "interaction.arm", "interaction.await"):
+        if not self.engine:
+            return
+        if cue.get("type") in ("interaction.arm", "interaction.await"):
             self.engine.cancel("scene_exit")
             self._end_speech("scene_exit")
+        elif cue.get("type") == "interaction.calibrate":
+            # terminal event fires the on_calibration hook → speech
+            # mode restoration is part of the cancelled outcome
+            self.engine.cancel_calibration("scene_exit")
 
     def is_done(self, cue):
-        if cue.get("type") == "interaction.await" and self.engine:
+        if not self.engine:
+            return None
+        if cue.get("type") == "interaction.await":
             return self.engine.result is not None or None
+        if cue.get("type") == "interaction.calibrate":
+            return (not self.engine.calibrating()) or None
         return None
 
     def cond_ctx(self):
         if not self.engine:
             return {}
         lc = getattr(self.engine, "last_classification", None) or {}
+        cout = getattr(self.engine, "calibration_outcome", None) or {}
         return {"interaction_state": self.engine.state,
                 "interaction_result": self.engine.result,
                 "interaction_category":
                     getattr(self.engine, "category", None),
                 "interaction_text": lc.get("text"),
-                "interaction_confidence": lc.get("confidence")}
+                "interaction_confidence": lc.get("confidence"),
+                "interaction_calibrating": self.engine.calibrating(),
+                "calibration_outcome": cout.get("outcome"),
+                "calibration_ambient_dbfs":
+                    cout.get("ambient_dbfs"),
+                "calibration_reason": cout.get("reason")}
 
     def safe_state(self):
         if self.engine:

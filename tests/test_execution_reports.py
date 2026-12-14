@@ -26,8 +26,8 @@ def recorder(providers=None, store=None, **cfg):
         "config": lambda: {"effective": {}, "sources": {},
                            "overrides": []},
         "environment": lambda: {"host": {"platform": "test"}},
-        "final_state": lambda: {"runtime_state": "DORMANT",
-                                "findings": []},
+        "final_state": lambda eid=None: {"runtime_state": "DORMANT",
+                                         "findings": []},
         "av": lambda: {"comp_ms": 250},
         "audio": lambda: {"instances": []},
         "definition": lambda eid: None,
@@ -602,9 +602,11 @@ def test_mixer_stats_delta_attribution():
     exec_events(evts)
     drain(rec)
     au = rec.get("e1")["audio"]
-    # calls: init mstats(#1->3), finalize audio snapshot(#2), end(#3->9)
-    assert au["mixer_stats_delta"]["src_underruns"] == 6
-    assert au["mixer_stats_delta"]["frames"] == 200
+    # calls: close-time audio snapshot(#1->3), init mstats start(#2->6),
+    # mstats end(#3->9) — start precedes end even for a record finalized
+    # before its deferred init ran
+    assert au["mixer_stats_delta"]["src_underruns"] == 3
+    assert au["mixer_stats_delta"]["frames"] == 100
 
 
 def test_verified_cleanup_snapshot():
@@ -742,3 +744,165 @@ def test_media_identity_mismatch_warns_and_records_transition():
     tr = rep["media"]["item_transitions"]
     assert tr and tr[-1]["expected_item"] == 1
     assert tr[-1]["observed_item"] == 0
+
+
+# ------------------------------------------------ exec isolation (P2b) ---
+def test_post_context_foreign_exec_events_do_not_mutate_structured():
+    """R0093–R0096: a later execution's events landing inside the
+    post-close context window journaled as context but ALSO mutated
+    this record's structured timeline. Owned-only collection now."""
+    rec, evts = recorder()
+    exec_events(evts, eid="e1")
+    # e2's lifecycle events arrive after e1's terminal — context window
+    evts.log("experience_started", "e2 started", source="director",
+             data={"exec_id": "e2", "exp_id": "exp1", "exp_name": "T",
+                   "version": 1, "trigger": {"kind": "api"}})
+    evts.log("scene_entered", "e2 scene", source="director",
+             data={"exec_id": "e2", "scene_id": "e2s1"})
+    evts.log("cue_started", "e2 cue", source="director",
+             data={"exec_id": "e2", "cue_id": "e2c1",
+                   "cue": "media.play"})
+    evts.log("experience_completed", "e2 done", source="director",
+             data={"exec_id": "e2", "outcome": "completed"})
+    drain(rec)
+    drain(rec)
+    rep = rec.get("e1")
+    # e1's structured timeline still contains only ITS scene/cue
+    assert [s["scene_id"] for s in rep["timeline"]["scenes"]] == ["s1"]
+    assert [c["cue_id"] for c in rep["timeline"]["cues"]] == ["c1"]
+    # e2's events DO appear in e1's journal — as flagged context
+    e2_ctx = [e for e in rep["events"]
+              if e.get("foreign_execution") == "e2"]
+    assert e2_ctx
+    assert all(e["scope"] == "context" for e in e2_ctx)
+
+
+def test_close_time_av_snapshot_not_later_execs_instance():
+    """R0096: the finalized A/V snapshot reflected an audio instance
+    armed by the NEXT execution — close-time snapshots must capture
+    this execution's tail state, taken before heavy init probes."""
+    snaps = iter([
+        {"instances": [{"id": "a96", "exec_id": "e1"}]},
+        {"instances": [{"id": "a97", "exec_id": "e2"}]},
+    ])
+    rec, evts = recorder(
+        providers={
+            "audio": lambda: next(snaps),
+            # heavy env probe runs after the close snapshot — simulates
+            # the init cost that previously delayed snapshot capture
+            "environment": lambda: {"slow": True}})
+    exec_events(evts, eid="e1")
+    drain(rec)
+    rep = rec.get("e1")
+    # first audio snapshot (taken at finalize start) — e1's instance
+    assert rep["audio"]["snapshot"]["instances"][0]["id"] == "a96"
+
+
+def test_manual_playback_ignores_directed_exec_media_events():
+    """A manual playback record must not own playback_*/media.* events
+    carrying a directed execution's exec_id."""
+    rec, evts = recorder()
+    evts.log("playback_started", "manual", source="media",
+             data={"gen": 1, "status": "active", "loop": False})
+    evts.log("playback_started", "exec play", source="media",
+             data={"gen": 2, "status": "active", "exec_id": "e9"})
+    evts.log("media.item_transitions", "exec item", source="media",
+             data={"exec_id": "e9", "item_index": 0})
+    evts.log("playback_completed", "manual done", source="media",
+             data={"gen": 1})
+    drain(rec)
+    rows = rec.list()
+    assert len(rows) == 1
+    rep = rec.get(rows[0]["id"])
+    # the exec-owned events journaled as context, flagged foreign
+    foreign = [e for e in rep["events"]
+               if e.get("foreign_execution") == "e9"]
+    assert foreign
+    # and none landed in structured media transitions
+    assert not any(t.get("item_index") == 0
+                   for t in rep["media"]["item_transitions"])
+    # no execution-scope journal rows claimed e9's events
+    assert not any(e["scope"] == "execution" and
+                   (e.get("data") or {}).get("exec_id") == "e9"
+                   for e in rep["events"])
+
+
+# -------------------------------------------- final-state completeness ---
+def test_final_state_provider_receives_exec_id_and_populates():
+    """Empty final_state in R0092–R0097 was a signature bug: the
+    provider was zero-arg while the recorder passed exec_id — the
+    TypeError was swallowed and every report finalized empty."""
+    seen = []
+
+    def fs(eid=None):
+        seen.append(eid)
+        return {"runtime_state": "DORMANT", "findings": [],
+                "director": {"state": "idle"}}
+
+    rec, evts = recorder(providers={"final_state": fs})
+    exec_events(evts)
+    drain(rec)
+    rep = rec.get("e1")
+    assert rep["final_state"]["runtime_state"] == "DORMANT"
+    assert rep["final_state"]["director"]["state"] == "idle"
+    assert "e1" in seen
+
+
+def test_final_state_unavailable_is_explicit_not_empty():
+    """A missing/failed final_state snapshot must read as unavailable
+    evidence — never silently masquerade as verified clean."""
+    rec, evts = recorder(providers={"final_state": lambda eid=None: None})
+    exec_events(evts)
+    drain(rec)
+    rep = rec.get("e1")
+    assert rep["final_state"]["available"] is False
+    assert rep["final_state"]["findings"]
+    assert any("final-state snapshot unavailable" in w
+               for w in rep["warnings"])
+
+
+def test_calibration_recorded_in_report():
+    """P1a Run Report fields: start/complete, prev+resulting ambient,
+    sample quality, threshold, rejection reason, retries, persistence
+    outcome, mode restoration."""
+    rec, evts = recorder()
+    def pre():
+        evts.log("interaction.calibration_started", "cal start",
+                 source="interaction",
+                 data={"exec_id": "e1", "calibration_id": 1,
+                       "observe_s": 3.0, "timeout_s": 20.0,
+                       "attempts_planned": 3,
+                       "prev_ambient_dbfs": -60.0})
+        evts.log("interaction.calibration_retry", "retry",
+                 source="interaction",
+                 data={"exec_id": "e1", "calibration_id": 1,
+                       "attempt": 2, "reject_reason":
+                       "speech_or_noise_detected", "samples": 41,
+                       "peak_dbfs": -22.0, "contaminated_ms": 300})
+        evts.log("interaction.calibration_completed", "cal done",
+                 source="interaction",
+                 data={"exec_id": "e1", "calibration_id": 1,
+                       "outcome": "completed",
+                       "ambient_dbfs": -55.2,
+                       "prev_ambient_dbfs": -60.0,
+                       "threshold_dbfs": -44.9, "margin_db": 10.3,
+                       "attempts": 2, "persisted": True,
+                       "speech_restored_mode": "armed",
+                       "samples": 57, "observed_ms": 3000,
+                       "suppressed_ms": 450, "peak_dbfs": -48.0,
+                       "spread_db": 4.2, "contaminated_ms": 0})
+    exec_events(evts, pre_terminal=pre)
+    drain(rec)
+    rep = rec.get("e1")
+    cal = rep["calibration"]
+    assert cal["outcome"] == "completed"
+    assert cal["prev_ambient_dbfs"] == -60.0
+    assert cal["ambient_dbfs"] == -55.2
+    assert cal["threshold_dbfs"] == -44.9
+    assert cal["persisted"] is True
+    assert cal["speech_restored_mode"] == "armed"
+    assert cal["attempts"][-1]["reject_reason"] == \
+        "speech_or_noise_detected"
+    assert cal["quality"]["samples"] == 57
+    assert cal["quality"]["suppressed_ms"] == 450
+    assert validate_report(rep) == []

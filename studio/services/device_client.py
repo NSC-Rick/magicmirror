@@ -330,6 +330,13 @@ class RuntimeClient:
     def speech_models(self):
         return self._request("GET", "/speech/models")
 
+    def speech_groups(self):
+        return self._request("GET", "/speech/groups")
+
+    def speech_groups_reset(self, group_id=None):
+        return self._request("POST", "/speech/groups/reset",
+                             json={"group_id": group_id})
+
     def speech_mode(self, mode):
         return self._request("POST", "/speech/mode",
                              json={"mode": mode})

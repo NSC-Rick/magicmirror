@@ -1,14 +1,17 @@
 # Guest Interaction Engine — shared contract, v0.7.0
-# INTERACTION_CONTRACT_VERSION = "1.1.0" (shared/constants/__init__.py)
+# INTERACTION_CONTRACT_VERSION = "1.2.0" (shared/constants/__init__.py)
 # 1.1.0: response classification — interaction.arm/await accept a
 # params.responses spec; the session then ends in classified /
 # unrecognized / timeout instead of bare response_complete.
+# 1.2.0: interaction.calibrate cue — experience-driven ambient
+# calibration; async, quiet-room qualified, bounded timeout, prior
+# calibration preserved on failure/cancel.
 contract: interaction
-version: "1.1.0"
+version: "1.2.0"
 runtime_min: "0.7.0"
 
 subsystem: interaction
-cue_types: [arm, await, cancel]
+cue_types: [arm, await, cancel, calibrate]
 resource: microphone            # interaction.* cues share one mic resource
 
 session_params:
@@ -52,7 +55,61 @@ events:
   - interaction.timeout         # data.reason: no_response|max_duration
   - interaction.cancelled
   - interaction.error
-  - interaction.device          # data.kind: disconnected|reconnected
+  - interaction.device
+  # ambient calibration (contract 1.2.0) — all carry data.exec_id and
+  # data.calibration_id when experience-driven
+  - interaction.calibration_started    # {observe_s, timeout_s,
+                                       #  attempts_planned,
+                                       #  max_peak_dbfs,
+                                       #  prev_ambient_dbfs,
+                                       #  threshold_dbfs}
+  - interaction.calibration_progress   # {attempt, observed_ms,
+                                       #  observe_ms, samples,
+                                       #  suppressed_ms, deadline_in_s}
+  - interaction.calibration_retry      # {attempt, attempts_planned,
+                                       #  reject_reason, retry_in_s}
+  - interaction.calibration_retry_wait_over  # {attempt} — next window opens
+  - interaction.calibration_completed  # {ambient_dbfs,
+                                       #  prev_ambient_dbfs,
+                                       #  threshold_dbfs, margin_db,
+                                       #  sensitivity, attempts,
+                                       #  persisted, + quality}
+  - interaction.calibration_failed     # {reason: insufficient_samples|
+                                       #  speech_or_noise_detected|
+                                       #  unstable_level|timeout|
+                                       #  no_quiet_window,
+                                       #  ambient_retained, + quality}
+  - interaction.calibration_cancelled  # {reason}
+  # quality block on terminal events: {samples, observed_ms,
+  #   suppressed_ms, peak_dbfs, spread_db, contaminated_ms}
+
+calibration:
+  # interaction.calibrate cue — the Director plays magical particles
+  # while the mic measures the quiet room. Async: never blocks the
+  # Director or media engine; the existing capture pipeline is reused
+  # (no competing capture process); activation-mode recognition is
+  # suspended for the window and restored afterwards.
+  params:                        # all optional, bounds-clamped
+    seconds: 3.0                 # observation window, 0.5..30
+    timeout_s: 20.0              # bounded deadline incl. retries, 2..120
+    retries: 2                   # additional attempts on rejection, 0..5
+    retry_delay_s: 1.0           # settle pause between attempts
+    min_samples: 10              # unsuppressed frames required
+    max_peak_dbfs: -35.0         # ceiling — a frame above this is
+                                 # speech/noise, not ambient
+    max_contaminated_ms: 250     # tolerated ceiling-breach per attempt
+    unstable_db: 12.0            # p90-p10 spread ceiling
+  semantics:
+    - samples are 75th-percentile floor of the qualified window
+    - a rejected attempt retries after retry_delay_s, else fails;
+      the prior valid ambient_dbfs is preserved either way
+    - measured ambient persists via update_config → ambient_dbfs;
+      the effective threshold recomputes immediately
+    - calibration feedback audio must be routed so it cannot
+      contaminate the measurement window (suppressed frames are
+      excluded from the sample set)
+  completion: terminal event is completed | failed | cancelled —
+              wire scene transitions on those, not on progress          # data.kind: disconnected|reconnected
 
 condition_fields: [interaction_state, interaction_result,
                    interaction_category,        # classified category
@@ -77,12 +134,17 @@ config:
                                        # window preserved
 
 api:
-  - GET  /interaction/status
+  - GET  /interaction/status             # includes calibration state
   - GET  /interaction/devices
   - GET|POST /interaction/config
-  - POST /interaction/arm
+  - POST /interaction/arm                # refused while calibrating
   - POST /interaction/cancel
-  - POST /interaction/calibrate
+  - POST /interaction/calibrate          # engine-owned calibration —
+                                         # persists ambient_dbfs via
+                                         # update_config (fix: the v0.7
+                                         # provider-only path dropped
+                                         # the result → R0103 null
+                                         # ambient after restart)
   - POST /interaction/simulate           # simulated provider only
 
 privacy: raw guest audio is never persisted — RMS level statistics only

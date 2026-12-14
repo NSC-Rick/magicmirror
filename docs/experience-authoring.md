@@ -42,7 +42,32 @@ Two selection modes:
   character-driven variation.
 
 A cue whose asset is missing or unsynced is flagged on the card and by
-validation.
+validation. *Missing* (a referenced asset that was deleted or never
+deployed) is reported distinctly from *never assigned* (the cue has no
+`asset_id` at all) — publish refuses either, and deleting a referenced
+asset is blocked until its dependents are reassigned; use
+**Replace** on the asset card to ship revised content under the same
+identity.
+
+### Interaction cues
+
+`interaction.arm` / `interaction.await` open a guest response session
+(detection-only, or classifying with a `responses` spec).
+`interaction.calibrate` runs an **ambient calibration inside the
+experience** — e.g. a magical-awakening ritual: the room is asked for
+quiet, the Mirror measures the ambient floor asynchronously
+(`seconds` observation window, `timeout_s` bound, `retries`), rejects
+speech-contaminated or unstable samples, and preserves the previous
+valid calibration if the attempt fails or is cancelled. Terminal
+events — `interaction.calibration_completed` /
+`_failed` / `_cancelled` — drive scene transitions (confirmation
+chime on success, graceful retry/fallback on noise);
+`interaction.calibration_progress` can animate a "magic is listening"
+indicator. Calibration suspends voice activation for the window and
+restores the prior mode afterwards; `arm` cues are refused while a
+calibration is running. See
+`docs/examples/magical-awakening-calibration.json` for a complete
+ritual package.
 
 ### Lighting / audio cues
 

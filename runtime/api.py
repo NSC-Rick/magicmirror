@@ -653,16 +653,29 @@ def create_api(runtime):
 
     @bp.route("/interaction/calibrate", methods=["POST"])
     def interaction_calibrate():
-        """Ambient noise calibration — provider samples the room for
-        `seconds` then adopts the ambient floor. Async; result lands in
-        status.provider.ambient_dbfs."""
+        """Ambient noise calibration — engine-orchestrated so the
+        accepted floor flows through update_config and PERSISTS (R0103:
+        provider-level calibrate dropped the result at restart, leaving
+        threshold = -60 + margin). Async; progress/terminal events land
+        as interaction.calibration_* in the journal."""
         p = request.get_json(force=True, silent=True) or {}
         try:
             secs = float(p.get("seconds", 2.0))
         except (TypeError, ValueError):
             return fail(C.ERR_VALIDATION, "seconds must be numeric")
-        return respond(runtime.interaction.provider.calibrate(
-            seconds=secs), 202)
+        r = runtime.interaction.calibrate(
+            {"seconds": secs,
+             "retries": int(p.get("retries", 0)),
+             "timeout_s": float(p.get("timeout_s", 15.0))})
+        if not r.get("calibrating"):
+            return fail("calibration_rejected",
+                        r.get("reason") or "rejected", 409)
+        return respond(r, 202)
+
+    @bp.route("/interaction/calibrate/cancel", methods=["POST"])
+    def interaction_calibrate_cancel():
+        return respond(
+            runtime.interaction.cancel_calibration("api"))
 
     @bp.route("/interaction/simulate", methods=["POST"])
     def interaction_simulate():
@@ -817,6 +830,24 @@ def create_api(runtime):
     def speech_journal():
         limit = min(int(request.args.get("limit", 100)), 500)
         return respond({"events": runtime.speech.journal(limit)})
+
+    @bp.route("/speech/groups", methods=["GET"])
+    def speech_groups():
+        """Encounter-sequence state — history, cooldowns, pending
+        selections per group (P1b observability)."""
+        return respond({"groups": runtime.speech.group_status()})
+
+    @bp.route("/speech/groups/reset", methods=["POST"])
+    def speech_groups_reset():
+        """Operator reset of encounter history — one group or all.
+        Persists; restart preserves the reset."""
+        p = request.get_json(force=True, silent=True) or {}
+        res = runtime.speech.reset_group_history(p.get("group_id"))
+        runtime.events.log("speech_groups_reset",
+                           "encounter history reset",
+                           correlation_id=_correlation(),
+                           data={"group_id": p.get("group_id")})
+        return respond(res)
 
     @bp.route("/experiences/log", methods=["GET"])
     def exp_director_log():

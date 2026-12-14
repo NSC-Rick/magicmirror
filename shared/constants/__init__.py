@@ -552,7 +552,10 @@ AUDIO_MIN_RUNTIME_VERSION = "0.5.0"
 # Versioned shared interaction contract — bump on cue/event changes.
 # 1.1.0: response classification — interaction.arm/await accept a
 # params.responses spec; classified/unrecognized terminal events.
-INTERACTION_CONTRACT_VERSION = "1.1.0"
+# 1.2.0: interaction.calibrate cue — experience-driven ambient
+# calibration (async, quiet-room qualified, bounded timeout, prior
+# calibration preserved on failure/cancel).
+INTERACTION_CONTRACT_VERSION = "1.2.0"
 
 # First runtime release exposing the /interaction/* surface.
 INTERACTION_MIN_RUNTIME_VERSION = "0.7.0"
@@ -570,6 +573,14 @@ INTERACTION_EVENTS = [
     "interaction.unrecognized", "interaction.timeout",
     "interaction.cancelled", "interaction.error",
     "interaction.device",
+    # ambient calibration (contract 1.2.0)
+    "interaction.calibration_started",
+    "interaction.calibration_progress",
+    "interaction.calibration_retry",
+    "interaction.calibration_retry_wait_over",
+    "interaction.calibration_completed",
+    "interaction.calibration_failed",
+    "interaction.calibration_cancelled",
 ]
 
 # Declarative response-classification spec carried on
@@ -598,7 +609,10 @@ AUDIO_CATEGORIES = [
 # Versioned shared speech contract — bump on mode/event/rule changes.
 # 1.1.0: interaction mode implemented — session-scoped response
 # recognition (begin_interaction/end_interaction).
-SPEECH_CONTRACT_VERSION = "1.1.0"
+# 1.2.0: experience groups on activation rules — ordered/random
+# summoning sequences with encounter history, cooldowns and the
+# theatrical-unavailable experience; sequence lifecycle events.
+SPEECH_CONTRACT_VERSION = "1.2.0"
 
 # First runtime release exposing the /speech/* surface.
 SPEECH_MIN_RUNTIME_VERSION = "0.8.0"
@@ -633,6 +647,8 @@ SPEECH_EVENTS = [
     "speech.interaction.session_started",
     "speech.interaction.session_ended",
     "speech.interaction.matched", "speech.interaction.unmatched",
+    # experience sequencing (contract 1.2.0)
+    "speech.sequence_updated", "speech.sequence_reset",
 ]
 
 # Conservative startup ceilings (percent).

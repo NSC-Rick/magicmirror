@@ -2775,7 +2775,9 @@ def test_scene_transition_keeps_held_frame_until_next_maps(
     assert eng.tracker.status == "active"
     b_src = eng._av.src
     # B's source delivers completely — the seam didn't truncate audio.
-    assert _wait(lambda: b_src.state == "finished", timeout=8)
+    # Real-mixer decode at a 20 ms frame cadence needs generous headroom
+    # inside the full suite (loaded CI stalls starve the mixer thread).
+    assert _wait(lambda: b_src.state == "finished", timeout=20)
     row = next((s for s in aeng.backend.mixer.history
                 if s.id == b_src.id), b_src)
     assert row.end_reason == "eof"

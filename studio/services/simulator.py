@@ -503,8 +503,11 @@ class SimulatedRuntime:
                    "simulated": True})
 
     def interaction_calibrate(self, seconds=2.0):
-        return ok({**self.interaction.provider.calibrate(
-            seconds=float(seconds)), "simulated": True})
+        # engine-orchestrated (not provider-level) — the accepted floor
+        # applies + persists through update_config, and the Lab sees
+        # the same interaction.calibration_* event stream as Runtime
+        return ok({**self.interaction.calibrate(
+            {"seconds": float(seconds)}), "simulated": True})
 
     def interaction_simulate(self, action=None, **kw):
         prov = self.interaction.provider
@@ -580,6 +583,14 @@ class SimulatedRuntime:
         if not res.get("deleted"):
             return err("not_found", f"rule '{rule_id}' not found")
         return ok({**res, "simulated": True})
+
+    def speech_groups(self):
+        return ok({"groups": self.speech.group_status(),
+                   "simulated": True})
+
+    def speech_groups_reset(self, group_id=None):
+        return ok({**self.speech.reset_group_history(group_id),
+                   "simulated": True})
 
     def speech_test(self, text):
         return ok({**self.speech.test_match(text), "simulated": True})

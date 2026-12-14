@@ -42,6 +42,7 @@ class MediaAsset(db.Model):
     enabled = db.Column(db.Boolean, default=True)
     sync_state = db.Column(db.String(20), default="local")
     version = db.Column(db.Integer, default=1)
+    revision_history = db.Column(db.Text, default="[]")  # prior revisions
     uploaded_at = db.Column(db.DateTime, default=utcnow)
     storage_path = db.Column(db.String(512), default="")
     checksum_sha256 = db.Column(db.String(64), default="")
@@ -56,6 +57,13 @@ class MediaAsset(db.Model):
     @tags_list.setter
     def tags_list(self, value):
         self.tags = json.dumps(value or [])
+
+    @property
+    def revisions(self):
+        try:
+            return json.loads(self.revision_history or "[]")
+        except (ValueError, TypeError):
+            return []
 
     def to_dict(self):
         return {
@@ -89,6 +97,7 @@ class MediaAsset(db.Model):
             "enabled": self.enabled,
             "sync_state": self.sync_state or "local",
             "version": self.version,
+            "revisions": self.revisions,
             "uploaded_at": self.uploaded_at.isoformat() if self.uploaded_at else None,
             "checksum_sha256": self.checksum_sha256,
             "preview_url": f"/media/file/{self.id}",

@@ -58,25 +58,42 @@ record:
   audio: per-instance events[] {instance,bus,exec_id,owner,embedded,
     loop,gain,underruns} + mixer snapshot at finalize +
     mixer_stats_start/_end/_delta exec-scoped attribution
-    (mixer.history is cumulative boot-to-now, never per-exec)
+    (mixer.history is cumulative boot-to-now, never per-exec);
+    source rows also carry arm_to_first_frame_ms (gate release →
+    first audible frame) and mixer stats carry write_gap_max_ms —
+    pacing evidence for the long-uptime AV-sync watch
   interaction: sessions[] {session,armed/listening stamps,threshold_dbfs,
     margin_db,ambient_dbfs,peak levels,speech duration,outcome,
     category,cancellation} + speech_evidence {speech_starts,
     qualified_utterances,discarded_starts,peak_dbfs,total_speech_ms} on
     terminal outcomes + unmatched_utterance evidence events — silence
     vs a completed-unmatched utterance stays distinguishable
+  calibration: ambient calibration performed inside the execution —
+    outcome, measured vs previous ambient_dbfs, effective threshold,
+    sample quality {samples, suppressed_ms, peak_dbfs, spread_db,
+    contaminated_ms}, attempts, rejection reason, persistence +
+    speech-mode restore (interaction.calibration_* events)
   speech: attempts[] {text,normalized,confidence,score,category,
-    candidates[],reason,elapsed_ms} + session {grammar,from/to modes,
-    restored_mode,ended_ms — exec_id-attributed, reconciled even when
-    the session ends inside the post-close context tail}
+    candidates[],reason,elapsed_ms,group?} + session {grammar,from/to
+    modes,restored_mode,ended_ms — exec_id-attributed, reconciled even
+    when the session ends inside the post-close context tail};
+    group-bearing activation rules record selection evidence on each
+    attempt's data.group {group_id,candidates,selected,reason,
+    history,cooldown_remaining_s}
   events: unified journal — seq,ts(UTC),elapsed_ms,source,type,severity,
-    scope(execution|context),exec_id,scene_id,correlation_id,data
+    scope(execution|context|context_foreign_exec),exec_id,scene_id,
+    correlation_id,data — context_foreign_exec labels ambient events
+    provably owned by a different execution (kept for evidence, never
+    merged into this record's structured fields)
   resource_samples: bounded {elapsed_ms,cpu_percent,memory_percent,
     cpu_temp_c} at sample_interval_s cadence + min/max/avg summary
   final_state: subsystem snapshot + findings[] at close;
     final_state_verified = second snapshot after verify_delay_s (1.5 s)
     + cleanup{resolved,persistent,new} reconciliation — termination
-    vs verified cleanup stay distinguishable
+    vs verified cleanup stay distinguishable; clock{} records uptime
+    and wall-vs-monotonic divergence since process start (NTP steps /
+    suspend — the long-uptime AV-sync clock probe); tracker snapshots
+    carry playing_to_vout_ms presentation latency
   observations: operator-entered evidence (expected/observed behavior,
     guest response, lip-sync, artifacts, acceptance, notes) — kept
     distinct from runtime-measured evidence

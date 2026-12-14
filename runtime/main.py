@@ -255,6 +255,8 @@ class RuntimeContext:
                         (saved_speech.get("config") or {}):
                     scfg["mode"] = saved_speech["mode"]
             saved_rules = saved_speech.get("rules")
+        # encounter sequencing survives restart — reset is deliberate
+        saved_groups = (saved_speech or {}).get("groups")
         self.speech = self._init_optional(
             "speech_engine",
             lambda: create_speech_engine(
@@ -268,6 +270,7 @@ class RuntimeContext:
                     and self.director._exec is not None),
                 runtime_state=lambda: self.sm.state,
                 request_activation=self._speech_activation,
+                groups_state=saved_groups,
                 persist_cb=lambda s: self._save_json(
                     self._speech_file, s)),
             fallback=lambda: None,
@@ -276,6 +279,11 @@ class RuntimeContext:
             degraded_detail=lambda e:
             f"provider={e.provider.name}"
             + (", simulated" if e.provider.simulated else ""))
+        if getattr(self, "speech", None):
+            # exec terminal events resolve pending encounter-sequence
+            # selections — completed consumes the encounter; aborted /
+            # faulted never silently does
+            self.events.add_listener(self.speech.handle_exec_event)
         # System Health & Diagnostics Engine — runtime-owned collection;
         # persists fault journal + metrics to SQLite under media_dir and
         # keeps monitoring with Studio closed.
@@ -338,7 +346,7 @@ class RuntimeContext:
                 "config": lambda: config_snapshot(self),
                 "environment":
                     lambda: environment_snapshot(self, self._env_cache),
-                "final_state": lambda: final_state(self),
+                "final_state": lambda eid=None: final_state(self, eid),
                 "av": lambda: (lambda av: av.snapshot() if av else None)(
                     getattr(self.media, "_av", None)),
                 "audio": lambda: self.audio.snapshot(),

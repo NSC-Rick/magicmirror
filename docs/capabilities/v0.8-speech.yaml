@@ -1,9 +1,12 @@
 # Speech Recognition Engine — shared contract, v0.8.0
-# SPEECH_CONTRACT_VERSION = "1.1.0" (shared/constants/__init__.py)
+# SPEECH_CONTRACT_VERSION = "1.2.0" (shared/constants/__init__.py)
 # 1.1.0: interaction mode implemented — scene-scoped response
 # recognition driven by the GIE's classify sessions.
+# 1.2.0: experience groups on activation rules — ordered/controlled-
+# random summoning sequences with encounter history, cooldowns and a
+# theatrical-unavailable experience; operator reset; persisted.
 contract: speech
-version: "1.1.0"
+version: "1.2.0"
 runtime_min: "0.8.0"
 
 subsystem: speech_recognition
@@ -43,6 +46,10 @@ events:
                                     #        text, confidence}
   - speech.interaction.unmatched    # data: {text, confidence, reason:
                                     #        no_match|confidence|ambiguous}
+  - speech.sequence_updated         # data: {group_id, experience_id,
+                                    #        exec_id, outcome, recorded}
+  - speech.sequence_reset           # data: {group_id|null} — operator
+                                    #        reset of encounter history
 
 interaction_mode:
   # opened by begin_interaction(spec, session, listening, on_classify)
@@ -78,6 +85,9 @@ rejection_reasons:
   - state:<runtime_state>           # required_state not satisfied
   - confidence                      # confidence_min not met
   - cooldown                        # global or per-rule cooldown active
+  - group_<reason>                  # group_in_flight | group_cooldown |
+                                    # group_sequence_complete |
+                                    # group_no_members
   - <director code>                 # e.g. busy | not_found — Director's own verdict
 
 rule_schema:
@@ -98,6 +108,56 @@ rule_schema:
   allow_partial: false              # partials never activate by default
   priority: 0                       # higher wins on competing matches
   experience_id: string             # required — Director target
+  group: null                       # optional experience group (below)
+
+# Experience group — repeated summons deliver a SEQUENCE of distinct
+# encounters instead of the same experience every time (contract 1.2.0).
+# Backwards compatible: rules without `group` behave exactly as before.
+group_schema:
+  id: string                        # required — group identity
+  members: [experience_ids]         # required, ordered for mode=ordered
+  mode: ordered                     # ordered | random (never immediate
+                                    # repeat in either mode)
+  cooldown_s: 0                     # group-level cooldown after a
+                                    # completed encounter
+  wrap: false                       # ordered only — restart at member 0
+                                    # when the sequence is exhausted;
+                                    # else selection rejects
+                                    # group_sequence_complete
+  max_failures: 2                   # consecutive failed/aborted
+                                    # attempts at the pending member
+                                    # before it is recorded 'failed'
+                                    # and the sequence advances —
+                                    # failure NEVER silently consumes
+                                    # an encounter
+  unavailable_experience_id: null   # theatrical cooldown/exhaustion
+                                    # experience — launched instead of
+                                    # rejecting when the group is on
+                                    # cooldown or exhausted
+  unavailable_cooldown_s: 120       # re-trigger guard so the
+                                    # unavailable experience cannot
+                                    # spam-fire on repeated summons
+
+selection_evidence:
+  # speech.activation.matched / .rejected carry data.group:
+  # {group_id, reason, candidates, history, cooldown_remaining_s,
+  #  pending|theatrical|unavailable_id|theatrical_guarded}
+  # reasons: next_in_sequence | wrap | random_pick | cooldown |
+  #          sequence_complete | in_flight | no_members
+  # rejection reasons surface as group_<reason>
+
+terminal_semantics:
+  - completed → member consumed: history.append + group cooldown starts
+  - aborted|faulted → member stays next; consecutive failures >=
+    max_failures records 'failed' so the sequence can proceed
+  - theatrical unavailable experience → never consumes the sequence;
+    its own unavailable_cooldown_s guard prevents repeated triggering
+  - overlapping launches are impossible: a pending activation makes
+    select() return in_flight → activation rejected group_in_flight
+
+persistence: group state (history, fail counts, cooldown deadlines)
+  # rides the .speech.json payload and survives Runtime restart;
+  # Studio reset via POST /api/speech/groups/reset {group_id?}
 
 config:
   enabled: true
@@ -129,6 +189,8 @@ api:                                # all under /api/v1 + bearer auth
   - POST /speech/control            # {action: clear_transcript|clear_journal|reset}
   - POST /speech/simulate           # simulated provider only: partial|final|text|failure
   - GET  /speech/journal?limit=
+  - GET  /speech/groups             # per-group history/cooldown/pending
+  - POST /speech/groups/reset       # {group_id?} operator reset — persists
 
 health:
   subsystem_id: speech

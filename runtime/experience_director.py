@@ -1059,6 +1059,18 @@ class ExperienceDirector:
                 self._cancel_cue(cs, f"experience {outcome}")
         if outcome in ("completed", "aborted", "faulted"):
             self._safe_state_all()
+        if ex.get("scene_id") is not None:
+            # close the open scene honestly — the recorder can then
+            # reconcile the final scene as terminated-with-experience
+            # instead of 'open_at_termination' on a clean completion
+            self._log("scene_completed",
+                      f"scene {ex['scene_id']} ended with experience "
+                      f"({outcome})",
+                      data={"scene_id": ex["scene_id"],
+                            "duration_s": round(
+                                self.now() - ex["scene_started"], 3),
+                            "outcome": outcome,
+                            "reason": "experience terminated"})
         cd_s = self._sensor_cfg["cooldown_s"]
         self._cooldown_until = self.now() + cd_s
         evt = {"completed": "experience_completed",

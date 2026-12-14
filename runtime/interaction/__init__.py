@@ -5,12 +5,14 @@ arecord for USB mics on the Pi) feed a session state machine that
 publishes normalized `interaction.*` events to the Experience Director.
 """
 
-from .engine import (INTERACTION_DEFAULTS, InteractionEngine,
-                     make_provider, validate_interaction_config)
+from .engine import (CALIBRATION_DEFAULTS, INTERACTION_DEFAULTS,
+                     InteractionEngine, make_provider,
+                     validate_interaction_config)
 from .providers import (ArecordMicProvider, AudioInputProvider,
                         SimulatedMicProvider, arecord_devices)
 
-__all__ = ["INTERACTION_DEFAULTS", "InteractionEngine", "make_provider",
+__all__ = ["CALIBRATION_DEFAULTS", "INTERACTION_DEFAULTS",
+           "InteractionEngine", "make_provider",
            "validate_interaction_config", "ArecordMicProvider",
            "AudioInputProvider", "SimulatedMicProvider",
            "arecord_devices", "create_interaction_engine"]

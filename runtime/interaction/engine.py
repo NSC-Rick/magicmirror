@@ -80,6 +80,46 @@ _BOUNDS = {
 }
 
 
+CALIBRATION_DEFAULTS = {
+    "seconds": 3.0,              # quiet-room observation window
+    "timeout_s": 20.0,           # bounded deadline incl. retries —
+                                 # the calibration op can NEVER wedge
+    "retries": 2,                # additional attempts on rejection
+    "retry_delay_s": 1.0,        # settle pause between attempts
+    "min_samples": 10,           # unsuppressed frames required
+    "max_peak_dbfs": -35.0,      # hard ceiling — a frame above this is
+                                 # speech/noise, not ambient
+    "max_contaminated_ms": 250,  # tolerated ceiling-breach time per
+                                 # attempt before rejection
+    "unstable_db": 12.0,         # p90-p10 spread ceiling — an unstable
+                                 # room gives an unusable percentile
+}
+
+_CALIB_BOUNDS = {
+    "seconds": (0.5, 30.0, float),
+    "timeout_s": (2.0, 120.0, float),
+    "retries": (0, 5, int),
+    "retry_delay_s": (0.0, 10.0, float),
+    "min_samples": (4, 600, int),
+    "max_peak_dbfs": (-80.0, 0.0, float),
+    "max_contaminated_ms": (0.0, 5000.0, float),
+    "unstable_db": (2.0, 40.0, float),
+}
+
+
+def _calib_params(params):
+    """Normalize calibration cue/lab params against bounds."""
+    clean = dict(CALIBRATION_DEFAULTS)
+    for k, (lo, hi, cast) in _CALIB_BOUNDS.items():
+        if k in (params or {}) and params[k] is not None:
+            try:
+                v = cast(params[k])
+                clean[k] = min(max(v, lo), hi)
+            except (TypeError, ValueError):
+                pass
+    return clean
+
+
 def validate_interaction_config(cfg):
     """Validate + normalize an interaction config dict.
     Returns (clean_cfg, [errors]) — mirrors validate_display_config."""
@@ -196,6 +236,19 @@ class InteractionEngine:
         self._last_frame_at = None
         self._last_playback_at = 0.0
         self._last_event = None
+        # ambient calibration session (P1a) — engine-owned so progress,
+        # qualification, retries and terminal events ride the same tick
+        # + frame pipeline as detection; ONE mic capture process serves
+        # both (the provider taps every frame into on_level)
+        self._calib = None
+        self._calib_seq = 0
+        self.calibration_outcome = None   # last terminal result dict
+        self.on_calibration = None        # hook fired (under lock, must
+        #                                   # stay bounded) at calibration
+        #                                   # end — InteractionSubsystem
+        #                                   # restores speech mode there;
+        #                                   # its return merges into the
+        #                                   # terminal event payload
         self._stop = threading.Event()
         self._ticker = None
         if auto_tick:
@@ -230,6 +283,9 @@ class InteractionEngine:
         """Begin a session. Returns an ack — never blocks on capture."""
         params = params or {}
         with self._lock:
+            if self._calib is not None:
+                return {"armed": False, "reason": "calibration_active",
+                        "calibration_id": self._calib["id"]}
             self.session += 1
             self.state = STATE_ARMED
             self.result = None
@@ -364,9 +420,247 @@ class InteractionEngine:
         return {"classified": True, "category": category,
                 "session": self.session}
 
+    # -- ambient calibration (P1a — experience-driven quiet-room measurement) --
+    def calibrate(self, params=None):
+        """Begin an asynchronous ambient calibration — the magical
+        awakening path. Runs on the existing capture pipeline + engine
+        tick; never blocks the caller. Terminal outcome arrives as
+        interaction.calibration_completed / _failed / _cancelled.
+
+        Frames captured while playback-echo suppression is active are
+        EXCLUDED — feedback chimes/prompts cannot contaminate the
+        measurement window; the window only accumulates quiet samples.
+        A failed or cancelled calibration preserves the previous
+        ambient floor."""
+        raw = dict(params or {})
+        exec_id = raw.get("exec_id")
+        params = _calib_params(raw)
+        with self._lock:
+            if self._calib is not None:
+                return {"calibrating": False,
+                        "reason": "already_calibrating",
+                        "id": self._calib["id"]}
+            if self.state in ACTIVE_STATES:
+                return {"calibrating": False,
+                        "reason": "session_active"}
+            self._calib_seq += 1
+            now = self._now()
+            self._calib = {
+                "id": self._calib_seq,
+                "exec_id": exec_id,
+                "params": params,
+                "attempt": 1,
+                "max_attempts": 1 + int(params["retries"]),
+                "started_at": now,
+                "deadline": now + params["timeout_s"],
+                "until": None,           # observation window opens on
+                #                          # the first unsuppressed frame
+                "retry_at": None,
+                "samples": [],
+                "suppressed_ms": 0.0,
+                "contaminated_ms": 0.0,
+                "peak_dbfs": None,
+                "last_progress_emit": 0.0,
+                "prev_ambient": getattr(
+                    self.provider, "ambient_dbfs", None),
+            }
+            self.calibration_outcome = None
+            self._emit("interaction.calibration_started", {
+                "session": None,
+                "calibration_id": self._calib["id"],
+                "exec_id": self._calib["exec_id"],
+                "observe_s": params["seconds"],
+                "timeout_s": params["timeout_s"],
+                "attempts_planned": self._calib["max_attempts"],
+                "max_peak_dbfs": params["max_peak_dbfs"],
+                "prev_ambient_dbfs": self._calib["prev_ambient"],
+                "threshold_dbfs": round(
+                    self.provider.threshold_dbfs(), 1)})
+            return {"calibrating": True, "id": self._calib["id"],
+                    "timeout_s": params["timeout_s"]}
+
+    def cancel_calibration(self, reason="cancelled"):
+        with self._lock:
+            if self._calib is None:
+                return {"cancelled": False}
+            self._calib_end_locked(
+                "cancelled",
+                {"reason": reason,
+                 "prev_ambient_dbfs": self._calib["prev_ambient"]})
+            return {"cancelled": True}
+
+    def calibrating(self):
+        return self._calib is not None
+
+    def _calib_frame_locked(self, level_dbfs):
+        """One captured frame during calibration — capture thread,
+        bounded. Suppressed frames (playback/feedback in flight) never
+        enter the sample set AND don't advance the window."""
+        c = self._calib
+        if c is None or c["retry_at"] is not None:
+            return
+        now = self._now()
+        fms = _frame_ms(self._cfg)
+        if self.suppressed():
+            c["suppressed_ms"] += fms
+            return
+        if c["until"] is None:
+            c["until"] = now + c["params"]["seconds"]
+        if now > c["until"]:
+            return                  # evaluate handles close-out
+        c["samples"].append(level_dbfs)
+        if c["peak_dbfs"] is None or level_dbfs > c["peak_dbfs"]:
+            c["peak_dbfs"] = level_dbfs
+        if level_dbfs >= c["params"]["max_peak_dbfs"]:
+            c["contaminated_ms"] += fms
+
+    def _check_calib_locked(self):
+        c = self._calib
+        if c is None:
+            return
+        now = self._now()
+        if c["retry_at"] is not None:
+            if now >= c["retry_at"]:
+                c["retry_at"] = None
+                self._emit("interaction.calibration_retry_wait_over",
+                           {"session": None,
+                            "calibration_id": c["id"],
+                            "exec_id": c["exec_id"],
+                            "attempt": c["attempt"]})
+            return
+        if c["until"] is not None and now >= c["until"]:
+            self._calib_evaluate_locked(c)
+            return
+        if now >= c["deadline"]:
+            reason = ("no_quiet_window" if not c["samples"]
+                      else "timeout")
+            self._calib_end_locked(
+                "failed",
+                {"reason": reason,
+                 "attempt": c["attempt"],
+                 "samples": len(c["samples"]),
+                 "suppressed_ms": int(c["suppressed_ms"]),
+                 "prev_ambient_dbfs": c["prev_ambient"]})
+            return
+        # progress heartbeat — bounded rate, scene can drive a "magic
+        # is listening" indicator off it
+        if now - c["last_progress_emit"] >= 0.4 and c["until"]:
+            c["last_progress_emit"] = now
+            observe_ms = c["params"]["seconds"] * 1000.0
+            elapsed = (c["until"] - now) * 1000.0
+            self._emit("interaction.calibration_progress", {
+                "session": None,
+                "calibration_id": c["id"],
+                "exec_id": c["exec_id"],
+                "attempt": c["attempt"],
+                "observed_ms": int(observe_ms - elapsed),
+                "observe_ms": int(observe_ms),
+                "samples": len(c["samples"]),
+                "suppressed_ms": int(c["suppressed_ms"]),
+                "deadline_in_s": round(c["deadline"] - now, 1)})
+
+    def _calib_evaluate_locked(self, c):
+        """Attempt window closed — qualify the sample set, then accept
+        (persist through update_config) or reject (maybe retry)."""
+        s = sorted(c["samples"])
+        n = len(s)
+        peak = c["peak_dbfs"]
+        contaminated = c["contaminated_ms"]
+        spread = (s[int(n * 0.9)] - s[int(n * 0.1)]) if n >= 5 else None
+        observed_ms = int(c["params"]["seconds"] * 1000)
+        quality = {"samples": n, "observed_ms": observed_ms,
+                   "suppressed_ms": int(c["suppressed_ms"]),
+                   "peak_dbfs": round(peak, 1) if peak is not None
+                   else None,
+                   "spread_db": round(spread, 1)
+                   if spread is not None else None,
+                   "contaminated_ms": int(contaminated)}
+        reason = None
+        if n < c["params"]["min_samples"]:
+            reason = "insufficient_samples"
+        elif contaminated > c["params"]["max_contaminated_ms"]:
+            reason = "speech_or_noise_detected"
+        elif spread is not None and spread > c["params"]["unstable_db"]:
+            reason = "unstable_level"
+        if reason is None:
+            ambient = s[int(n * 0.75)]        # 75th percentile floor
+            res = self.update_config({"ambient_dbfs": ambient})
+            applied = res.get("applied") or {}
+            persisted = "ambient_dbfs" in applied
+            try:
+                thr = round(self.provider.threshold_dbfs(), 1)
+                margin = round(self.provider.effective_margin_db(), 1)
+            except Exception:
+                thr = margin = None
+            self._calib_end_locked("completed", {
+                "ambient_dbfs": round(ambient, 1),
+                "prev_ambient_dbfs": c["prev_ambient"],
+                "threshold_dbfs": thr,
+                "margin_db": margin,
+                "sensitivity": self.provider.sensitivity,
+                "attempts": c["attempt"],
+                "persisted": persisted,
+                **quality})
+            return
+        # rejected sample set — retry within budget else fail
+        if c["attempt"] < c["max_attempts"]:
+            c["attempt"] += 1
+            c["samples"] = []
+            c["peak_dbfs"] = None
+            c["contaminated_ms"] = 0.0
+            c["suppressed_ms"] = 0.0
+            c["until"] = None
+            c["retry_at"] = self._now() + c["params"]["retry_delay_s"]
+            self._emit("interaction.calibration_retry", {
+                "session": None,
+                "calibration_id": c["id"],
+                "exec_id": c["exec_id"],
+                "attempt": c["attempt"],
+                "attempts_planned": c["max_attempts"],
+                "reject_reason": reason,
+                "retry_in_s": c["params"]["retry_delay_s"],
+                **quality})
+            return
+        self._calib_end_locked("failed", {
+            "reason": reason,
+            "attempts": c["attempt"],
+            "prev_ambient_dbfs": c["prev_ambient"],
+            "ambient_retained": c["prev_ambient"],
+            **quality})
+
+    def _calib_end_locked(self, outcome, data):
+        """Terminal calibration transition — fires on_calibration hook
+        FIRST (speech-mode restore contributes restored_mode to the
+        event), then publishes exactly one terminal event."""
+        c = self._calib
+        if c is None:
+            return
+        self._calib = None
+        result = {"session": None,
+                  "calibration_id": c["id"],
+                  "exec_id": c["exec_id"],
+                  "outcome": outcome,
+                  "elapsed_s": round(self._now() - c["started_at"], 2),
+                  **data}
+        self.calibration_outcome = dict(result)
+        hook = self.on_calibration
+        if hook:
+            try:
+                extra = hook(outcome, dict(result))
+                if extra:
+                    result.update(extra)
+                    self.calibration_outcome.update(extra)
+            except Exception:
+                pass
+        self._emit(f"interaction.calibration_{outcome}", result)
+
     # -- provider callbacks (capture thread — bounded work only) ----------------
     def on_level(self, level_dbfs, speaking):
         with self._lock:
+            if self._calib is not None:
+                # calibration owns the frame pipeline — samples still
+                # feed detection history, but session VAD stays idle
+                self._calib_frame_locked(level_dbfs)
             if self.state not in (STATE_LISTENING, STATE_SPEECH,
                                   STATE_EOS):
                 return                        # stale/idle frames ignored
@@ -434,6 +728,7 @@ class InteractionEngine:
 
     def _check_deadlines_locked(self):
         now = self._now()
+        self._check_calib_locked()
         # drain queued classifications first — a match that arrived
         # during an in-flight utterance wins over a same-tick timeout
         while self._classify_inbox:
@@ -586,6 +881,8 @@ class InteractionEngine:
                 "speech_evidence": self._speech_evidence(),
                 "last_classification": self.last_classification,
                 "suppressed": self.suppressed(),
+                "calibrating": self.calibrating(),
+                "calibration_outcome": self.calibration_outcome,
                 "provider": self.provider.status(),
                 "config": dict(self._cfg),
                 "last_event": self._last_event}

@@ -298,3 +298,23 @@ def api_speech_journal():
     if e:
         return e
     return jsonify(r)
+
+
+@bp.route("/api/speech/groups", methods=["GET"])
+def api_speech_groups():
+    """Encounter-sequence state — per-group history/cooldown/pending."""
+    r, e = _speech_call(request.args, lambda ad: ad.speech_groups())
+    if e:
+        return e
+    return jsonify(r)
+
+
+@bp.route("/api/speech/groups/reset", methods=["POST"])
+def api_speech_groups_reset():
+    """Intentional operator reset of encounter history (one or all)."""
+    p = request.get_json(force=True, silent=True) or {}
+    r, e = _speech_call(
+        p, lambda ad: ad.speech_groups_reset(p.get("group_id")))
+    if e:
+        return e
+    return jsonify(r)

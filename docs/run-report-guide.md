@@ -34,11 +34,13 @@ diff and environment snapshot are one click deeper.
 | Media / AV | playback lifecycle (load, play, first frame mapped, end-hold, transitions) + the AV compensation actually applied; `item_transitions` records requested-vs-observed native item identity per replacement (`media.identity_mismatch` warns when they disagree >1.5 s) |
 | Audio | per-instance bus/gain/underruns + mixer snapshot at finish |
 | Interaction | arm→listening→speech→classify window: threshold, ambient level, peak levels, what the guest's audio looked like vs the gate; terminal outcomes carry `speech_evidence` (utterance starts / qualified / discarded / peak / total ms) so silence-with-blips and a completed-unmatched utterance stay distinguishable |
-| Speech | transcript (per privacy mode), candidates with scores, selected category or the exact rejection reason |
+| Calibration | ambient calibration that ran inside the experience: measured vs previous ambient, effective threshold, sample quality (spread, contamination, suppressed ms), attempts/rejection reason, persistence outcome, speech-mode restore |
+| Speech | transcript (per privacy mode), candidates with scores, selected category or the exact rejection reason. For group-bearing activation rules, each attempt's `data.group` records the sequence evidence: candidates, selected member, selection reason, encounter history and cooldown state |
 | Configuration | the *effective* config at exec start — the overrides list shows YAML-vs-persisted discrepancies (e.g. av_sync 250 → 1500) |
 | Environment | CPU/temp/memory/storage/USB/display/ALSA at exec start + min/max/avg resource samples during the run |
-| Journal | every event in order — `execution` scope = owned by this run, `context` = ambient evidence in the ±30 s window |
-| Final state | what was still running/owned when the run closed — retained players, stuck sessions, pending callbacks |
+| Assets | resolved manifest for the deployed definition — each entry pins the exact content identity (`checksum_sha256`, `revision`) plus availability, so a stale deployed revision is provable from the report |
+| Journal | every event in order — `execution` scope = owned by this run, `context` = ambient evidence in the ±30 s window, `context_foreign_exec` = context that provably belongs to a *different* execution (kept for ambient evidence, never merged into this run's structured fields) |
+| Final state | what was still running/owned when the run closed — retained players, stuck sessions, pending callbacks; `clock` records wall-vs-monotonic divergence since process start (long-uptime AV-sync watch). An empty/absent snapshot reports `available: false` + a finding rather than masquerading as verified cleanup |
 | Warnings | cross-check verdicts: dropped telemetry, persistence failures, missing scene data, retained resources |
 
 ## 3. Diagnosing the classic cases

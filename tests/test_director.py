@@ -119,6 +119,27 @@ def test_full_run_completes():
     assert any(c["cue"]["id"] == "c5" for c in subs["lighting"].dispatched)
 
 
+def test_finish_emits_scene_completed_for_open_scene():
+    """Final-state completeness: the scene open at _finish emits
+    scene_completed (outcome=experience outcome) BEFORE the terminal
+    event, so the recorder reconciles it as terminated — not
+    'open_at_termination' on a clean run."""
+    d, clk, _, evts = make_director()
+    deploy_start(d)
+    clk.adv(1.1); d.tick()
+    d.handle_event({"type": "presence_lost", "data": {}})
+    d.tick()
+    kinds = [e["event_type"] for e in evts.list(100)]
+    comp = [i for i, k in enumerate(kinds) if k == "experience_completed"]
+    sdone = [(i, e) for i, e in enumerate(evts.list(100))
+             if e["event_type"] == "scene_completed"]
+    assert comp and sdone
+    # the final scene (s3) closes before the terminal event
+    last = sdone[-1]
+    assert last[0] < comp[0]
+    assert (last[1].get("data") or {}).get("outcome") == "completed"
+
+
 def test_on_cue_dependency():
     defn = simple_def()
     defn["scenes"][0]["cues"] = [

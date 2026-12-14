@@ -954,3 +954,46 @@ sudo bash deployment/raspberry-pi/appliance.sh enable
 **Regression:** the full ONP experience must behave identically to
 pre-sprint behavior — seamless transitions, ducking, single volume
 writer, listening branch, farewell path.
+
+## v0.12 — Christmas Readiness & Experience Lifecycle
+
+Deployment (Pi 5 — after the soak test completes; do NOT restart during
+an active soak):
+
+```bash
+cd /path/to/magicmirror && git pull origin main
+# restart runtime + studio services; no new dependencies
+```
+
+Migration notes:
+
+- Studio DB gains `media_assets.revision_history` (additive ALTER,
+  applied automatically at boot).
+- `INTERACTION_CONTRACT_VERSION` 1.2.0 / `SPEECH_CONTRACT_VERSION`
+  1.2.0 — older reports and package imports remain valid.
+- `.speech.json` now carries `groups` (encounter history/cooldowns);
+  an absent key loads empty — existing single-experience rules are
+  unaffected.
+- `POST /interaction/calibrate` now persists via the engine —
+  calibration survives restart (the R0103 defect). Re-run calibration
+  once after deploy to establish a persisted `ambient_dbfs`.
+
+Physical acceptance gates (operator on the Pi — not markable from
+automation):
+
+| # | Test | Pass criteria |
+|---|------|---------------|
+| 1 | Calibration ritual package | `docs/examples/magical-awakening-calibration.json` experience: particles play, quiet prompt, `calibration_completed` → chime; `ambient_dbfs` + threshold visible in Interaction Lab and persist across runtime restart |
+| 2 | Calibration noise rejection | TV/conversation during the window → `calibration_failed` (speech_or_noise_detected) → graceful retry/fallback scene; prior calibration retained |
+| 3 | Calibration cancel | Scene exit mid-window → `calibration_cancelled`; voice activation mode restored; no wedge |
+| 4 | Summoning sequence | Repeated "bring santa" summons deliver encounters in member order (Nice List → Workshop → …); no immediate repeat; completed-only consumption |
+| 5 | Cooldown + theatrical | Inside group cooldown or at sequence exhaustion the unavailable experience plays once, guarded — a second summon inside `unavailable_cooldown_s` does not retrigger it |
+| 6 | Overlap guard | A second summon while an encounter runs is rejected (`group_in_flight` in the report) — never two experiences |
+| 7 | Operator reset | Studio Speech Lab reset clears history; next summon starts at member 0; survives runtime restart |
+| 8 | Asset replace | Media Library → Replace on a referenced asset: same id, version+1, references intact; published experience unchanged until explicit transfer; rollback restores prior content |
+| 9 | Delete protection | Deleting a referenced asset is refused with the dependent list; after dependents are retired, delete succeeds |
+| 10 | Report integrity | Back-to-back executions: no foreign scene/cue/media rows in a run's structured fields (foreign events appear `context_foreign_exec`); `final_state` populated; clean runs have no `open_at_termination` scenes |
+| 11 | AV-sync watch | Long-uptime runs: `final_state.clock.wall_minus_mono_ms`, mixer `write_gap_max_ms`, `arm_to_first_frame_ms`, `playing_to_vout_ms` recorded in reports — collect evidence before/after the suspected drift window |
+
+Regression: ONP Nice List Check and Santa's Workshop behavior
+unchanged — transitions, ducking, listening branches, farewell paths.

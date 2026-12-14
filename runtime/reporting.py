@@ -92,6 +92,23 @@ def _flatten(d, prefix=""):
 # ---------------------------------------------------------------- build info
 _BUILD_INFO = None
 
+# Process-start clock pair — the wall-vs-monotonic divergence below is
+# the observational clock-skew signal for the long-uptime AV-sync
+# investigation (NTP steps and suspend/resume show up here; note this
+# cannot measure drift *inside* CLOCK_MONOTONIC itself).
+_CLOCK_T0_MONO = time.monotonic()
+_CLOCK_T0_WALL = time.time()
+
+
+def clock_probe():
+    """Wall-vs-monotonic divergence since process start, ms. Positive =
+    wall clock ran ahead of monotonic (NTP step forward / suspend);
+    negative = wall stepped back."""
+    dm = time.monotonic() - _CLOCK_T0_MONO
+    dw = time.time() - _CLOCK_T0_WALL
+    return {"uptime_s": round(dm, 1),
+            "wall_minus_mono_ms": round((dw - dm) * 1e3, 1)}
+
 
 def build_info():
     """Runtime version + git provenance — probed ONCE per process (a
@@ -456,6 +473,7 @@ class ExecutionRecorder:
         self._history = []               # recent finalized summaries
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._wake = threading.Event()   # close/events needing prompt drain
         self._writer = None
         self._sampler = None
         self._run_seq = 0
@@ -547,14 +565,24 @@ class ExecutionRecorder:
                 "exec_id": key,
                 "trigger": {"kind": "manual", "source": "playback"},
                 "media_key": True,
+                # exec-isolation: a directed execution's media events
+                # carry its exec_id — they belong to ITS record; a
+                # manual playback owns only unattributed media events,
+                # else a next run's playback_* would join this record
+                # (R0093–R0096 structured-entry leakage)
                 "match": lambda e: (
-                    (e.get("event_type") or "").startswith("playback_")
-                    or (e.get("event_type") or "").startswith("media.")
-                    # embedded media audio belongs to the open playback —
-                    # one video surface => at most one embedded stream
-                    or ((e.get("data") or {}).get("embedded")
-                        and (e.get("event_type") or "")
-                        .startswith("audio_"))),
+                    not (e.get("data") or {}).get("exec_id")
+                    and (
+                        (e.get("event_type") or "")
+                        .startswith("playback_")
+                        or (e.get("event_type") or "")
+                        .startswith("media.")
+                        # embedded media audio belongs to the open
+                        # playback — one video surface => at most one
+                        # embedded stream
+                        or ((e.get("data") or {}).get("embedded")
+                            and (e.get("event_type") or "")
+                            .startswith("audio_")))),
                 "terminal": lambda e: e.get("event_type") in (
                     "playback_completed", "playback_stopped",
                     "playback_failed"),
@@ -686,6 +714,11 @@ class ExecutionRecorder:
         mst = self._prov("mixer_stats")
         if mst:
             rep["audio"]["mixer_stats_start"] = mst
+            # sampling happens deferred on the writer thread — stamp
+            # the actual sample point so the start↔end delta window is
+            # explicit, not implied as exec boundaries
+            rep["audio"]["mixer_stats_start_elapsed_ms"] = round(
+                (time.monotonic() - rec.t0_mono) * 1000)
         if rec.kind in ("directed_experience", "rehearsal"):
             dfn = self._prov("definition",
                              (ex.get("experience") or {}).get("id"))
@@ -706,9 +739,18 @@ class ExecutionRecorder:
             return
         elapsed = round((entry.get("t_mono", rec.t0_mono)
                          - rec.t0_mono) * 1000)
-        rep["events"].append(journal_event(
+        je = journal_event(
             entry, elapsed_ms=elapsed,
-            scope="execution" if owned else "context"))
+            scope="execution" if owned else "context")
+        if not owned:
+            ev_eid = (entry.get("data") or {}).get("exec_id")
+            rep_eid = rep["execution"].get("exec_id") or \
+                rep["execution"].get("id")
+            if ev_eid and ev_eid != rep_eid:
+                # another execution's event captured for context —
+                # flagged so it's never read as this run's work
+                je["foreign_execution"] = ev_eid
+        rep["events"].append(je)
         rec.dirty = True
 
     # -- incremental structured collection --------------------------------
@@ -836,6 +878,50 @@ class ExecutionRecorder:
                 "elapsed_ms": elapsed, "type": t,
                 "instance": d.get("instance"), "bus": d.get("bus"),
                 "exec_id": d.get("exec_id"), "data": d})
+        elif t.startswith("interaction.calibration_"):
+            # ambient-calibration evidence (P1a) — session is None; a
+            # dedicated structured section records start, attempts,
+            # quality, outcome and mode restoration (R0103 follow-up)
+            cal = rep.get("calibration")
+            if cal is None:
+                cal = {"id": d.get("calibration_id"),
+                       "attempts": [], "events": []}
+                rep["calibration"] = cal
+            cal["events"].append({"elapsed_ms": elapsed, "type": t,
+                                  "data": d})
+            if t == "interaction.calibration_started":
+                cal["started_ms"] = elapsed
+                cal["prev_ambient_dbfs"] = d.get("prev_ambient_dbfs")
+                cal["observe_s"] = d.get("observe_s")
+                cal["timeout_s"] = d.get("timeout_s")
+                cal["attempts_planned"] = d.get("attempts_planned")
+            elif t == "interaction.calibration_retry":
+                cal["attempts"].append(
+                    {"attempt": d.get("attempt"),
+                     "reject_reason": d.get("reject_reason"),
+                     "quality": {k: d.get(k) for k in
+                                ("samples", "peak_dbfs", "spread_db",
+                                 "contaminated_ms", "suppressed_ms")}})
+            elif t in ("interaction.calibration_completed",
+                       "interaction.calibration_failed",
+                       "interaction.calibration_cancelled"):
+                cal["outcome"] = d.get("outcome") or \
+                    t.rsplit("_", 1)[1]
+                cal["ended_ms"] = elapsed
+                cal["ambient_dbfs"] = d.get("ambient_dbfs")
+                cal["ambient_retained"] = d.get("ambient_retained") or \
+                    d.get("prev_ambient_dbfs")
+                cal["threshold_dbfs"] = d.get("threshold_dbfs")
+                cal["margin_db"] = d.get("margin_db")
+                cal["reason"] = d.get("reason")
+                cal["attempts_used"] = d.get("attempts")
+                cal["persisted"] = d.get("persisted")
+                cal["speech_restored_mode"] = \
+                    d.get("speech_restored_mode")
+                cal["quality"] = {k: d.get(k) for k in
+                                  ("samples", "observed_ms",
+                                   "suppressed_ms", "peak_dbfs",
+                                   "spread_db", "contaminated_ms")}
         elif t.startswith("interaction."):
             sess = d.get("session")
             sr = rec.isession
@@ -910,7 +996,12 @@ class ExecutionRecorder:
                     "confidence": d.get("confidence"),
                     "score": d.get("score"), "phrase": d.get("phrase"),
                     "rule_id": d.get("rule_id"),
-                    "reason": d.get("reason")})
+                    "reason": d.get("reason"),
+                    # experience sequencing evidence — candidates,
+                    # selected member, selection reason, history and
+                    # cooldown state at activation time (P1b)
+                    "group": d.get("group"),
+                    "experience_id": d.get("experience_id")})
 
     # -- close -------------------------------------------------------------
     _OUTCOMES = {
@@ -959,33 +1050,58 @@ class ExecutionRecorder:
         if key in self._open_order:
             self._open_order.remove(key)
         self._closing.append((key, rec))
+        self._wake.set()            # finalize promptly — subsystem
+                                    # snapshots at close must capture THIS
+                                    # execution's state, not a later one's
+                                    # (R0096/R0097 av-snapshot leak)
 
     def _finalize_rec(self, key, rec):
-        """Writer thread: final snapshots + validation + persist."""
+        """Writer thread: final snapshots + validation + persist.
+
+        Ordering matters: exec-owned subsystem snapshots are taken FIRST
+        — before the heavy deferred init (environment probes can cost
+        seconds) — so they still reflect THIS execution's tail state,
+        not a successor's (R0096 av snapshot showed R0097's instance)."""
         rep = rec.rep
+        close_snap = {}
+        for prov in ("av", "audio"):
+            close_snap[prov] = self._prov(prov)
+        close_snap["final_state"] = self._prov(
+            "final_state", rep["execution"].get("id"))
         if rec.needs_init:
             self._init_record(rec)
             rec.needs_init = False
         rep["provenance"]["generated_at"] = \
             datetime.now(timezone.utc).isoformat()
-        rep["media"]["av"] = self._prov("av")
-        rep["audio"]["snapshot"] = self._prov("audio")
+        rep["media"]["av"] = close_snap["av"]
+        rep["audio"]["snapshot"] = close_snap["audio"]
         mend = self._prov("mixer_stats")
         if mend:
             rep["audio"]["mixer_stats_end"] = mend
+            rep["audio"]["mixer_stats_end_elapsed_ms"] = round(
+                (time.monotonic() - rec.t0_mono) * 1000)
             mstart = rep["audio"].get("mixer_stats_start") or {}
             rep["audio"]["mixer_stats_delta"] = {
                 k: mend[k] - mstart.get(k, 0)
                 for k in mend
                 if isinstance(mend.get(k), (int, float))
                 and isinstance(mstart.get(k), (int, float))}
-        rep["final_state"] = self._prov(
-            "final_state", rep["execution"].get("exec_id")) or {}
+        fs = close_snap["final_state"]
+        fs_missing = not fs
+        if fs:
+            rep["final_state"] = fs
+        else:
+            # honest gap — an empty dict silently read as 'verified
+            # clean'; mark the snapshot as unavailable instead
+            rep["final_state"] = {
+                "available": False,
+                "findings": ["final_state snapshot unavailable — "
+                             "post-termination state unverified"]}
         for srec in (rep.get("timeline") or {}).get("scenes") or []:
             if srec.get("outcome") == "open":
-                # the departure/dormant scene never emits
-                # scene_completed — 'open' misreads as a dropped
-                # transition; reconcile honestly at termination
+                # a scene still 'open' at close means its scene_completed
+                # never landed before the terminal event — reconcile
+                # honestly rather than misreading as a dropped transition
                 srec["outcome"] = "open_at_termination"
         rep["provenance"]["finalized_at"] = \
             datetime.now(timezone.utc).isoformat()
@@ -995,6 +1111,10 @@ class ExecutionRecorder:
             len(rep["events"]) + rep["telemetry"]["events_dropped"]
         rep["telemetry"]["samples"] = len(rep["resource_samples"])
         rep["warnings"] = derive_warnings(rep)
+        if fs_missing:
+            rep["warnings"].append(
+                "final-state snapshot unavailable — post-termination "
+                "state unverified")
         errs = validate_report(rep)
         if errs:
             rep["status"] = "incomplete"
@@ -1046,9 +1166,18 @@ class ExecutionRecorder:
                 if len(rep["events"]) >= cap:
                     rep["telemetry"]["events_dropped"] += 1
                     continue
-                rep["events"].append(journal_event(
+                je = journal_event(
                     ev, elapsed_ms=round((tm - t0_mono) * 1000),
-                    scope="context"))
+                    scope="context")
+                ev_eid = (ev.get("data") or {}).get("exec_id")
+                rep_eid = rep["execution"].get("exec_id") or \
+                    rep["execution"].get("id")
+                if ev_eid and ev_eid != rep_eid:
+                    # context row belongs to a different execution —
+                    # journaled for situational truth but explicitly
+                    # flagged so nobody reads it as this run's work
+                    je["foreign_execution"] = ev_eid
+                rep["events"].append(je)
                 added += 1
                 srec = rep.get("_rec")
                 if srec is not None:
@@ -1056,9 +1185,13 @@ class ExecutionRecorder:
                     # e.g. speech.interaction.session_ended landing
                     # after the terminal event still fills ended_ms /
                     # restored_mode; a late scene_completed still
-                    # closes the departure scene
+                    # closes the departure scene. STRICT exec-isolation:
+                    # only events this execution owns may touch its
+                    # structured fields — a later execution's context
+                    # events journal as context only (R0093–R0096).
                     try:
-                        self._collect(srec, ev)
+                        if srec.owns(ev):
+                            self._collect(srec, ev)
                     except Exception:
                         pass
             if added:
@@ -1087,7 +1220,7 @@ class ExecutionRecorder:
                 try:
                     vs = self._prov(
                         "final_state",
-                        rep["execution"].get("exec_id")) or {}
+                        rep["execution"].get("id")) or {}
                 except Exception:
                     vs = {}
                 if vs:
@@ -1107,7 +1240,14 @@ class ExecutionRecorder:
 
     # -- maintenance threads --------------------------------------------
     def _writer_loop(self):
-        while not self._stop.wait(float(self.cfg["flush_interval_s"])):
+        while True:
+            # wait for the flush cadence, a close needing prompt
+            # finalize (_wake — exec-isolation for close-time
+            # snapshots), or shutdown (_stop)
+            self._wake.wait(float(self.cfg["flush_interval_s"]))
+            self._wake.clear()
+            if self._stop.is_set():
+                return
             self._drain()
 
     def _drain(self):
@@ -1119,16 +1259,19 @@ class ExecutionRecorder:
                 init = [r for r in self._open.values() if r.needs_init]
                 closing = list(self._closing)
                 self._closing.clear()
+            # closings first — a finalized record's close-time snapshots
+            # must capture ITS execution's tail state before the slow
+            # init probes run (exec-isolation, R0096→R0097)
+            for key, rec in closing:
+                try:
+                    self._finalize_rec(key, rec)
+                except Exception:
+                    pass
             for rec in init:
                 try:
                     self._init_record(rec)
                     rec.needs_init = False
                     rec.dirty = True
-                except Exception:
-                    pass
-            for key, rec in closing:
-                try:
-                    self._finalize_rec(key, rec)
                 except Exception:
                     pass
             self._flush_dirty()
@@ -1290,6 +1433,7 @@ class ExecutionRecorder:
         self.close_all("runtime shutdown")
         self._drain()
         self._stop.set()
+        self._wake.set()
         for t in (self._writer, self._sampler):
             if t:
                 t.join(timeout=2)
@@ -1503,6 +1647,7 @@ def final_state(ctx, exec_id=None):
     fs = {"runtime_state": ctx.sm.state if getattr(ctx, "sm", None)
           else None,
           "maintenance": getattr(ctx, "maintenance", None),
+          "clock": clock_probe(),
           "director": None, "media": None, "audio": None,
           "interaction": None, "speech": None, "esp32": None,
           "findings": []}
@@ -1600,6 +1745,12 @@ def asset_manifest(ctx, definition):
             "available": bool(entry and ctx.assets.path_for(aid)),
             "filename": (entry or {}).get("filename") or
                         meta.get("filename"),
+            # exact content identity — pins which revision a cue played
+            # (P2 asset integrity; stale deployed revisions are
+            # provable from the report)
+            "checksum_sha256": (entry or {}).get("checksum_sha256") or
+                               meta.get("checksum_sha256"),
+            "revision": meta.get("version") or meta.get("revision"),
             "name": meta.get("name"),
             "type": meta.get("media_type") or meta.get("asset_type"),
             "duration_s": meta.get("duration_sec") or
@@ -1614,6 +1765,7 @@ def asset_manifest(ctx, definition):
                 out.append({"asset_id": None, "available": None,
                             "filename": p["path"], "name": p["path"],
                             "type": "path", "duration_s": None,
+                            "checksum_sha256": None, "revision": None,
                             "resolution": None,
                             "category": None})
         for ref in (scene.get("assets") or []):

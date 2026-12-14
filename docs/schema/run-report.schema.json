@@ -7,8 +7,8 @@
   "required": [
     "schema_version", "execution", "provenance", "status",
     "configuration", "environment", "timeline", "decisions",
-    "media", "audio", "interaction", "speech", "events",
-    "resource_samples", "warnings", "final_state",
+    "media", "audio", "interaction", "calibration", "speech",
+    "events", "resource_samples", "warnings", "final_state",
     "observations", "privacy", "telemetry"
   ],
   "properties": {
@@ -86,7 +86,7 @@
     "definition": {"type": ["object", "null"],
                    "description": "Deployed experience definition verbatim (directed_experience/rehearsal)."},
     "assets": {"type": "array",
-               "description": "Resolved asset manifest for the deployed definition."},
+               "description": "Resolved asset manifest for the deployed definition. Each entry carries asset_id, availability, filename, duration/resolution plus content identity (checksum_sha256, revision) so the exact revision a cue played is provable."},
     "timeline": {
       "type": "object",
       "required": ["scenes", "cues"],
@@ -116,10 +116,14 @@
       "properties": {
         "sessions": {"type": "array", "items": {"type": "object"}}},
       "additionalProperties": true},
+    "calibration": {
+      "type": ["object", "null"],
+      "description": "Ambient calibration performed inside this execution (interaction.calibration_* events): id/exec linkage, outcome (completed|failed|cancelled), measured vs previous ambient_dbfs, effective threshold, sample quality (samples, suppressed_ms, peak_dbfs, spread_db, contaminated_ms), attempts, rejection/cancel reason and persistence outcome. null when no calibration ran."},
     "speech": {
       "type": "object",
       "properties": {
-        "attempts": {"type": "array"},
+        "attempts": {"type": "array",
+                     "description": "Activation attempts; group-bearing rules record selection evidence on each attempt's data.group: candidates, selected experience, selection reason, encounter history, cooldown state and rejected reasons."},
         "session": {"type": ["object", "null"],
                     "description": "Interaction recognition session + grammar restore evidence."}},
       "additionalProperties": true},
@@ -136,7 +140,8 @@
           "source": {"type": ["string", "null"]},
           "type": {"type": "string"},
           "severity": {"type": "string"},
-          "scope": {"enum": ["execution", "context"]},
+          "scope": {"enum": ["execution", "context",
+                             "context_foreign_exec"]},
           "exec_id": {"type": ["string", "null"]},
           "scene_id": {"type": ["string", "null"]},
           "correlation_id": {"type": ["string", "null"]},

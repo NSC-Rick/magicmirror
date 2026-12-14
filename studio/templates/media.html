@@ -11,6 +11,8 @@
     <strong>Drag & drop media here</strong> or click to browse<br>
     <span class="dim">MP4/H.264 preferred · MP3/WAV/OGG · PNG/JPG/WebP</span>
     <input type="file" id="fileInput" multiple hidden>
+    <input type="file" id="replaceFile" hidden
+           onchange="onReplaceFile(this)">
     <div class="progress" id="prog"><div class="bar"></div></div>
   </div>
   <div class="form-row mt">
@@ -167,6 +169,8 @@ async function load() {
         ${a.deployed === true
           ? '<br><span class="badge cyan">deployed</span>'
           : (a.deployed === false ? '<br><span class="badge warn">not deployed</span>' : '')}
+        ${a.deployed_stale === true
+          ? '<br><span class="badge warn" title="Pi has an older revision — retransfer to adopt">stale on Pi</span>' : ''}
         ${a.sync_state === 'pending'
           ? '<br><span class="badge warn">sync pending</span>' : ''}</td>
       <td><div class="btn-row">
@@ -174,6 +178,10 @@ async function load() {
         <button class="btn sm" onclick='preview(${JSON.stringify(a.id)},${JSON.stringify(a.asset_type)},${JSON.stringify(a.name)})'>▶</button>
         <button class="btn sm" onclick="transfer('${a.id}')">⇪ Pi</button>
         <button class="btn sm cyan" onclick="play('${a.id}')">Play</button>
+        <button class="btn sm" title="Replace file (new revision, same asset id)"
+                onclick="replaceAsset('${a.id}')">⇄</button>
+        ${(a.revisions || []).length
+          ? `<button class="btn sm" title="Roll back to prior revision" onclick="rollbackAsset('${a.id}')">⤺</button>` : ''}
         ${a.sync_state === 'pending'
           ? `<button class="btn sm" title="Retry sync" onclick="retrySync('${a.id}')">↻</button>` : ''}
         <button class="btn sm danger" onclick="del('${a.id}')">×</button>
@@ -220,6 +228,37 @@ async function del(id) {
   if (!confirm('Delete this asset?')) return;
   try { await api('/media/api/' + id, {method: 'DELETE'}); load(); }
   catch (e) { toast('Delete blocked: ' + e.message, 'err'); }
+}
+
+// -- revision workflow: same asset id, prior file retained ----------------
+let replaceTarget = null;
+function replaceAsset(id) {
+  replaceTarget = id;
+  const inp = document.getElementById('replaceFile');
+  inp.value = '';
+  inp.click();
+}
+async function onReplaceFile(inp) {
+  if (!inp.files || !inp.files[0] || !replaceTarget) return;
+  const fd = new FormData();
+  fd.append('file', inp.files[0]);
+  try {
+    const r = await fetch('/media/api/' + replaceTarget + '/replace',
+                          {method: 'POST', body: fd}).then(r => r.json());
+    if (!r.ok) throw new Error(r.error && r.error.message || 'failed');
+    toast('Revision ' + r.data.asset.version + ' published — ' +
+          'retransfer to deploy');
+    load();
+  } catch (e) { toast('Replace failed: ' + e.message, 'err'); }
+}
+async function rollbackAsset(id) {
+  if (!confirm('Restore the prior revision of this asset?')) return;
+  try {
+    const r = await post('/media/api/' + id + '/rollback', {});
+    toast('Rolled back to rev ' + r.restored_version +
+          ' — retransfer to deploy');
+    load();
+  } catch (e) { toast('Rollback failed: ' + e.message, 'err'); }
 }
 
 // -- edit asset (metadata only — no file rename or re-upload) ---------------

@@ -26,7 +26,7 @@ CUE_TYPES = {
               "volume", "set_volume", "set_mute", "play_group",
               "apply_preset", "stop_all"],
     "voice": ["dialogue", "listen", "think", "speak"],
-    "interaction": ["arm", "await", "cancel"],
+    "interaction": ["arm", "await", "cancel", "calibrate"],
     "physical": ["effect", "stop", "reset"],
     "control": ["wait_event", "wait_cues", "branch", "random",
                 "transition", "complete"],
@@ -99,6 +99,8 @@ CUE_ACTION_META = {
                              "group": "Guest interaction"},
     "interaction.cancel":   {"label": "Cancel guest interaction",
                              "group": "Guest interaction"},
+    "interaction.calibrate": {"label": "Calibrate ambient microphone",
+                              "group": "Guest interaction"},
     "physical.effect":      {"label": "Physical effect",
                              "group": "Physical"},
     "physical.stop":        {"label": "Stop physical effect",
@@ -181,6 +183,15 @@ EVENT_TYPES = [
     "interaction.response_complete", "interaction.classified",
     "interaction.unrecognized", "interaction.timeout",
     "interaction.cancelled", "interaction.error",
+    # ambient calibration (v0.12 — experience-driven quiet-room
+    # measurement; scene transitions subscribe to the terminal three)
+    "interaction.calibration_started",
+    "interaction.calibration_progress",
+    "interaction.calibration_retry",
+    "interaction.calibration_retry_wait_over",
+    "interaction.calibration_completed",
+    "interaction.calibration_failed",
+    "interaction.calibration_cancelled",
     # speech recognition (v0.8 — Voice Activation;
     # interaction.* — session-scoped response classification)
     "speech.started", "speech.ended",
@@ -191,6 +202,9 @@ EVENT_TYPES = [
     "speech.interaction.session_started",
     "speech.interaction.session_ended",
     "speech.interaction.matched", "speech.interaction.unmatched",
+    # experience sequencing (v0.12 — group selections resolve at
+    # activation; sequence bookkeeping is report-visible)
+    "speech.sequence_updated", "speech.sequence_reset",
     # experience (emitted by the Director)
     "experience_requested", "experience_started", "scene_entered",
     "scene_completed", "cue_started", "cue_completed", "cue_failed",
@@ -212,6 +226,7 @@ RESOURCE_BY_CUE = {
     "voice.think": "voice", "voice.speak": "voice",
     "interaction.arm": "microphone", "interaction.await": "microphone",
     "interaction.cancel": "microphone",
+    "interaction.calibrate": "microphone",
     "physical.effect": "physical", "physical.stop": "physical",
     "physical.reset": "physical",
 }
@@ -256,6 +271,12 @@ CONDITION_FIELDS = [
     "interaction_category",     # category name from responses.categories
     "interaction_text",         # transcript that classified
     "interaction_confidence",   # recognizer confidence 0..1
+    # ambient calibration (contributed by the interaction subsystem's
+    # cond_ctx) — post-attempt outcome drives success/fallback branches
+    "interaction_calibrating",  # bool — measurement in flight
+    "calibration_outcome",      # completed|failed|cancelled|None
+    "calibration_ambient_dbfs", # measured floor on success
+    "calibration_reason",       # rejection/cancel reason
 ]
 
 

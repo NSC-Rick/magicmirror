@@ -5,6 +5,98 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Christmas Readiness & Experience Lifecycle
+
+- **P1a — experience-driven ambient calibration**
+  (`runtime/interaction/engine.py`, `runtime/subsystems.py`,
+  `shared/experience_contract.py`): new `interaction.calibrate` cue —
+  the Director can run a magical-awakening calibration ritual instead
+  of an operator opening Studio in front of guests. The engine owns an
+  async state machine reusing the existing capture pipeline (no second
+  capture process): configurable observation window, quiet-room
+  qualification (peak ceiling, contamination budget, p90–p10 stability
+  spread), bounded timeout, graceful retries, and speech-contaminated /
+  unstable sample rejection. Progress/retry/terminal events
+  (`interaction.calibration_*`) are scene-transition ready; the prior
+  valid `ambient_dbfs` is preserved on failure or cancel; voice
+  activation is suspended for the window and restored after; `arm`
+  refuses while calibrating. Contract 1.2.0.
+- **P1a — R0103 null-ambient root cause**: Studio `/interaction/calibrate`
+  called `provider.calibrate()` directly — the result never flowed
+  through `update_config`/persistence, so a restart reverted to
+  `ambient_dbfs: null` (effective threshold −53.7 dBFS ≈ resting TV
+  level — exactly the R0103 evidence). API calibration now routes
+  through the engine and persists via `update_config`.
+- **P1b — summoning sequences** (`runtime/speech/sequencer.py`,
+  `runtime/speech/engine.py`, `runtime/speech/rules.py`): activation
+  rules accept a `group` spec — repeated summons deliver ordered or
+  controlled-random distinct encounters. Only a *completed* execution
+  consumes the encounter; aborted/faulted leaves the member next and a
+  persistent failure is recorded `failed` after `max_failures` so the
+  sequence still advances. Group cooldowns, optional wrap, and a
+  theatrical `unavailable_experience_id` with a re-trigger guard.
+  In-flight activations reject `group_in_flight` — overlapping
+  launches are impossible. Selection evidence (candidates, reason,
+  history, cooldown) rides `speech.activation.matched`/`.rejected`
+  into Run Reports; `speech.sequence_updated`/`sequence_reset` events;
+  group state persists in `.speech.json` across restart; operator reset
+  via `POST /speech/groups/reset` (Studio `/api/speech/groups*`).
+  Speech contract 1.2.0; rules without `group` are unchanged.
+- **P2a — asset referential integrity & revision workflow**
+  (`studio/routes/media.py`, `studio/models/media_asset.py`):
+  - Delete protection now scans directed-experience `definition` and
+    `published_definition` JSON — not just responses/sequence steps —
+    and returns the dependent list in the 409 body. This is the
+    confirmed delete-then-reimport defect's protection path.
+  - New `POST /media/api/<id>/replace`: revised file under the SAME
+    asset_id — references and published definitions keep working;
+    version bumps, checksum/meta refresh, prior file retained;
+    `sync_state` → `pending` (deployed copies are stale until an
+    explicit transfer — never auto-synced).
+  - New `POST /media/api/<id>/rollback`: restores the most recent
+    retained revision.
+  - Asset API reports `deployed` + `deployed_stale` (runtime checksum
+    ≠ Studio checksum) for Studio-vs-Runtime deployment status.
+  - Upload/meta-sync now carries `version` + `checksum_sha256` so the
+    runtime index and Run Reports pin the exact revision played
+    (`assets[]` entries gain `checksum_sha256` + `revision`).
+- **P2b — Run Report execution isolation** (`runtime/reporting.py`):
+  R0093–R0096 cross-execution leakage fixed — post-close context
+  collection only mutates a record the event actually owns (foreign
+  `exec_id` events are journaled as `context_foreign_exec`, never
+  merged into structured fields); `manual_playback` matching only owns
+  unattributed playback events; close-time av/audio/final_state
+  snapshots are taken at close before heavy init; mixer counter deltas
+  stamp both window edges (`mixer_stats_start/end_elapsed_ms`); the
+  writer drains closings before inits and closes wake the writer
+  immediately instead of waiting a flush interval.
+- **P2c — Run Report final-state completeness**: `final_state` was `{}`
+  on every report (provider signature mismatch swallowed silently) —
+  fixed, and an unavailable snapshot now reports `available: false`
+  with a finding instead of masquerading as verified cleanup. The
+  Director now emits `scene_completed` for the still-open scene before
+  the terminal event — clean completions no longer leave scenes
+  `open_at_termination` (genuinely interrupted runs still do, honestly).
+- **Monitoring — observational AV-sync instrumentation** (no behavior
+  changes): `MixSource.arm_to_first_frame_ms` (gate-release→audible
+  latency), mixer `write_gap_max_ms` (worst write-loop pacing gap),
+  tracker `playing_to_vout_ms` (presentation latency), and
+  `final_state.clock.wall_minus_mono_ms` (NTP/suspend divergence since
+  process start). These are the measurable suspects behind the
+  unproven uptime↔lip-sync relationship.
+- **Contracts**: `INTERACTION_CONTRACT_VERSION` 1.2.0,
+  `SPEECH_CONTRACT_VERSION` 1.2.0; capability manifests updated;
+  `docs/examples/magical-awakening-calibration.json` acceptance ritual
+  + `docs/examples/summoning-sequence.json` operator config example;
+  Run Report schema documents `calibration`, asset identity fields and
+  the `context_foreign_exec` scope.
+- **Regression coverage**: calibration success/noise-rejection/retries/
+  timeout/cancel/persistence/mode-restore; ordered+random sequencing,
+  cooldowns, theatrical unavailability, failure semantics, persistence
+  and reset; asset delete protection incl. directed definitions,
+  replace/rollback, deploy-status flags; report isolation and
+  final-state reconciliation.
+
 ### Fixed — Loop→Response Replacement & Commissioning Hardening (R0073–R0077)
 
 - **P1 — loop→non-loop replacement** (`runtime/media_engine.py`):

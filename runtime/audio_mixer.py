@@ -267,6 +267,7 @@ class MixSource:
         self.state = "queued"        # queued|playing|paused|stopping|finished
         self.t0 = time.monotonic()
         self.armed_at = None
+        self.first_frame_at = None   # first real (non-fill) frame out
         self.buf = collections.deque()
         self.cap = 10                # ~200 ms decoded-ahead bound
         self.min_fill = 5            # ~100 ms prebuffer gate
@@ -447,6 +448,10 @@ class MixSource:
             else:
                 return "fill"            # still prebuffering
         if self.buf:
+            if self.first_frame_at is None:
+                # observational only — gate-release→first-audible-frame
+                # latency for the long-uptime AV-sync investigation
+                self.first_frame_at = time.monotonic()
             return self.buf.popleft()
         if self.eof or self.dec_err or not self.thread.is_alive():
             if self.end_reason is None:
@@ -585,6 +590,7 @@ class Mixer:
         self.last_output_error = None
         # instrumentation (names mirror the PoC acceptance matrix)
         self.stats = {"output_opens": 0, "writes": 0, "late_writes": 0,
+                      "write_gap_max_ms": 0.0,
                       "sink_underruns": 0, "src_underruns": 0,
                       "limiter_events": 0, "errors": [],
                       "out_peak": 0, "bytes": 0}
@@ -713,6 +719,13 @@ class Mixer:
             dt = self._now() - last_w
             if dt > 0.06:
                 self.stats["late_writes"] += 1
+            # observational — worst write-loop gap over the process
+            # lifetime; pacing drift here is the long-uptime sync
+            # suspect, and a single stall must be visible in the
+            # snapshot, not averaged away
+            gap_ms = dt * 1e3
+            if gap_ms > self.stats["write_gap_max_ms"]:
+                self.stats["write_gap_max_ms"] = round(gap_ms, 1)
             next_w += FRAME_PERIOD
             delay = next_w - self._now()
             if delay > 0:
@@ -766,7 +779,11 @@ class Mixer:
 
     @staticmethod
     def _src_row(s):
+        arm_to_frame = (None if s.armed_at is None or
+                        s.first_frame_at is None else
+                        round((s.first_frame_at - s.armed_at) * 1e3, 1))
         return {"id": s.id, "bus": s.bus, "path": s.path,
+                "arm_to_first_frame_ms": arm_to_frame,
                 "state": s.state, "armed": s.armed, "loop": s.loop,
                 "frames": s.frames, "expected": s.expected_frames,
                 "decoded": s.decoded, "discarded": s.discarded,

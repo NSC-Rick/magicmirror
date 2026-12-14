@@ -694,3 +694,283 @@ class TestSpeechAPI:
         assert r.status_code == 200
         d = r.get_json()["data"]
         assert "models" in d and "provider" in d
+
+
+# ---------------------------------------------------------------------------
+# experience sequencing (P1b — summoning history, selection, cooldown)
+# ---------------------------------------------------------------------------
+
+GROUP = {"id": "encounters",
+         "members": ["exp-a", "exp-b", "exp-c"],
+         "mode": "ordered", "cooldown_s": 30,
+         "unavailable_experience_id": "exp-away",
+         "unavailable_cooldown_s": 60}
+
+
+def _group_engine(**kw):
+    rules = [rule(id="summon", phrase="bring santa",
+                  experience_id="exp-a", group=GROUP,
+                  cooldown_s=0)]
+    launched = []
+
+    def activation(exp_id, ctx=None):
+        launched.append((exp_id, dict(ctx or {})))
+        return {"outcome": "activated",
+                "exec_id": f"e-{len(launched)}"}
+
+    eng, prov, clock = make_engine(
+        cfg={"activation_cooldown_s": 0,
+             "inhibit_during_experience": False},
+        rules=rules, activation=activation, **kw)
+    return eng, prov, clock, launched
+
+
+def _complete(eng, exec_id, outcome="completed"):
+    evt = {"completed": "experience_completed",
+           "aborted": "experience_aborted",
+           "faulted": "experience_faulted"}[outcome]
+    eng.handle_exec_event(
+        {"event_type": evt, "data": {"exec_id": exec_id}})
+
+
+class TestGroupValidation:
+    def test_group_spec_normalized(self):
+        r = rule(group={"id": "g", "members": ["a", "b"],
+                        "mode": "random", "cooldown_s": 10})
+        assert r["group"]["mode"] == "random"
+        assert r["group"]["members"] == ["a", "b"]
+        assert r["group"]["cooldown_s"] == 10
+
+    def test_group_requires_id_and_members(self):
+        from runtime.speech.rules import validate_rule as vr
+        _, errs = vr({"id": "x", "phrase": "hi",
+                      "experience_id": "e", "group": {"id": "",
+                                                      "members": []}})
+        assert any("group" in e for e in errs)
+
+    def test_group_mode_must_be_valid(self):
+        from runtime.speech.rules import validate_rule as vr
+        _, errs = vr({"id": "x", "phrase": "hi",
+                      "experience_id": "e",
+                      "group": {"id": "g", "members": ["a"],
+                                "mode": "shuffle"}})
+        assert any("group.mode" in e for e in errs)
+
+    def test_no_group_unchanged(self):
+        r = rule()
+        assert r["group"] is None
+
+
+class TestOrderedSequencing:
+    def test_ordered_members_play_in_sequence(self):
+        eng, prov, clock, launched = _group_engine()
+        prov.feed_final("bring santa")
+        assert launched[-1][0] == "exp-a"
+        _complete(eng, "e-1")
+        clock.advance(31)                    # past group cooldown
+        prov.feed_final("bring santa")
+        assert launched[-1][0] == "exp-b"
+        _complete(eng, "e-2")
+        clock.advance(31)
+        prov.feed_final("bring santa")
+        assert launched[-1][0] == "exp-c"
+
+    def test_aborted_does_not_consume_member(self):
+        """Failed/aborted/rejected execs must not silently consume a
+        successful encounter — the same member stays next."""
+        eng, prov, clock, launched = _group_engine()
+        prov.feed_final("bring santa")
+        assert launched[-1][0] == "exp-a"
+        _complete(eng, "e-1", "aborted")     # guest walked away
+        clock.advance(1)
+        prov.feed_final("bring santa")
+        assert launched[-1][0] == "exp-a"    # retried, not skipped
+
+    def test_persistent_failure_advances_after_max_failures(self):
+        """A member that keeps failing is recorded as 'failed' and the
+        sequence proceeds — a broken experience can't wedge the group."""
+        eng, prov, clock, launched = _group_engine()
+        prov.feed_final("bring santa")
+        _complete(eng, "e-1", "faulted")
+        clock.advance(1)
+        prov.feed_final("bring santa")       # exp-a again (1st failure)
+        _complete(eng, "e-2", "faulted")     # 2nd failure >= max_failures
+        clock.advance(1)
+        prov.feed_final("bring santa")
+        assert launched[-1][0] == "exp-b"    # sequence proceeded
+        hist = eng.group_status()["encounters"]["history_detail"]
+        assert hist[0]["outcome"] == "failed"
+        assert hist[0]["exp_id"] == "exp-a"
+
+    def test_no_overlapping_launches(self):
+        """While an activation is in flight a second summons can't
+        consume the sequence — in_flight rejection is explicit."""
+        eng, prov, clock, launched = _group_engine()
+        prov.feed_final("bring santa")
+        assert launched[-1][0] == "exp-a"
+        # pending exec — still running, no terminal yet
+        clock.advance(1)
+        prov.feed_final("bring santa")
+        assert len(launched) == 1
+        st = eng.status()
+        assert st["last_match"]["reason"] == "group_in_flight"
+
+
+class TestCooldownAndUnavailability:
+    def test_group_cooldown_routes_to_unavailable(self):
+        eng, prov, clock, launched = _group_engine()
+        prov.feed_final("bring santa")
+        _complete(eng, "e-1")
+        clock.advance(5)                     # inside 30 s group cooldown
+        prov.feed_final("bring santa")
+        # theatrical unavailable experience launches instead
+        assert launched[-1][0] == "exp-away"
+        assert launched[-1][1]["theatrical"] is True
+        assert launched[-1][1]["group_id"] == "encounters"
+
+    def test_unavailable_guard_prevents_repeat_trigger(self):
+        eng, prov, clock, launched = _group_engine()
+        prov.feed_final("bring santa")
+        _complete(eng, "e-1")
+        clock.advance(5)
+        prov.feed_final("bring santa")       # theatrical once
+        assert launched[-1][0] == "exp-away"
+        _complete(eng, "e-2")                # theatrical exec completes
+        clock.advance(5)
+        prov.feed_final("bring santa")       # guard holds — rejected
+        assert len(launched) == 2
+        assert eng.status()["last_match"]["reason"] == "group_cooldown"
+        clock.advance(60)                    # guard + cooldown expired —
+        prov.feed_final("bring santa")       # sequence resumes normally
+        assert launched[-1][0] == "exp-b"
+
+    def test_exhausted_sequence_uses_unavailable(self):
+        eng, prov, clock, launched = _group_engine()
+        for i in range(3):
+            prov.feed_final("bring santa")
+            _complete(eng, f"e-{i + 1}")
+            clock.advance(31)
+        prov.feed_final("bring santa")
+        assert launched[-1][0] == "exp-away"
+        assert launched[-1][1]["theatrical"] is True
+
+    def test_exhausted_without_unavailable_rejects(self):
+        g = dict(GROUP)
+        g["unavailable_experience_id"] = None
+        rules = [rule(id="summon", phrase="bring santa",
+                      experience_id="exp-a", group=g, cooldown_s=0)]
+        launched = []
+        eng, prov, clock = make_engine(
+            cfg={"activation_cooldown_s": 0,
+                 "inhibit_during_experience": False},
+            rules=rules,
+            activation=lambda e, c: launched.append(e) or
+            {"outcome": "activated", "exec_id": "x"})
+        for i in range(3):
+            prov.feed_final("bring santa")
+            _complete(eng, "x")
+            clock.advance(31)
+        prov.feed_final("bring santa")
+        assert launched.count == 3 or len(launched) == 3
+        assert eng.status()["last_match"]["reason"] == \
+            "group_sequence_complete"
+
+
+
+class TestRandomMode:
+    def test_random_never_immediate_repeat(self):
+        import random as _r
+        g = dict(GROUP)
+        g.update({"mode": "random", "cooldown_s": 0,
+                  "unavailable_experience_id": None})
+        rules = [rule(id="summon", phrase="bring santa",
+                      experience_id="exp-a", group=g, cooldown_s=0)]
+        launched = []
+        eng, prov, clock = make_engine(
+            cfg={"activation_cooldown_s": 0,
+                 "inhibit_during_experience": False},
+            rules=rules, rng=_r.Random(7),
+            activation=lambda e, c: launched.append((e, c)) or
+            {"outcome": "activated",
+             "exec_id": f"e-{len(launched)}"})
+        for i in range(8):
+            prov.feed_final("bring santa")
+            _complete(eng, f"e-{i + 1}")
+            clock.advance(1)
+        assert all(launched[i][0] != launched[i + 1][0]
+                   for i in range(len(launched) - 1))
+        assert all(x in {"exp-a", "exp-b", "exp-c"}
+                   for x, _ in launched)
+
+
+class TestSequencerPersistence:
+    def test_history_survives_restore(self):
+        eng, prov, clock, launched = _group_engine()
+        prov.feed_final("bring santa")
+        _complete(eng, "e-1")
+        snap = eng._sequencer.snapshot()
+        eng2, prov2, clock2, launched2 = _group_engine(
+            groups_state=snap)
+        clock2.advance(31)
+        prov2.feed_final("bring santa")
+        assert launched2[-1][0] == "exp-b"
+
+    def test_reset_clears_history(self):
+        eng, prov, clock, launched = _group_engine()
+        prov.feed_final("bring santa")
+        _complete(eng, "e-1")
+        eng.reset_group_history("encounters")
+        clock.advance(1)
+        prov.feed_final("bring santa")
+        assert launched[-1][0] == "exp-a"
+
+    def test_reset_all_groups(self):
+        eng, prov, clock, launched = _group_engine()
+        prov.feed_final("bring santa")
+        _complete(eng, "e-1")
+        eng.reset_group_history()
+        assert eng.group_status() == {}
+
+    def test_persist_payload_includes_groups(self):
+        saved = []
+        eng, prov, clock, launched = _group_engine(
+            persist_cb=saved.append)
+        prov.feed_final("bring santa")
+        _complete(eng, "e-1")
+        assert saved and saved[-1]["groups"]["encounters"][
+            "history"][0]["exp_id"] == "exp-a"
+
+
+class TestGroupObservability:
+    def test_selection_evidence_in_events(self):
+        evs = FakeEvents()
+        eng, prov, clock, launched = _group_engine(events=evs)
+        prov.feed_final("bring santa")
+        matched = [e for e in evs.events
+                   if e["type"] == "speech.activation.matched"]
+        assert matched
+        g = matched[-1]["data"]["group"]
+        assert g["group_id"] == "encounters"
+        assert g["reason"] == "next_in_sequence"
+        assert g["candidates"]
+        assert "history" in g
+        assert "cooldown_remaining_s" in g
+
+    def test_rejected_activation_carries_group_reason(self):
+        evs = FakeEvents()
+        eng, prov, clock, launched = _group_engine(events=evs)
+        prov.feed_final("bring santa")
+        clock.advance(1)
+        prov.feed_final("bring santa")
+        rej = [e for e in evs.events
+               if e["type"] == "speech.activation.rejected"]
+        assert rej[-1]["data"]["reason"] == "group_in_flight"
+        assert rej[-1]["data"]["group"]["group_id"] == "encounters"
+
+    def test_status_exposes_group_state(self):
+        eng, prov, clock, launched = _group_engine()
+        prov.feed_final("bring santa")
+        _complete(eng, "e-1")
+        gs = eng.status()["groups"]["encounters"]
+        assert gs["history"] == ["exp-a"]
+        assert gs["cooldown_remaining_s"] > 0

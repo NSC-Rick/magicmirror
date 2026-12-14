@@ -347,12 +347,18 @@ def test_cond_ctx_fields_exposed():
 def test_contract_accepts_interaction_cues():
     from shared.experience_contract import (CUE_TYPES, EVENT_TYPES,
                                             RESOURCE_BY_CUE)
-    assert set(CUE_TYPES["interaction"]) == {"arm", "await", "cancel"}
+    assert set(CUE_TYPES["interaction"]) == {
+        "arm", "await", "cancel", "calibrate"}
     for e in ("interaction.response_complete", "interaction.timeout",
               "interaction.armed", "interaction.cancelled",
-              "interaction.error"):
+              "interaction.error",
+              "interaction.calibration_started",
+              "interaction.calibration_completed",
+              "interaction.calibration_failed",
+              "interaction.calibration_cancelled"):
         assert e in EVENT_TYPES
     assert RESOURCE_BY_CUE["interaction.await"] == "microphone"
+    assert RESOURCE_BY_CUE["interaction.calibrate"] == "microphone"
 
 
 # ---------------------------------------------------------------------
@@ -467,3 +473,306 @@ class TestCommissioningV072:
         assert devs[0]["id"] == "plughw:CARD=Device_1,DEV=0"
         assert devs[0]["hw_id"] == "hw:1,0"
         assert devs[1]["id"] == "plughw:CARD=Headphones,DEV=0"
+
+
+# ---------------------------------------------------------------------------
+# ambient calibration (P1a — experience-driven quiet-room measurement)
+# ---------------------------------------------------------------------------
+
+def _mk_calib(playback=None, persist=None):
+    evs = []
+    t = [1000.0]
+    eng = InteractionEngine(
+        provider=SimulatedMicProvider({}),
+        on_director_event=lambda e: evs.append(e["type"]),
+        playback_active=playback or (lambda: False),
+        now=lambda: t[0], auto_tick=False, persist_cb=persist)
+    eng.provider._stop.set()
+    return eng, evs, t
+
+
+def _feed(eng, level, n):
+    for _ in range(n):
+        eng.provider.feed(level)
+
+
+def test_calibration_success_persists_and_applies():
+    """Quiet-room window → ambient adopted through update_config and
+    PERSISTED (the R0103 hole: provider-level calibrate never reached
+    the config file)."""
+    saved = []
+    eng, evs, t = _mk_calib(persist=saved.append)
+    eng.provider.ambient_dbfs = -60.0          # prior valid floor
+    r = eng.calibrate({"seconds": 0.5, "retries": 0,
+                       "exec_id": "e-cal"})
+    assert r["calibrating"] is True
+    assert eng.calibrating()
+    assert "interaction.calibration_started" in evs
+    _feed(eng, -55.0, 12)                      # 600 ms of quiet frames
+    t[0] += 0.6
+    eng.tick()
+    assert not eng.calibrating()
+    assert "interaction.calibration_completed" in evs
+    out = eng.calibration_outcome
+    assert out["outcome"] == "completed"
+    assert out["ambient_dbfs"] == -55.0
+    assert out["prev_ambient_dbfs"] == -60.0
+    assert out["persisted"] is True
+    assert out["exec_id"] == "e-cal"
+    # applied + persisted — restart now survives (R0103 fix)
+    assert eng.provider.ambient_dbfs == -55.0
+    assert saved and saved[-1]["ambient_dbfs"] == -55.0
+
+
+def test_calibration_speech_contamination_rejected_then_retry():
+    """Frames above the quiet ceiling contaminate the sample set; the
+    attempt rejects, retries, and a clean retry window succeeds."""
+    eng, evs, t = _mk_calib()
+    eng.calibrate({"seconds": 0.5, "retries": 1, "retry_delay_s": 0.5})
+    _feed(eng, -20.0, 12)                      # speech-level frames
+    t[0] += 0.6
+    eng.tick()
+    assert "interaction.calibration_retry" in evs
+    assert eng.calibrating()                   # attempt 2 armed
+    t[0] += 0.6                                # settle delay
+    eng.tick()
+    _feed(eng, -58.0, 12)                      # quiet retry window
+    t[0] += 0.6
+    eng.tick()
+    out = eng.calibration_outcome
+    assert out["outcome"] == "completed"
+    assert out["attempts"] == 2
+    assert out["ambient_dbfs"] == -58.0
+
+
+def test_calibration_rejection_preserves_prior_ambient():
+    """Exhausted retries → failed outcome; the previous valid floor is
+    retained, never clobbered by a bad measurement."""
+    saved = []
+    eng, evs, t = _mk_calib(persist=saved.append)
+    eng.provider.ambient_dbfs = -51.0
+    eng.calibrate({"seconds": 0.5, "retries": 1, "retry_delay_s": 0.1})
+    for attempt in range(3):
+        _feed(eng, -15.0, 12)                  # contaminated every try
+        t[0] += 0.7
+        eng.tick()
+    assert "interaction.calibration_failed" in evs
+    out = eng.calibration_outcome
+    assert out["outcome"] == "failed"
+    assert out["reason"] == "speech_or_noise_detected"
+    assert eng.provider.ambient_dbfs == -51.0  # preserved
+    assert not saved                           # nothing persisted
+
+
+def test_calibration_unstable_level_rejected():
+    """A wildly swinging room gives an unusable percentile — reject as
+    unstable rather than adopting a meaningless floor."""
+    eng, evs, t = _mk_calib()
+    eng.calibrate({"seconds": 0.5, "retries": 0})
+    for i in range(12):
+        eng.provider.feed(-70.0 if i % 2 else -40.0)
+    t[0] += 0.6
+    eng.tick()
+    assert eng.calibration_outcome["reason"] == "unstable_level"
+
+
+def test_calibration_timeout_no_quiet_window():
+    """Playback suppresses the whole window (feedback chime looping) —
+    bounded deadline ends it as no_quiet_window, never wedges."""
+    playing = [True]
+    eng, evs, t = _mk_calib(playback=lambda: playing[0])
+    eng.calibrate({"seconds": 0.5, "timeout_s": 3.0})
+    _feed(eng, -50.0, 10)                      # all suppressed — no samples
+    t[0] += 3.2
+    eng.tick()
+    out = eng.calibration_outcome
+    assert out["outcome"] == "failed"
+    assert out["reason"] == "no_quiet_window"
+    assert out["samples"] == 0
+
+
+def test_calibration_feedback_frames_excluded():
+    """Suppression frames (feedback audio in flight) never enter the
+    sample set — the window only accumulates quiet-room samples."""
+    playing = [True]
+    eng, evs, t = _mk_calib(playback=lambda: playing[0])
+    eng.calibrate({"seconds": 0.5})
+    _feed(eng, -25.0, 8)                       # chime playing — suppressed
+    assert eng._calib["samples"] == []
+    playing[0] = False
+    t[0] += 0.6                                # past suppress_ms decay
+    _feed(eng, -56.0, 12)                      # room tone only
+    t[0] += 0.6
+    eng.tick()
+    assert eng.calibration_outcome["outcome"] == "completed"
+    assert eng.calibration_outcome["ambient_dbfs"] == -56.0
+    assert eng.calibration_outcome["suppressed_ms"] > 0
+
+
+def test_calibration_cancel_preserves_ambient():
+    eng, evs, t = _mk_calib()
+    eng.provider.ambient_dbfs = -52.5
+    eng.calibrate({"seconds": 3.0})
+    _feed(eng, -55.0, 4)
+    eng.cancel_calibration("scene_exit")
+    assert "interaction.calibration_cancelled" in evs
+    assert eng.calibration_outcome["outcome"] == "cancelled"
+    assert eng.provider.ambient_dbfs == -52.5
+
+
+def test_calibration_arm_rejected_while_calibrating():
+    """A detection session cannot start mid-calibration — the single
+    capture pipeline can't serve both VAD and measurement."""
+    eng, evs, t = _mk_calib()
+    eng.calibrate({"seconds": 3.0})
+    r = eng.arm()
+    assert r.get("armed") is False
+    assert r["reason"] == "calibration_active"
+    eng.cancel_calibration()
+    assert eng.arm()["armed"] is True
+
+
+def test_calibration_progress_events():
+    eng, evs, t = _mk_calib()
+    eng.calibrate({"seconds": 2.0})
+    _feed(eng, -55.0, 5)
+    t[0] += 0.5
+    eng.tick()
+    assert "interaction.calibration_progress" in evs
+    _feed(eng, -55.0, 35)
+    t[0] += 1.6
+    eng.tick()
+    assert "interaction.calibration_completed" in evs
+
+
+def test_calibration_outcome_in_status():
+    eng, evs, t = _mk_calib()
+    st = eng.status()
+    assert st["calibrating"] is False
+    eng.calibrate({"seconds": 0.5})
+    assert eng.status()["calibrating"] is True
+    _feed(eng, -55.0, 12)
+    t[0] += 0.6
+    eng.tick()
+    assert eng.status()["calibration_outcome"]["outcome"] == "completed"
+
+
+# ---------------------------------------------------------------------------
+# calibration cue — subsystem adapter orchestration
+# ---------------------------------------------------------------------------
+
+class _FakeSpeech:
+    def __init__(self):
+        self.mode = "armed"
+
+    def set_mode(self, mode):
+        self.mode = mode
+        return {"mode": mode, "changed": True}
+
+
+def test_calibrate_cue_suspends_and_restores_speech_mode():
+    """The cue suspends global activation for the measurement window
+    and restores the prior mode at the terminal event — contamination
+    can't summon and activation comes back exactly."""
+    from runtime.subsystems import InteractionSubsystem
+    eng, evs, t = _mk_calib()
+    sp = _FakeSpeech()
+    sub = InteractionSubsystem(SimpleNamespace(
+        interaction=eng, speech=sp))
+    cue = {"type": "interaction.calibrate", "id": "cal1",
+           "params": {"seconds": 0.5}}
+    ack, info = sub.execute(cue, {"_exec_id": "e1"})
+    assert ack
+    assert sp.mode == "suspended"              # activation inert
+    assert sub.is_done(cue) is None            # still running
+    _feed(eng, -55.0, 12)
+    t[0] += 0.6
+    eng.tick()
+    assert sub.is_done(cue) is True
+    assert sp.mode == "armed"                  # restored
+    assert eng.calibration_outcome[
+        "speech_restored_mode"] == "armed"
+
+
+def test_calibrate_cue_failure_still_restores_mode():
+    from runtime.subsystems import InteractionSubsystem
+    eng, evs, t = _mk_calib()
+    sp = _FakeSpeech()
+    sub = InteractionSubsystem(SimpleNamespace(
+        interaction=eng, speech=sp))
+    cue = {"type": "interaction.calibrate", "id": "cal2",
+           "params": {"seconds": 0.5, "retries": 0}}
+    sub.execute(cue, {})
+    _feed(eng, -15.0, 12)
+    t[0] += 0.6
+    eng.tick()
+    assert eng.calibration_outcome["outcome"] == "failed"
+    assert sp.mode == "armed"                  # restored on failure too
+
+
+def test_calibrate_cue_cancel_restores_mode():
+    from runtime.subsystems import InteractionSubsystem
+    eng, evs, t = _mk_calib()
+    sp = _FakeSpeech()
+    sub = InteractionSubsystem(SimpleNamespace(
+        interaction=eng, speech=sp))
+    cue = {"type": "interaction.calibrate", "id": "cal3",
+           "params": {"seconds": 5.0}}
+    sub.execute(cue, {})
+    assert sp.mode == "suspended"
+    sub.cancel(cue)                            # scene exit teardown
+    assert sp.mode == "armed"
+    assert eng.calibration_outcome["outcome"] == "cancelled"
+
+
+def test_rehearsal_calibration_cue_runs_and_branches():
+    """Rehearsal parity: interaction.calibrate runs the REAL engine
+    path — quiet frames complete it, the outcome feeds cond_ctx for
+    success/fallback branching, speech mode suspends+restores."""
+    from studio.services.rehearsal import RehearsalSession
+    defn = {
+        "experience": {"id": "cal-exp", "name": "Cal", "version": 1,
+                       "entry_scene": "s1",
+                       "activation": {"auto": False}},
+        "scenes": [
+            {"id": "s1", "stage": "engagement",
+             "completion": "manual",
+             "cues": [{"id": "cal", "type": "interaction.calibrate",
+                       "params": {"seconds": 0.5, "retries": 0},
+                       "completion": {"type": "adapter"}},
+                      {"id": "go", "type": "control.transition",
+                       "params": {"to_scene": "s2"},
+                       "trigger": {"type": "on_event",
+                                   "event": "interaction."
+                                   "calibration_completed"}}],
+             "transitions": [{"event": "interaction.calibration_failed",
+                              "to_scene": "s3"}]},
+            {"id": "s2", "stage": "recovery",
+             "completion": "all_cues_done",
+             "cues": [{"id": "chime", "type": "lighting.effect",
+                       "params": {"effect": "twinkle"}}],
+             "transitions": []},
+            {"id": "s3", "stage": "recovery",
+             "completion": "all_cues_done",
+             "cues": [{"id": "off", "type": "lighting.off"}],
+             "transitions": []},
+        ],
+    }
+    s = RehearsalSession(defn, rng_seed=1)
+    s.start()
+    for _ in range(3):
+        s.tick(100)                            # cue dispatched
+    for _ in range(20):                        # ~1 s quiet frames (the
+        s.interaction.provider.feed(-55.0)     # first ~500 ms of clock
+        s.tick(50)                             # are echo-suppressed)
+    for _ in range(10):                        # finish + transition
+        s.tick(200)
+    snap = s.director.snapshot()
+    assert snap["state"] == "idle"             # s2 completed -> dormant
+    assert s.speech.mode == "armed"            # activation restored
+    out = s.interaction.calibration_outcome
+    assert out["outcome"] == "completed"
+    assert out["ambient_dbfs"] == -55.0
+    kinds = [e["event_type"] for e in s.events.list(200)]
+    assert "interaction.calibration_started" in kinds
+    assert "interaction.calibration_completed" in kinds
