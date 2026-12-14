@@ -31,9 +31,9 @@ diff and environment snapshot are one click deeper.
 | Summary | run id, trigger (how it started), outcome, termination reason, duration, device, character, build (version + git commit — dirty flags shown) |
 | Timeline | scene entry/exit, expected vs actual duration, per-cue eligible→dispatch→ack→complete timing |
 | Decisions | every event the Director evaluated: which transitions were candidates, what each condition resolved to, which won and why the rest were rejected — including events that matched *nothing* |
-| Media / AV | playback lifecycle (load, play, first frame mapped, end-hold, transitions) + the AV compensation actually applied |
+| Media / AV | playback lifecycle (load, play, first frame mapped, end-hold, transitions) + the AV compensation actually applied; `item_transitions` records requested-vs-observed native item identity per replacement (`media.identity_mismatch` warns when they disagree >1.5 s) |
 | Audio | per-instance bus/gain/underruns + mixer snapshot at finish |
-| Interaction | arm→listening→speech→classify window: threshold, ambient level, peak levels, what the guest's audio looked like vs the gate |
+| Interaction | arm→listening→speech→classify window: threshold, ambient level, peak levels, what the guest's audio looked like vs the gate; terminal outcomes carry `speech_evidence` (utterance starts / qualified / discarded / peak / total ms) so silence-with-blips and a completed-unmatched utterance stay distinguishable |
 | Speech | transcript (per privacy mode), candidates with scores, selected category or the exact rejection reason |
 | Configuration | the *effective* config at exec start — the overrides list shows YAML-vs-persisted discrepancies (e.g. av_sync 250 → 1500) |
 | Environment | CPU/temp/memory/storage/USB/display/ALSA at exec start + min/max/avg resource samples during the run |

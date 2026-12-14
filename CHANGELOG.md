@@ -5,6 +5,81 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Loop→Response Replacement & Commissioning Hardening (R0073–R0077)
+
+- **P1 — loop→non-loop replacement** (`runtime/media_engine.py`):
+  confirmed root cause for the ~8 s early-audio / one-extra-iteration
+  defect seen in five consecutive Pi-5 runs — the MLP `repeat`
+  playback mode was still armed when `next()` was called, so libVLC
+  honoured one more outgoing iteration before the appended item
+  mapped, and a `playing` verdict checked only player *state* (still
+  Playing the outgoing item), releasing the gated incoming audio
+  against the wrong native item.
+  - Repeat mode is now cleared **before** any advance/fresh-list
+    decision and re-armed after the play commits.
+  - `next()` is verified against synchronous native item identity
+    (`get_media` mrl); an advisory success that didn't advance forces
+    `play_item_at_index`, then falls back to a fresh one-item list.
+  - `playing`/`vout`/`paused` verdicts and the reconcile net now
+    require the observed native item to be the tracked item
+    (`idx == _item_pos` when provable) — a stale outgoing-item Playing
+    can no longer arm the incoming generation or release its audio.
+  - The seam claims the appended item index optimistically, so
+    outgoing-item events can never satisfy the incoming generation.
+  - New diagnostic: `media.identity_mismatch` journal event when
+    requested-vs-observed item identity disagrees >1.5 s, carrying
+    `expected_item`/`observed_item`/`mismatch_ms`; tracker stamps
+    `playback_mode` (repeat|default) on every lifecycle event.
+  - Lifecycle verify tasks now bind the event name/serial at submit
+    time — the drain's late-bound lambda let a queued verify run under
+    the *next* dequeued event's name during bursts (duplicate/mislabeled
+    verdicts; found via the new identity gating tests).
+  - Fresh-list paths (`_fresh_list`, `play_list`) now release a
+    lingering pause — a superseded end-hold could otherwise freeze the
+    reused player under the new generation.
+- **P2 — silence vs unrecognized speech**
+  (`runtime/interaction/engine.py`, `runtime/speech/engine.py`,
+  `runtime/subsystems.py`): session speech evidence now lands on
+  `interaction.timeout`/`interaction.unrecognized`
+  (`speech_starts`/`qualified_utterances`/`discarded_starts`/
+  `peak_dbfs`/`total_speech_ms`) so incidental acoustic activity is
+  distinguishable from a qualified utterance; completed-but-unmatched
+  finals flow recognizer → GIE (`on_unmatched` → `queue_unmatched`)
+  and journal as `interaction.unmatched_utterance`.
+- **P2 — configurable early fallback**: new `unmatched_grace_s`
+  interaction knob (default `0` = unchanged full-window behavior;
+  validated < `response_timeout_s`). When enabled, a qualified
+  utterance that produced no category match ends `unrecognized` after
+  the grace while quiescent — new speech activity keeps the window
+  open (guest corrections preserved); `interaction.classified` still
+  wins outright.
+- **P3 — Run Report integrity** (`runtime/reporting.py`,
+  `runtime/speech/engine.py`, `shared/execution_report.py`):
+  - `speech.interaction.session_ended` now carries `exec_id` — the
+    owning exec record sees it; post-close arrivals still reconcile
+    `ended_ms`/`restored_mode`/`reason` via the post-context tail
+    (structured collection now continues past close, not just journal
+    append).
+  - Scenes that never emit `scene_completed` reconcile to
+    `open_at_termination` instead of reading as dropped transitions;
+    `provenance.finalized_at` stamps the finalized record.
+  - `media.item_transitions[]` derives requested-vs-observed native
+    item identity per `playback_started`/`loop_boundary`/
+    `identity_mismatch` event.
+  - `derive_warnings` flags `media.identity_mismatch` occurrences —
+    the five zero-warning defective runs would now warn.
+- **Regression tests**: 8 libVLC-harness tests covering
+  repeat-cleared-before-advance ordering, stalled `next()` forced via
+  `play_item_at_index`, unadvanceable → fresh list, stale-Playing
+  identity drop, pending loop-restart invalidation and the mismatch
+  diagnostic; 10 interaction/speech tests covering speech evidence,
+  grace fallback (off/early/deferred/classify-wins), config
+  validation and recognizer→GIE wiring; 3 Run Report tests.
+- **Acceptance fixture**: `docs/examples/r0073-replacement-fixture.json`
+  — intro → looping listen (armed interaction) → classified/fallback
+  non-loop response → farewell → dormant, with physical + report
+  expectations documented per branch.
+
 ### Added — Execution Observability & Diagnostics (Run Report, report schema 1.0)
 
 - **Canonical execution record** (`shared/execution_report.py`): one

@@ -166,6 +166,7 @@ class PlaybackTracker:
         self.on_complete = None  # "black" | "hold" | "loop"
         self.loop_iterations = 0
         self.dialogue = False    # declared dialogue flag (cue meta)
+        self.playback_mode = None
         self.generation = 0
         self.player_session = None
         self.item_index = None
@@ -195,6 +196,7 @@ class PlaybackTracker:
             "percent_complete": pct,
             "loop": self.loop,
             "loop_iterations": self.loop_iterations,
+            "playback_mode": self.playback_mode,
             "dialogue": self.dialogue,
             "on_complete": self.on_complete,
             "generation": self.generation,
@@ -639,6 +641,7 @@ class LibVlcBackend(PlayerBackend):
             return
         try:
             setter(mode)
+            self._tracker.playback_mode = "repeat" if loop else "default"
         except Exception as e:
             log.warning("playback mode set failed (loop=%s): %s",
                         loop, e)
@@ -787,9 +790,13 @@ class LibVlcBackend(PlayerBackend):
                         self._maybe_hold()
                     self._on_event(name, self._tracker.snapshot())
                 else:
+                    # name/serial must bind NOW — a bare closure sees the
+                    # NEXT dequeued item's values (event bursts around a
+                    # transition were cross-verifying: a 'paused' verify
+                    # could run as 'next_item' and emit a second verdict)
                     self._exec.submit(
                         f"verify_{name}",
-                        lambda: self._verify(name, serial))
+                        lambda n=name, s=serial: self._verify(n, s))
             except Exception:
                 pass
 
@@ -853,12 +860,20 @@ class LibVlcBackend(PlayerBackend):
         # (the farewell-cue skip on the Pi). The stop path clears _mrls,
         # so 'stopped' accepts empty-list identity too.
         gen_owned = serial == getattr(self, "_exec_serial", 0)
+        # R0073: 'playing'/'vout'/'paused' also carry an identity claim —
+        # during a loop→replacement the outgoing item's own Playing
+        # state satisfies st_mp while the WRONG native item is live;
+        # admitting it releases gated incoming audio ~8s early and
+        # mislabels the tracker. idx<0 = unprovable → state-only
+        # (no evidence of wrongness), provable-wrong is dropped and
+        # the reconcile net re-arms once native catches up.
+        ident_ok = idx < 0 or idx == self._item_pos
         if name == "playing":
-            ok = st_mp == S.Playing
+            ok = st_mp == S.Playing and ident_ok
         elif name == "vout":
-            ok = st_mp in (S.Playing, S.Paused)
+            ok = st_mp in (S.Playing, S.Paused) and ident_ok
         elif name == "paused":
-            ok = st_mp == S.Paused
+            ok = st_mp == S.Paused and ident_ok
         elif name == "stopped":
             # Only a SEQUENCE-level stop is load-bearing — item stops
             # inside a live list never flip the MLP's own state.
@@ -870,7 +885,12 @@ class LibVlcBackend(PlayerBackend):
         elif name == "error":
             ok = gen_owned and st_mp == S.Error and identity
         elif name == "next_item":
-            ok = idx >= 0
+            # never regressive — a stale announce landing behind the
+            # optimistic claim would clobber _item_pos back onto the
+            # outgoing item and reopen the identity gate to its events.
+            # Same-item announces stay admissible: under repeat they
+            # are the loop-boundary evidence _apply counts.
+            ok = idx >= self._item_pos
         else:
             ok = False
         if ok:
@@ -896,16 +916,37 @@ class LibVlcBackend(PlayerBackend):
         idx = self._media_index()
         t = self._tracker
         S = self._vlc.State
+        ident_ok = idx < 0 or idx == self._item_pos
         if idx >= 0 and idx != self._item_pos:
+            # outgoing item observably still live while the tracker
+            # expects the incoming one — count the window and emit an
+            # actionable diagnostic past the bound instead of silently
+            # absorbing it (R0073 repeat-replay evidence)
+            since = getattr(self, "_mismatch_since", 0.0)
+            if not since:
+                self._mismatch_since = time.monotonic()
+            elif time.monotonic() - since > 1.5:
+                self._mismatch_since = time.monotonic()   # re-arm —
+                snap = dict(t.snapshot())                 # rate-limit
+                snap.update({"expected_item": self._item_pos,
+                             "observed_item": idx,
+                             "mismatch_ms": int(
+                                 (time.monotonic() - since) * 1000)})
+                self._on_event("identity_mismatch", snap)
+        else:
+            self._mismatch_since = 0.0
+        if idx > self._item_pos and t.status != C.PB_STARTING:
             self._evt_q.put(("apply", "next_item", None, serial, idx))
-        if t.status == C.PB_STARTING and st_mp == S.Playing:
+        if t.status == C.PB_STARTING and st_mp == S.Playing and \
+                ident_ok:
             self._evt_q.put(("apply", "playing", None, serial, idx))
         elif t.status == C.PB_ACTIVE:
-            if st_mp == S.Paused and not (
+            if st_mp == S.Paused and ident_ok and not (
                     self._holding or self._comp_holding):
                 self._evt_q.put(("apply", "paused", None, serial, idx))
             elif st_mlp in (S.Stopped, S.Ended) and \
-                    st_mp in (S.Stopped, S.Ended):
+                    st_mp in (S.Stopped, S.Ended) and \
+                    idx == self._item_pos:
                 self._evt_q.put(
                     ("apply",
                      "ended" if st_mp == S.Ended else "stopped",
@@ -1039,6 +1080,13 @@ class LibVlcBackend(PlayerBackend):
                 # a boundary, not a queued advance, and must not run the
                 # AvLink next-item ownership path.
                 self._loop_boundary(name, idx, restart=False)
+                return False
+            if idx < self._item_pos:
+                # a regressive announce can never be an advance — the
+                # outgoing item's residue must not move the tracked
+                # item backwards (identity gate integrity)
+                log.info("regressive next_item dropped "
+                         "(idx=%s pos=%s)", idx, self._item_pos)
                 return False
             # Verified item change (get_media mrl match) inside the one
             # vout — _item_pos is PROVEN, never event-counted. Cached
@@ -1606,8 +1654,9 @@ class LibVlcBackend(PlayerBackend):
         """EXECUTOR-SIDE: all native calls live here — media_new/options,
         list build/advance, fullscreen. Never call from a request thread."""
         t0 = time.monotonic()
-        self._armed_media = True
-        self._warming = False
+        had_content = self._armed_media   # a pause can only linger if
+        self._armed_media = True          # this player already ran real
+        self._warming = False             # media (superseded hold)
         self._ensure_mlp()
         media = self._inst.media_new(spec["path"])
         for opt in spec["options"]:
@@ -1630,6 +1679,14 @@ class LibVlcBackend(PlayerBackend):
                 and self._item_pos == len(self._mrls) - 1)
         log.info("exec_play live=%s item_pos=%d mrls=%d",
                  live, self._item_pos, len(self._mrls))
+        # R0073–R0077: any repeat mode still armed on the MLP must be
+        # cleared BEFORE the advance/replace decision — with 'repeat'
+        # set the player honours the pending iteration first and
+        # replays the outgoing clip once (~full duration) before the
+        # appended item maps. Clearing is always safe (only pre-armed
+        # 'repeat' broke older builds); the requested mode is re-armed
+        # after the play commits.
+        self._set_playback_mode(False)
         advanced = False
         if live:
             if self._list.add_media(media) == 0:
@@ -1649,16 +1706,46 @@ class LibVlcBackend(PlayerBackend):
                 self._holding = False   # the seam owns the flag now
                 advanced = self._mlp.next() >= 0
                 if advanced:
-                    # get_media already reports the new item — item
-                    # identity is synchronous truth; the NextItemSet
-                    # event later confirms it (never counts it).
+                    # Claim the appended index as the tracked item
+                    # BEFORE consulting native state — a stale
+                    # 'playing'/'vout' from the outgoing item can then
+                    # never satisfy this generation's identity gate
+                    # while libvlc is still mid-advance (R0073).
+                    expected = len(self._mrls) - 1
+                    self._item_pos = expected
                     idx = self._media_index()
-                    if idx >= 0:
-                        self._item_pos = idx
+                    if idx != expected:
+                        # 'next()>=0' that did NOT change the native
+                        # item is an advisory success, not an advance
+                        # (repeat swallowed it) — force the appended
+                        # item or fall back to a fresh list.
+                        play_at = getattr(
+                            self._mlp, "play_item_at_index", None)
+                        ok = -1
+                        try:
+                            ok = play_at(expected) if play_at else -1
+                        except Exception:
+                            ok = -1
+                        if ok >= 0:
+                            log.info("advance forced via "
+                                     "play_item_at_index(%d)", expected)
+                        else:
+                            log.warning("next() did not advance "
+                                        "native item (idx=%s want=%d) "
+                                        "— fresh list", idx, expected)
+                            advanced = False
         if not advanced:
             self._list_starts = [start]
             self._item_start_ms = start
             self._holding = False
+            if had_content:
+                # the reused player may still carry a superseded
+                # end-hold pause — a fresh list must not inherit a
+                # frozen player
+                try:
+                    self._mp.set_pause(0)
+                except Exception:
+                    pass
             self._fresh_list(media)
         # Seed the item's duration from the container itself — bound to
         # THIS spec (no cross-play races) and NEVER a cold probe: a
@@ -1707,6 +1794,7 @@ class LibVlcBackend(PlayerBackend):
         """EXECUTOR-SIDE: queued sequential advance — one list, all items;
         the MLP advances at each item end inside the same vout (the
         PoC-C commissioned pair mechanism)."""
+        had_content = self._armed_media
         self._armed_media = True
         self._warming = False
         self._ensure_mlp()
@@ -1725,6 +1813,15 @@ class LibVlcBackend(PlayerBackend):
         self._item_start_ms = self._list_starts[0] \
             if self._list_starts else 0
         self._holding = False
+        # clear any repeat mode the previous play armed — it must not
+        # apply to the new list's first item
+        self._set_playback_mode(False)
+        if had_content:
+            # a superseded end-hold pause must not freeze the new list
+            try:
+                self._mp.set_pause(0)
+            except Exception:
+                pass
         self._mlp.set_media_list(ml)
         self._mlp.play()
         hint = specs[0].get("dur_hint") if specs else None
@@ -1784,6 +1881,7 @@ class LibVlcBackend(PlayerBackend):
         t.item_index = None
         t.loop = bool(loop)
         t.loop_iterations = 0
+        t.playback_mode = None    # re-stamped by _set_playback_mode
         t.dialogue = bool((meta or {}).get("dialogue") or
                           (meta or {}).get("is_dialogue"))
         t.status = C.PB_STARTING
@@ -1853,6 +1951,7 @@ class LibVlcBackend(PlayerBackend):
         t.item_index = None
         t.loop = False
         t.loop_iterations = 0
+        t.playback_mode = None
         t.dialogue = False
         t.status = C.PB_STARTING
         t.vout_mapped = False
@@ -1913,6 +2012,9 @@ class LibVlcBackend(PlayerBackend):
                 self._mlp.stop()
         except Exception:
             pass
+        # never leave a stale repeat mode on the player — the next
+        # fresh play must not inherit a pending repeat iteration
+        self._set_playback_mode(False)
         self._list = None
         self._mrls = []
         self._item_pos = 0

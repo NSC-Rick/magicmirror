@@ -637,6 +637,10 @@ class ExecutionRecorder:
                     opener["terminal"])
         rec.t0_mono = entry.get("t_mono", time.monotonic())
         rec.needs_init = True
+        rep["_rec"] = rec          # authoritative lifecycle events that
+                                   # land post-close are still reconciled
+                                   # through _collect (session ends,
+                                   # scene exits) — _clean strips it
         self._open[key] = rec
         self._open_order.append(key)
         # pre-context window — bounded look-back (context, not owned)
@@ -812,6 +816,21 @@ class ExecutionRecorder:
                 "asset": d.get("asset_name") or d.get("asset_id"),
                 "data": {k: v for k, v in d.items()
                          if k not in ("exec_id",)}})
+            if t in ("playback_started", "media.loop_boundary",
+                     "media.identity_mismatch"):
+                # requested-vs-observed item identity, per transition —
+                # an advisory label is never presented as proof of
+                # native item ownership (R0073–R0077)
+                rep["media"].setdefault("item_transitions", []).append(
+                    {"elapsed_ms": elapsed, "type": t,
+                     "item_index": d.get("item_index"),
+                     "expected_item": d.get("expected_item"),
+                     "observed_item": d.get("observed_item"),
+                     "gen": d.get("gen"),
+                     "loop": d.get("loop"),
+                     "playback_mode": d.get("playback_mode"),
+                     "vout_mapped": d.get("vout_mapped"),
+                     "mismatch_ms": d.get("mismatch_ms")})
         elif t.startswith("audio_"):
             rep["audio"]["events"].append({
                 "elapsed_ms": elapsed, "type": t,
@@ -962,6 +981,14 @@ class ExecutionRecorder:
                 and isinstance(mstart.get(k), (int, float))}
         rep["final_state"] = self._prov(
             "final_state", rep["execution"].get("exec_id")) or {}
+        for srec in (rep.get("timeline") or {}).get("scenes") or []:
+            if srec.get("outcome") == "open":
+                # the departure/dormant scene never emits
+                # scene_completed — 'open' misreads as a dropped
+                # transition; reconcile honestly at termination
+                srec["outcome"] = "open_at_termination"
+        rep["provenance"]["finalized_at"] = \
+            datetime.now(timezone.utc).isoformat()
         rep["resource_summary"] = resource_summary(
             rep.get("resource_samples"))
         rep["telemetry"]["events_total"] = \
@@ -1023,10 +1050,26 @@ class ExecutionRecorder:
                     ev, elapsed_ms=round((tm - t0_mono) * 1000),
                     scope="context"))
                 added += 1
+                srec = rep.get("_rec")
+                if srec is not None:
+                    # structured reconciliation continues past close —
+                    # e.g. speech.interaction.session_ended landing
+                    # after the terminal event still fills ended_ms /
+                    # restored_mode; a late scene_completed still
+                    # closes the departure scene
+                    try:
+                        self._collect(srec, ev)
+                    except Exception:
+                        pass
             if added:
                 rep["telemetry"]["events_total"] = \
                     len(rep["events"]) + \
                     rep["telemetry"]["events_dropped"]
+                rep["warnings"] = derive_warnings(rep)
+                for srec in (rep.get("timeline") or {}) \
+                        .get("scenes") or []:
+                    if srec.get("outcome") == "open":
+                        srec["outcome"] = "open_at_termination"
                 if self.store:
                     try:
                         self.store.update(self._clean(rep))

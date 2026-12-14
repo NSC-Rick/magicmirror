@@ -684,3 +684,61 @@ def test_backend_advisory_started_is_not_a_second_exec():
     rows = rec.list()
     assert len(rows) == 1
     assert rows[0]["type"] == "manual_playback"
+
+
+def test_speech_session_ended_reconciles_post_close():
+    """R0075–R0077: session_ended lands after the exec terminal event
+    — ended_ms/restored_mode must still reconcile into the finalized
+    record via the post-close context tail."""
+    rec, evts = recorder()
+    def pre():
+        evts.log("speech.interaction.session_started", "sess",
+                 source="speech",
+                 data={"exec_id": "e1", "session": 3,
+                       "from": "armed", "spec": {}})
+    exec_events(evts, pre_terminal=pre)
+    evts.log("speech.interaction.session_ended", "ended",
+             source="speech",
+             data={"exec_id": "e1", "session": 3,
+                   "reason": "session_unrecognized",
+                   "restored_mode": "armed"})
+    drain(rec)
+    drain(rec)
+    rep = rec.get("e1")
+    s = rep["speech"]["session"]
+    assert s["ended_ms"] is not None
+    assert s["restored_mode"] == "armed"
+    assert s["reason"] == "session_unrecognized"
+
+
+def test_open_departure_scene_reconciled_at_termination():
+    """A scene that never emits scene_completed (departure/dormant)
+    reads as open_at_termination, not a dropped transition."""
+    rec, evts = recorder()
+    def pre():
+        evts.log("scene_entered", "dormant", source="director",
+                 data={"exec_id": "e1", "scene_id": "dormant"})
+    exec_events(evts, pre_terminal=pre)
+    drain(rec)
+    rep = rec.get("e1")
+    sc = {s["scene_id"]: s for s in rep["timeline"]["scenes"]}
+    assert sc["s1"]["outcome"] == "completed"
+    assert sc["dormant"]["outcome"] == "open_at_termination"
+
+
+def test_media_identity_mismatch_warns_and_records_transition():
+    """R0073–R0077: all five defective runs reported zero warnings —
+    a persisted requested-vs-observed mismatch must surface."""
+    rec, evts = recorder()
+    def pre():
+        evts.log("media.identity_mismatch", "mismatch",
+                 source="media",
+                 data={"exec_id": "e1", "expected_item": 1,
+                       "observed_item": 0, "mismatch_ms": 1600})
+    exec_events(evts, pre_terminal=pre)
+    drain(rec)
+    rep = rec.get("e1")
+    assert any("identity mismatch" in w for w in rep["warnings"])
+    tr = rep["media"]["item_transitions"]
+    assert tr and tr[-1]["expected_item"] == 1
+    assert tr[-1]["observed_item"] == 0

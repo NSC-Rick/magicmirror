@@ -873,6 +873,161 @@ def test_libvlc_loop_end_restarts_item_not_completed(
     assert tracker.status != C.PB_STOPPED
 
 
+def test_libvlc_loop_replace_clears_repeat_before_advance(
+        monkeypatch, tmp_path):
+    """R0073–R0077: replacing a looping item must clear the MLP repeat
+    mode BEFORE next() — with repeat armed the native player replays
+    the outgoing item once (~full clip duration) before the appended
+    item maps. The appended item must become the live native item."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    _play(backend, _clip(tmp_path, "idle.mp4"), loop=True,
+          media_type="video")
+    _fire(backend, EVT.PLAYING)
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    assert backend._mlp.playback_mode == "repeat"
+    modes_at_next = []
+    orig_next = backend._mlp.next
+    def _observed_next():
+        modes_at_next.append(backend._mlp.playback_mode)
+        return orig_next()
+    backend._mlp.next = _observed_next
+    _play(backend, _clip(tmp_path, "resp.mp4"), loop=False,
+          media_type="video")
+    assert modes_at_next == ["default"]
+    assert backend._mlp.item == 1
+    assert backend._item_pos == 1
+    assert tracker.item_index == 1
+    assert backend._mp.get_media() is backend._inst.medias[-1]
+    assert backend._mlp.playback_mode == "default"
+
+
+def test_libvlc_loop_replace_stalled_next_forces_index(
+        monkeypatch, tmp_path):
+    """A next() that reports success without changing the native item
+    is advisory only — the seam must force the appended item via
+    play_item_at_index rather than accept the stalled advance."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    _play(backend, _clip(tmp_path, "idle.mp4"), loop=True,
+          media_type="video")
+    _fire(backend, EVT.PLAYING)
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    backend._mlp.next = lambda: 0     # advisory success, no advance
+    _play(backend, _clip(tmp_path, "resp.mp4"), loop=False,
+          media_type="video")
+    assert backend._mlp.item == 1
+    assert backend._item_pos == 1
+    assert tracker.item_index == 1
+    assert backend._mp.get_media() is backend._inst.medias[-1]
+
+
+def test_libvlc_loop_replace_unadvanceable_falls_back_fresh_list(
+        monkeypatch, tmp_path):
+    """If neither next() nor play_item_at_index can advance, the seam
+    falls back to a fresh one-item list — never leaves the outgoing
+    loop item replaying."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    _play(backend, _clip(tmp_path, "idle.mp4"), loop=True,
+          media_type="video")
+    _fire(backend, EVT.PLAYING)
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    backend._mlp.next = lambda: 0
+    backend._mlp.play_item_at_index = lambda i: -1
+    _play(backend, _clip(tmp_path, "resp.mp4"), loop=False,
+          media_type="video")
+    assert backend._mlp.item == 0
+    assert backend._item_pos == 0
+    assert backend._mrls == ["file://" +
+                             str(tmp_path / "resp.mp4")]
+    assert backend._mp.get_media() is backend._inst.medias[-1]
+
+
+def test_libvlc_stale_playing_dropped_while_outgoing_item_native(
+        monkeypatch, tmp_path):
+    """A 'playing' advisory observed while the native player is still
+    on the OUTGOING item must not arm the incoming generation — that
+    verdict is what released the response audio ~8s early on Pi."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    backend._reconcile = lambda: None    # isolate the verify gate
+    events = []
+    backend._on_event = lambda n, s: events.append(n)
+    _play(backend, _clip(tmp_path, "idle.mp4"), loop=True,
+          media_type="video")
+    _fire(backend, EVT.PLAYING)
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    outgoing = backend._mp.get_media()
+    events.clear()
+    _play(backend, _clip(tmp_path, "resp.mp4"), loop=False,
+          media_type="video")
+    assert tracker.status == C.PB_STARTING
+    # Mid-advance window: native player still observably Playing the
+    # OUTGOING item — state truth alone would satisfy the old verdict;
+    # only the identity gate can drop it.
+    backend._mp.set_media(outgoing)
+    backend._mp.state = "playing"
+    _fire(backend, EVT.PLAYING)
+    backend._exec.wait_idle()
+    time.sleep(0.15)
+    assert tracker.status == C.PB_STARTING
+    assert "playing" not in events
+    # Native catches up — the SAME state now arms the generation.
+    backend._mp.set_media(backend._inst.medias[-1])
+    backend._mp.state = "playing"
+    _fire(backend, EVT.PLAYING)
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    assert "playing" in events
+
+
+def test_libvlc_replace_retires_pending_loop_restart(
+        monkeypatch, tmp_path):
+    """A replacement arriving around a loop boundary must leave the
+    incoming item as the live native item — a queued loop-restart op
+    owned by the retired generation can never replay the outgoing
+    clip over it."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    _play(backend, _clip(tmp_path, "idle.mp4"), loop=True,
+          media_type="video")
+    _fire(backend, EVT.PLAYING)
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    # Fire the boundary and replace IMMEDIATELY — whichever ordering
+    # the drain/executor resolves, the replacement owns the surface.
+    backend._mp.state = "ended"
+    backend._mlp.state = "ended"
+    _fire(backend, EVT.ENDED)
+    _play(backend, _clip(tmp_path, "resp.mp4"), loop=False,
+          media_type="video")
+    backend._exec.wait_idle()
+    time.sleep(0.3)
+    assert tracker.loop is False
+    assert backend._mlp.playback_mode == "default"
+    assert backend._mp.get_media() is backend._inst.medias[-1]
+    # no second restart may sneak the outgoing item back in
+    assert backend._item_pos == len(backend._mrls) - 1
+
+
+def test_libvlc_identity_mismatch_diagnostic(monkeypatch, tmp_path):
+    """A requested-vs-observed native item mismatch persisting past
+    the bounded window must emit an actionable journal diagnostic —
+    all five defective Pi runs reported zero warnings."""
+    backend, tracker = _libvlc_backend(monkeypatch)
+    events = []
+    backend._on_event = lambda n, s: events.append((n, s))
+    _play(backend, _clip(tmp_path, "idle.mp4"), loop=True,
+          media_type="video")
+    _fire(backend, EVT.PLAYING)
+    assert _wait(lambda: tracker.status == C.PB_ACTIVE)
+    outgoing = backend._mp.get_media()
+    _play(backend, _clip(tmp_path, "resp.mp4"), loop=False,
+          media_type="video")
+    # Hold the native player on the outgoing item and age the window.
+    backend._mp.set_media(outgoing)
+    backend._mismatch_since = time.monotonic() - 2.0
+    assert _wait(lambda: any(
+        n == "identity_mismatch" for n, s in events), timeout=3.0)
+    snap = [s for n, s in events if n == "identity_mismatch"][0]
+    assert snap["expected_item"] == 1
+    assert snap["observed_item"] == 0
+
+
 def test_libvlc_engine_startup_black(monkeypatch, tmp_path):
     """The actual crash path: MediaEngine.black() → _play_internal →
     _play(backend, loop=True, media_type='image'). Previously NameError."""

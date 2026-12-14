@@ -41,15 +41,19 @@ record:
     unsupported = null, never fabricated
   definition: deployed definition embedded verbatim + assets[] manifest
   timeline: scenes[] {scene_id,stage,entered/expected/actual duration,
-    outcome}; cues[] {cue_id,type,corr,eligible/dispatch/ack/start/
-    complete stamps,policy,attempts,status}
+    outcome — a scene that never emits scene_completed reconciles to
+    open_at_termination, never silently 'open'}; cues[] {cue_id,type,
+    corr,eligible/dispatch/ack/start/complete stamps,policy,attempts,
+    status}
   decisions: transition_evaluated trace {event,scene_id,candidates[]
     {to_scene,condition,values,met,selected},selected,state} +
     event_rejected {reason: duplicate|stale exec|dormant}
   media: lifecycle events[] (playback_*, media.first_frame,
-    media.item_advance, media.end_hold, media.loop_boundary, av_*,
-    errors) carrying exec_id/gen/item_index/loop_iterations/
-    player_session/vout_mapped + av snapshot — software-observable
+    media.item_advance, media.end_hold, media.loop_boundary,
+    media.identity_mismatch, av_*, errors) carrying exec_id/gen/
+    item_index/loop_iterations/playback_mode/player_session/vout_mapped
+    + av snapshot; item_transitions[] derives requested-vs-observed
+    native item identity per replacement — software-observable
     only; never claims physical presentation
   audio: per-instance events[] {instance,bus,exec_id,owner,embedded,
     loop,gain,underruns} + mixer snapshot at finalize +
@@ -57,10 +61,14 @@ record:
     (mixer.history is cumulative boot-to-now, never per-exec)
   interaction: sessions[] {session,armed/listening stamps,threshold_dbfs,
     margin_db,ambient_dbfs,peak levels,speech duration,outcome,
-    category,cancellation}
+    category,cancellation} + speech_evidence {speech_starts,
+    qualified_utterances,discarded_starts,peak_dbfs,total_speech_ms} on
+    terminal outcomes + unmatched_utterance evidence events — silence
+    vs a completed-unmatched utterance stays distinguishable
   speech: attempts[] {text,normalized,confidence,score,category,
     candidates[],reason,elapsed_ms} + session {grammar,from/to modes,
-    restored_mode}
+    restored_mode,ended_ms — exec_id-attributed, reconciled even when
+    the session ends inside the post-close context tail}
   events: unified journal — seq,ts(UTC),elapsed_ms,source,type,severity,
     scope(execution|context),exec_id,scene_id,correlation_id,data
   resource_samples: bounded {elapsed_ms,cpu_percent,memory_percent,

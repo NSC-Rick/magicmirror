@@ -71,6 +71,10 @@ config:
   response_timeout_s: 10
   max_duration_s: 30
   suppress_ms: 500                       # post-playback echo suppression
+  unmatched_grace_s: 0                   # early-fallback grace after a
+                                       # qualified-but-unmatched final;
+                                       # 0 (default) = full response
+                                       # window preserved
 
 api:
   - GET  /interaction/status

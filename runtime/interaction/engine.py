@@ -60,6 +60,7 @@ INTERACTION_DEFAULTS = {
     "min_speech_ms": 300,
     "end_silence_ms": 1500,
     "response_timeout_s": 10,
+    "unmatched_grace_s": 0,
     "max_duration_s": 30,
     "suppress_ms": 500,            # post-playback acoustic-echo suppression
     "margin_db": None,             # explicit dB margin over ambient —
@@ -73,6 +74,7 @@ _BOUNDS = {
     "min_speech_ms": (50, 10000, int),
     "end_silence_ms": (100, 10000, int),
     "response_timeout_s": (1, 120, int),
+    "unmatched_grace_s": (0, 60, float),
     "max_duration_s": (2, 300, int),
     "suppress_ms": (0, 5000, int),
 }
@@ -125,6 +127,10 @@ def validate_interaction_config(cfg):
                       "end_silence_ms")
     if clean["response_timeout_s"] >= clean["max_duration_s"]:
         errors.append("response_timeout_s must be < max_duration_s")
+    if clean["unmatched_grace_s"] and \
+            clean["unmatched_grace_s"] >= clean["response_timeout_s"]:
+        errors.append("unmatched_grace_s must be < response_timeout_s "
+                      "to act as an early fallback")
     return clean, errors
 
 
@@ -173,7 +179,15 @@ class InteractionEngine:
         self._heard_speech = False
         self._classify_inbox = deque()     # lock-free handoff from the
                                            # speech engine's callback
+        self._unmatched_inbox = deque()    # completed-but-unmatched
+                                           # final notifications
+        self._unmatched_at = None
+        self._utterance_starts = 0         # P2a session speech evidence:
+        self._qualified_utterances = 0     # raw acoustic activity vs a
+        self._discarded_starts = 0         # qualified utterance
+        self._session_peak_dbfs = None
         self._speech_ms = 0.0
+        self._total_speech_ms = 0.0
         self._speech_started_at = None
         self._eos_at = None
         self._listen_at = None
@@ -223,6 +237,12 @@ class InteractionEngine:
             self.last_classification = None
             self._heard_speech = False
             self._classify_inbox.clear()
+            self._unmatched_inbox.clear()
+            self._unmatched_at = None
+            self._utterance_starts = 0
+            self._qualified_utterances = 0
+            self._discarded_starts = 0
+            self._session_peak_dbfs = None
             self._session_spec = params.get("responses") \
                 if isinstance(params.get("responses"), dict) else None
             self._session_timeout_s = None
@@ -237,6 +257,7 @@ class InteractionEngine:
             self._armed_at = self._now()
             self._listen_at = None
             self._speech_ms = 0.0
+            self._total_speech_ms = 0.0
             self._speech_started_at = None
             self._eos_at = None
             self._peak_dbfs = None
@@ -304,6 +325,22 @@ class InteractionEngine:
         self._classify_inbox.append(
             (session, category, dict(meta or {})))
 
+    def queue_unmatched(self, meta=None, session=None):
+        """Lock-free handoff for a completed-but-unmatched final —
+        the speech engine's on_unmatched callback (same contract as
+        queue_classify). A qualified utterance that produced NO
+        category match is distinct evidence from incidental acoustic
+        activity and grounds the optional early-fallback deadline."""
+        self._unmatched_inbox.append((session, dict(meta or {})))
+
+    def _speech_evidence(self):
+        return {"speech_starts": self._utterance_starts,
+                "qualified_utterances": self._qualified_utterances,
+                "discarded_starts": self._discarded_starts,
+                "peak_dbfs": round(self._session_peak_dbfs, 1)
+                if self._session_peak_dbfs is not None else None,
+                "total_speech_ms": int(self._total_speech_ms)}
+
     def classify(self, category, meta=None, session=None):
         """Terminal classification — records the category and publishes
         interaction.classified exactly once. Rejects stale sessions and
@@ -339,12 +376,17 @@ class InteractionEngine:
                     self.state = STATE_SPEECH
                     self._eos_at = None
                     self._peak_dbfs = level_dbfs
+                    self._utterance_starts += 1
                     self._emit("interaction.speech_started",
                                {"level_dbfs": round(level_dbfs, 1)})
                 elif self._peak_dbfs is None or \
                         level_dbfs > self._peak_dbfs:
                     self._peak_dbfs = level_dbfs
+                if self._session_peak_dbfs is None or \
+                        level_dbfs > self._session_peak_dbfs:
+                    self._session_peak_dbfs = level_dbfs
                 self._speech_ms += _frame_ms(self._cfg)
+                self._total_speech_ms += _frame_ms(self._cfg)
                 if self._speech_ms >= self._cfg["min_speech_ms"]:
                     # a qualified utterance is in flight even before
                     # its EOS — a deadline hit mid-speech is
@@ -356,9 +398,11 @@ class InteractionEngine:
                         self.state = STATE_EOS
                         self._eos_at = self._now()
                         self._heard_speech = True   # qualified utterance
+                        self._qualified_utterances += 1
                     else:
                         # noise blip below min_speech — discard, still
                         # listening; does not count as a response
+                        self._discarded_starts += 1
                         self.state = STATE_LISTENING
                         self._speech_ms = 0.0
             self._check_deadlines_locked()
@@ -397,6 +441,17 @@ class InteractionEngine:
             self._classify_locked(category, meta, session)
             if self.state in TERMINAL_STATES:
                 return
+        while self._unmatched_inbox:
+            session, meta = self._unmatched_inbox.popleft()
+            if session is not None and session != self.session:
+                continue
+            self._unmatched_at = now
+            self._emit("interaction.unmatched_utterance",
+                       {k: meta.get(k) for k in
+                        ("reason", "text", "normalized", "confidence",
+                         "latency_ms", "candidates", "category",
+                         "phrase", "categories")
+                        if meta.get(k) is not None})
         if self.state == STATE_EOS and \
                 (now - self._eos_at) * 1000 >= self._cfg["end_silence_ms"]:
             data = {"speech_ms": int(self._speech_ms),
@@ -429,6 +484,24 @@ class InteractionEngine:
         # completes via the end_silence check above).
         window_states = (STATE_LISTENING, STATE_SPEECH, STATE_EOS) \
             if self._session_spec else (STATE_LISTENING,)
+        # Optional early fallback (R0077: 6.6 s dead-air after a
+        # completed-but-unmatched final). Disabled at the shipped
+        # default (0); when enabled it fires only while quiescent —
+        # new speech activity keeps the window open so a guest can
+        # keep talking or correct an answer.
+        grace = self._cfg.get("unmatched_grace_s") or 0
+        if grace > 0 and self._session_spec and self._heard_speech \
+                and self._unmatched_at is not None \
+                and self.state == STATE_LISTENING \
+                and (now - self._unmatched_at) >= grace:
+            self._finish_locked(
+                STATE_UNRECOGNIZED, "interaction.unrecognized",
+                {"reason": "unmatched_utterance",
+                 "grace_s": grace,
+                 "early_fallback_ms": int(
+                     (now - self._unmatched_at) * 1000),
+                 **self._speech_evidence()})
+            return
         if self.state in window_states and \
                 self._listen_at is not None and \
                 (now - self._listen_at) >= timeout_s:
@@ -438,11 +511,13 @@ class InteractionEngine:
                 self._finish_locked(
                     STATE_UNRECOGNIZED, "interaction.unrecognized",
                     {"reason": "no_category_match",
-                     "timeout_s": timeout_s})
+                     "timeout_s": timeout_s,
+                     **self._speech_evidence()})
             else:
                 self._finish_locked(STATE_TIMEOUT, "interaction.timeout",
                                     {"reason": "no_response",
-                                     "timeout_s": timeout_s})
+                                     "timeout_s": timeout_s,
+                                     **self._speech_evidence()})
             return
         armed_since = self._armed_at or now
         if self.state in ACTIVE_STATES and \
@@ -508,6 +583,7 @@ class InteractionEngine:
                 "category": self.category,
                 "classifying": self._session_spec is not None,
                 "heard_speech": self._heard_speech,
+                "speech_evidence": self._speech_evidence(),
                 "last_classification": self.last_classification,
                 "suppressed": self.suppressed(),
                 "provider": self.provider.status(),

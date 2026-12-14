@@ -391,6 +391,7 @@ class InteractionSubsystem(SubsystemAdapter):
         r = self._speech.begin_interaction(
             spec, session=session, exec_id=params.get("exec_id"),
             on_classify=self._on_classified,
+            on_unmatched=self._on_unmatched,
             listening=lambda: self.engine.state in
             self._LISTENING_STATES)
         self._speech_session = session if r.get("started") else None
@@ -402,6 +403,13 @@ class InteractionSubsystem(SubsystemAdapter):
         if not self.engine:
             return
         self.engine.queue_classify(category, meta, session=session)
+
+    def _on_unmatched(self, session, meta):
+        """Completed-but-unmatched final — same lock-free contract as
+        _on_classified (runs under the speech lock)."""
+        if not self.engine:
+            return
+        self.engine.queue_unmatched(meta, session=session)
 
     def _on_terminal(self, state, session):
         """GIE terminal hook (fires once per session, under the

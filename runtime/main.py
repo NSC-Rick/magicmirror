@@ -537,6 +537,7 @@ class RuntimeContext:
         etype = {"playing": "playback_started", "ended": "playback_completed",
                  "stopped": "playback_stopped", "error": "playback_failed",
                  "loop_boundary": "media.loop_boundary",
+                 "identity_mismatch": "media.identity_mismatch",
                  "executor_stall": "media_executor_stall",
                  "executor_fatal": "media_executor_fatal"}.get(name)
         if name == "executor_fatal":
@@ -556,6 +557,14 @@ class RuntimeContext:
                                   "loop": snapshot.get("loop"),
                                   "loop_iterations":
                                       snapshot.get("loop_iterations"),
+                                  "playback_mode":
+                                      snapshot.get("playback_mode"),
+                                  "expected_item":
+                                      snapshot.get("expected_item"),
+                                  "observed_item":
+                                      snapshot.get("observed_item"),
+                                  "mismatch_ms":
+                                      snapshot.get("mismatch_ms"),
                                   "position_ms": snapshot.get("position_ms"),
                                   "duration_ms": snapshot.get("duration_ms"),
                                   "vout_mapped": snapshot.get("vout_mapped"),

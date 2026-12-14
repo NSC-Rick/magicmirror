@@ -15,7 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from runtime.interaction import InteractionEngine, SimulatedMicProvider
+from runtime.interaction import (InteractionEngine, SimulatedMicProvider,
+                                 validate_interaction_config)
 from runtime.speech import SpeechEngine, SimulatedSpeechProvider
 from runtime.subsystems import InteractionSubsystem
 from runtime.experience_director import (ExperienceDirector,
@@ -60,14 +61,14 @@ class Events:
         return [e["type"] for e in self.events]
 
 
-def mk_gie(events=None, playback=None, clock=None):
+def mk_gie(events=None, playback=None, clock=None, cfg=None):
     evs = []
     eng = InteractionEngine(
         provider=SimulatedMicProvider({}),
         on_director_event=lambda e: evs.append(e),
         events_log=events,
         playback_active=playback or (lambda: False),
-        now=clock or Clock(), auto_tick=False, cfg={})
+        now=clock or Clock(), auto_tick=False, cfg=cfg or {})
     eng.provider._stop.set()
     return eng, evs
 
@@ -318,6 +319,168 @@ class TestClassifySession:
         assert calls == [("cancelled", eng.session)]
 
 
+class TestUnmatchedEvidence:
+    """R0076/R0077 — incidental acoustic activity vs a qualified,
+    completed-but-unmatched utterance must be distinguishable, and an
+    optional grace-based early fallback cuts the dead-air window."""
+
+    def test_unmatched_final_emits_utterance_evidence(self):
+        ev = Events()
+        eng, _ = mk_gie(events=ev)
+        eng.arm({"responses": SPEC})
+        eng.tick()
+        eng.queue_unmatched({"reason": "no_match", "text": "halloween",
+                             "confidence": 0.8})
+        eng.tick()
+        assert eng.state == "listening"          # window stays open
+        um = [e for e in ev.events
+              if e["type"] == "interaction.unmatched_utterance"]
+        assert um and um[0]["data"]["reason"] == "no_match"
+        assert um[0]["data"]["text"] == "halloween"
+        assert um[0]["data"]["confidence"] == 0.8
+
+    def test_stale_session_unmatched_ignored(self):
+        ev = Events()
+        eng, _ = mk_gie(events=ev)
+        eng.arm({"responses": SPEC})
+        eng.tick()
+        eng.queue_unmatched({"reason": "no_match"},
+                            session=eng.session + 99)
+        eng.tick()
+        assert eng._unmatched_at is None
+        assert not any(e["type"] == "interaction.unmatched_utterance"
+                       for e in ev.events)
+
+    def test_speech_evidence_on_unrecognized(self):
+        """R0076 — blips plus one qualified utterance: the outcome
+        data separates raw acoustic activity from qualified speech."""
+        ev = Events()
+        eng, _ = mk_gie(events=ev)
+        eng.arm({"responses": SPEC})
+        eng.tick()
+        _speech_frames(eng, 2)
+        _silent_frames(eng, 1)              # blip discarded
+        _speech_frames(eng, 8)
+        _silent_frames(eng)                 # qualified utterance → EOS
+        eng._eos_at -= 2.0
+        eng.tick()                          # EOS → recycle
+        eng._listen_at -= 11.0
+        eng.tick()
+        assert eng.result == "unrecognized"
+        un = next(e for e in ev.events
+                  if e["type"] == "interaction.unrecognized")
+        d = un["data"]
+        assert d["reason"] == "no_category_match"
+        assert d["speech_starts"] == 2
+        assert d["qualified_utterances"] == 1
+        assert d["discarded_starts"] == 1
+        assert d["peak_dbfs"] == -30.0
+        assert d["total_speech_ms"] == 500
+
+    def test_silence_timeout_evidence_is_empty(self):
+        ev = Events()
+        eng, _ = mk_gie(events=ev)
+        eng.arm({"responses": SPEC})
+        eng.tick()
+        eng._listen_at -= 11.0
+        eng.tick()
+        assert eng.result == "timeout"
+        to = next(e for e in ev.events
+                  if e["type"] == "interaction.timeout")
+        assert to["data"]["reason"] == "no_response"
+        assert to["data"]["speech_starts"] == 0
+        assert to["data"]["qualified_utterances"] == 0
+
+    def test_unmatched_grace_disabled_by_default(self):
+        """Default config preserves the bounded full window — no
+        early fallback without explicit opt-in."""
+        eng, _ = mk_gie()
+        eng.arm({"responses": SPEC})
+        eng.tick()
+        _speech_frames(eng, 8)
+        _silent_frames(eng)
+        eng._eos_at -= 2.0
+        eng.tick()
+        eng.queue_unmatched({"reason": "no_match"})
+        eng.tick()
+        eng._listen_at -= 9.0               # inside the window still
+        eng.tick()
+        assert eng.state == "listening"
+        eng._listen_at -= 2.0               # window elapsed → normal
+        eng.tick()                          # deadline decides
+        assert eng.result == "unrecognized"
+        assert eng.status()["speech_evidence"]["qualified_utterances"] \
+            == 1
+
+    def test_unmatched_grace_fires_early(self):
+        ev = Events()
+        clock = Clock()
+        eng, _ = mk_gie(events=ev, clock=clock,
+                        cfg={"unmatched_grace_s": 2.0})
+        eng.arm({"responses": SPEC})
+        eng.tick()
+        _speech_frames(eng, 8)
+        _silent_frames(eng)
+        eng._eos_at -= 2.0
+        eng.tick()                          # EOS → listening
+        eng.queue_unmatched({"reason": "no_match", "text": "always"})
+        eng.tick()
+        clock.advance(1.0)
+        eng.tick()
+        assert eng.state == "listening"     # grace still open
+        clock.advance(1.5)
+        eng.tick()                          # 2.5 s > 2.0 s grace
+        assert eng.result == "unrecognized"
+        un = next(e for e in ev.events
+                  if e["type"] == "interaction.unrecognized")
+        assert un["data"]["reason"] == "unmatched_utterance"
+        assert un["data"]["grace_s"] == 2.0
+
+    def test_unmatched_grace_waits_for_speech(self):
+        """A guest still talking is never cut off — the early finish
+        only fires while quiescent."""
+        clock = Clock()
+        eng, _ = mk_gie(clock=clock,
+                        cfg={"unmatched_grace_s": 2.0})
+        eng.arm({"responses": SPEC})
+        eng.tick()
+        _speech_frames(eng, 8)
+        _silent_frames(eng)
+        eng._eos_at -= 2.0
+        eng.tick()
+        eng.queue_unmatched({"reason": "no_match"})
+        eng.tick()
+        _speech_frames(eng, 4)              # new utterance in flight
+        clock.advance(3.0)                  # grace elapsed mid-speech
+        eng.tick()
+        assert eng.state == "speech_active" # not cut off
+        _silent_frames(eng, 1)              # blip ends → listening
+        eng.tick()
+        assert eng.result == "unrecognized"
+
+    def test_classify_wins_over_pending_unmatched(self):
+        clock = Clock()
+        eng, _ = mk_gie(clock=clock,
+                        cfg={"unmatched_grace_s": 2.0})
+        eng.arm({"responses": SPEC})
+        eng.tick()
+        eng.queue_unmatched({"reason": "no_match"})
+        clock.advance(3.0)
+        eng.queue_classify("affirmative", {"text": "yes"})
+        eng.tick()
+        assert eng.result == "response_complete"
+        assert eng.category == "affirmative"
+
+    def test_unmatched_grace_config_validation(self):
+        clean, errs = validate_interaction_config(
+            {"unmatched_grace_s": 2.5})
+        assert errs == []
+        assert clean["unmatched_grace_s"] == 2.5
+        clean, errs = validate_interaction_config(
+            {"unmatched_grace_s": 60, "response_timeout_s": 10})
+        assert any("unmatched_grace_s" in e for e in errs)
+
+
 # ---------------------------------------------------------------------------
 # speech engine — interaction mode
 # ---------------------------------------------------------------------------
@@ -373,6 +536,20 @@ class TestInteractionMode:
         um = [e for e in ev.events
               if e["type"] == "speech.interaction.unmatched"]
         assert um and um[0]["data"]["reason"] == "no_match"
+
+    def test_on_unmatched_callback_fires(self):
+        """R0077 plumbing: a completed-but-unmatched final notifies the
+        session owner so the GIE can record the evidence (and apply a
+        configured early-fallback grace)."""
+        eng, prov = mk_speech()
+        got = []
+        eng.begin_interaction(
+            SPEC, listening=lambda: True,
+            on_unmatched=lambda s, m: got.append(m))
+        prov.feed_final("halloween", confidence=0.8)
+        assert got and got[0]["reason"] == "no_match"
+        assert got[0]["text"] == "halloween"
+        assert got[0]["confidence"] == 0.8
 
     def test_negation_longest_phrase_wins(self):
         """'I have not' must not land in the affirmative 'i have'
@@ -601,6 +778,23 @@ class TestEndToEnd:
         types = events.types()
         assert "interaction.unrecognized" in types
         assert "interaction.timeout" not in types
+
+    def test_unmatched_final_reaches_interaction(self):
+        """R0077 wiring: the unmatched final flows recognizer → GIE
+        and lands as observable evidence while the window stays open."""
+        d, gie, speech, sprov, sub, events, clock = self._rig()
+        self._to_listen(d, gie)
+        _speech_frames(gie, 8)
+        _silent_frames(gie)
+        gie._eos_at -= 2.0
+        gie.tick()
+        sprov.feed_final("halloween", confidence=0.8)
+        gie.tick()
+        assert gie.state == "listening"
+        types = events.types()
+        assert "speech.interaction.unmatched" in types
+        assert "interaction.unmatched_utterance" in types
+        assert gie._unmatched_at is not None
 
     def test_abort_restores_global_activation(self):
         d, gie, speech, sprov, sub, events, clock = self._rig()

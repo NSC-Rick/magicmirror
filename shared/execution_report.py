@@ -203,6 +203,14 @@ def derive_warnings(rep):
     if ex.get("type") == "directed_experience" and \
             not (rep.get("timeline") or {}).get("scenes"):
         w.append("no scene telemetry captured")
+    mism = [e for e in rep.get("events") or []
+            if e.get("type") == "media.identity_mismatch"]
+    if mism:
+        d = mism[-1].get("data") or {}
+        w.append(
+            f"requested-vs-observed media identity mismatch "
+            f"x{len(mism)} (expected item {d.get('expected_item')}, "
+            f"observed {d.get('observed_item')})")
     return sorted(set(w))
 
 

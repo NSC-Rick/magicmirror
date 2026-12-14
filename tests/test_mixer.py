@@ -208,8 +208,12 @@ def test_ffmpeg_spawn_isolated_and_gapless(monkeypatch):
     deadline = time.monotonic() + 3
     while not s.eof and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert calls, "ffmpeg was not spawned"
-    cmd, kw = calls[0]
+    # Popen is patched process-wide — a stray diagnostics probe (xrandr)
+    # from another test's daemon thread can land in `calls` too; pick
+    # the actual decoder spawn.
+    ffmpeg = [c for c, _ in calls if "ffmpeg" in str(c[0])]
+    assert ffmpeg, "ffmpeg was not spawned"
+    cmd, kw = next((c, k) for c, k in calls if "ffmpeg" in str(c[0]))
     assert "-nostdin" in cmd
     assert kw.get("stdin") is M.subprocess.DEVNULL
     assert "-stream_loop" in cmd                # gapless in ONE process

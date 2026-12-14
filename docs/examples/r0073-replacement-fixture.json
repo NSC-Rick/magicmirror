@@ -1,0 +1,179 @@
+{
+  "package": "magicmirror/experience-package",
+  "package_version": "1.0.0",
+  "exported_at": "2026-12-16T00:00:00Z",
+  "experience": {
+    "id": "r0073-replacement-fixture",
+    "name": "R0073 — Loop-to-Response Replacement Acceptance Fixture",
+    "description": "Minimal conditional media replacement harness reproducing the R0073–R0077 commissioning defect: a non-looping introduction leads into a looping listening clip with armed guest interaction; a classified or fallback non-looping response must replace the loop immediately (no extra outgoing iteration, no early audio release, no black flash), then a non-looping farewell returns the mirror to dormant. Five physical Pi-5 runs showed the outgoing loop replaying once (~7.9 s) while incoming audio ran — this fixture is the physical + simulated acceptance gate for the correction.",
+    "character_id": "santa",
+    "kind": "directed",
+    "tags": ["commissioning", "fixture", "loop", "replacement", "r0073", "acceptance", "interaction"],
+    "intensity": "family"
+  },
+  "character": {
+    "id": "santa",
+    "name": "Santa Claus",
+    "title": "Keeper of the North Pole"
+  },
+  "requirements": {
+    "capabilities_required": ["media", "interaction"],
+    "capabilities_optional": ["audio"],
+    "runtime_min": "0.10.1"
+  },
+  "assets": [
+    {"asset_id": "fixture-intro", "name": "Fixture intro (non-loop)",
+     "asset_type": "video", "required": true,
+     "notes": "Any short clip with embedded dialogue audio (~4–10 s)."},
+    {"asset_id": "fixture-listening-loop", "name": "Fixture listening loop",
+     "asset_type": "video", "required": true,
+     "notes": "Any short clip with embedded NON-dialogue ambience (~8 s) — must loop; originally the 7.936 s listening idle."},
+    {"asset_id": "fixture-response-a", "name": "Fixture response A (non-loop)",
+     "asset_type": "video", "required": true,
+     "notes": "Dialogue response ~8 s — affirmative branch."},
+    {"asset_id": "fixture-response-b", "name": "Fixture response B (non-loop)",
+     "asset_type": "video", "required": true,
+     "notes": "Dialogue response ~8 s — negative branch."},
+    {"asset_id": "fixture-response-c", "name": "Fixture response C (non-loop)",
+     "asset_type": "video", "required": true,
+     "notes": "Dialogue response ~8 s — silence/unrecognized fallback."},
+    {"asset_id": "fixture-farewell", "name": "Fixture farewell (non-loop)",
+     "asset_type": "video", "required": true}
+  ],
+  "definition": {
+    "entry_scene": "intro",
+    "activation": {"auto": false},
+    "capabilities_required": ["media", "interaction"],
+    "max_duration_s": 240, "cooldown_s": 10,
+    "vars": {},
+    "scenes": [
+      {
+        "id": "intro", "name": "Intro", "stage": "engagement",
+        "completion": "all_cues_done", "next": "listen",
+        "cues": [
+          {"id": "i_clip", "type": "media.play",
+           "params": {"asset_id": "fixture-intro", "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "listen"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "listen", "name": "Listening loop", "stage": "engagement",
+        "completion": "manual",
+        "cues": [
+          {"id": "l_arm", "type": "interaction.arm",
+           "params": {"responses": {
+             "match": "contains",
+             "confidence_min": 0.5,
+             "timeout_s": 10,
+             "categories": {
+               "affirmative": ["yes", "yep", "yeah", "i have",
+                               "of course"],
+               "negative": ["no", "nope", "not really", "i haven't",
+                            "i have not"]
+             }}}},
+          {"id": "l_await", "type": "interaction.await",
+           "completion": {"type": "adapter"}},
+          {"id": "l_loop", "type": "media.play",
+           "params": {"asset_id": "fixture-listening-loop",
+                      "loop": true}}
+        ],
+        "transitions": [
+          {"event": "interaction.classified",
+           "condition": {"field": "interaction_category",
+                         "op": "eq", "value": "affirmative"},
+           "to_scene": "respond_a"},
+          {"event": "interaction.classified",
+           "condition": {"field": "interaction_category",
+                         "op": "eq", "value": "negative"},
+           "to_scene": "respond_b"},
+          {"event": "interaction.unrecognized",
+           "to_scene": "respond_c"},
+          {"event": "interaction.timeout",
+           "to_scene": "respond_c"},
+          {"event": "interaction.error",
+           "to_scene": "respond_c"}
+        ],
+        "timeout_s": 45, "timeout_behavior": "departure"
+      },
+      {
+        "id": "respond_a", "name": "Response A",
+        "stage": "engagement", "completion": "all_cues_done",
+        "next": "farewell",
+        "cues": [
+          {"id": "a_clip", "type": "media.play",
+           "params": {"asset_id": "fixture-response-a",
+                      "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "farewell"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "respond_b", "name": "Response B",
+        "stage": "engagement", "completion": "all_cues_done",
+        "next": "farewell",
+        "cues": [
+          {"id": "b_clip", "type": "media.play",
+           "params": {"asset_id": "fixture-response-b",
+                      "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "farewell"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "respond_c", "name": "Response C (fallback)",
+        "stage": "engagement", "completion": "all_cues_done",
+        "next": "farewell",
+        "cues": [
+          {"id": "c_clip", "type": "media.play",
+           "params": {"asset_id": "fixture-response-c",
+                      "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "farewell"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "farewell", "name": "Farewell", "stage": "departure",
+        "completion": "all_cues_done", "next": "recovery",
+        "cues": [
+          {"id": "f_clip", "type": "media.play",
+           "params": {"asset_id": "fixture-farewell", "dialogue": true},
+           "required": true, "completion": {"type": "adapter"}}
+        ],
+        "transitions": [
+          {"event": "playback_completed", "to_scene": "recovery"}
+        ],
+        "timeout_s": 30, "timeout_behavior": "next"
+      },
+      {
+        "id": "recovery", "name": "Recovery", "stage": "recovery",
+        "completion": "all_cues_done",
+        "cues": [
+          {"id": "rc_black", "type": "media.black", "required": true},
+          {"id": "rc_audio", "type": "audio.stop",
+           "params": {"fade_out_ms": 500}}
+        ],
+        "timeout_s": 10, "timeout_behavior": "abort"
+      }
+    ]
+  },
+  "notes": {
+    "purpose": "R0073-series regression + physical acceptance fixture. Defect reproduced in five consecutive Pi-5 runs: on every loop→non-loop replacement the outgoing listening item replayed one extra full iteration (~7.9 s) while the incoming response audio released early against the outgoing item's Playing state — visible black flash and ~16 s response scenes on ~8 s assets.",
+    "expected_physical": "At listen→respond: the listening loop stops on the SAME frame the response item maps; zero extra loop iterations; incoming audio releases only after the incoming item is verified on screen; response scene duration ≈ asset duration + transition overhead; no black flash; AV lip-sync intact (250 ms compensation unchanged).",
+    "expected_report": "Run Report should show: media.loop_boundary events during the listen scene only; playback_mode 'repeat' cleared at replacement; item_transitions rows landing on the appended item index; ZERO media.identity_mismatch warnings; audio_started for the response arriving near its playback_started; scene durations ≈ asset durations; speech.session.ended_ms/restored_mode reconciled; dormant scene open_at_termination.",
+    "branches": "affirmative → respond_a, negative → respond_b, silence (10 s) → respond_c via interaction.timeout, out-of-vocabulary utterance → respond_c via interaction.unrecognized. Repeat runs: no accumulated state — each run opens a fresh exec record.",
+    "abort": "Operator abort during listen (mid-iteration) or during the replacement window must tear down cleanly: no orphaned media/audio instances, dormant + black, voice activation restored."
+  }
+}

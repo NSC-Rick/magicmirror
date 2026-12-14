@@ -441,7 +441,8 @@ class SpeechEngine:
 
     # -- interaction sessions (reserved 'interaction' mode) -------------------------
     def begin_interaction(self, spec=None, session=None, exec_id=None,
-                          on_classify=None, listening=None):
+                          on_classify=None, listening=None,
+                          on_unmatched=None):
         """Open a scene-scoped response-recognition session.
 
         The reserved 'interaction' mode suspends the global activation
@@ -465,6 +466,7 @@ class SpeechEngine:
             self._isession = {
                 "spec": spec or {}, "session": session,
                 "exec_id": exec_id, "on_classify": on_classify,
+                "on_unmatched": on_unmatched,
                 "listening": listening, "restore_mode": prev,
                 "started_at": self._now()}
             self.mode = C.SPEECH_MODE_INTERACTION
@@ -499,7 +501,9 @@ class SpeechEngine:
         self._push_grammar()
         self._emit("speech.interaction.session_ended",
                    {"session": s.get("session"), "reason": reason,
-                    "restored_mode": self.mode})
+                    "exec_id": s.get("exec_id"),   # exec ownership —
+                    "restored_mode": self.mode})   # the record must
+                                                   # see this event
         return {"ended": True, "restored_mode": self.mode}
 
     def _classify_interaction(self, text, confidence=None,
@@ -535,10 +539,16 @@ class SpeechEngine:
             if m["matched"]:
                 words = len((m["phrase"] or "").split())
                 best.append(((words, m["score"]), cat, m["phrase"]))
+        def _unmatched(data):
+            self._emit("speech.interaction.unmatched", data)
+            cb = s.get("on_unmatched")
+            if cb:
+                try:                    # lock-free handoff, same
+                    cb(s.get("session"), data)   # contract as
+                except Exception:                # on_classify
+                    pass
         if not best:
-            self._emit("speech.interaction.unmatched",
-                       {**base, "reason": "no_match",
-                        "candidates": []})
+            _unmatched({**base, "reason": "no_match", "candidates": []})
             return
         best.sort(key=lambda b: b[0], reverse=True)
         top = best[0]
@@ -550,15 +560,13 @@ class SpeechEngine:
         tied = {b[1] for b in best
                 if b[0] == top[0] and b[1] != top[1]}
         if tied:
-            self._emit("speech.interaction.unmatched",
-                       {**base, "reason": "ambiguous",
+            _unmatched({**base, "reason": "ambiguous",
                         "categories": sorted(tied | {top[1]})})
             return
         cmin = spec.get("confidence_min")
         if cmin is not None and confidence is not None and \
                 confidence < cmin:
-            self._emit("speech.interaction.unmatched",
-                       {**base, "reason": "confidence",
+            _unmatched({**base, "reason": "confidence",
                         "category": top[1], "phrase": top[2],
                         "confidence_min": cmin})
             return
