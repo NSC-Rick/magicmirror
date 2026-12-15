@@ -185,3 +185,49 @@ def api_preset(pid):
         preset.definition_dict = p["definition"]
     db.session.commit()
     return jsonify(ok({"preset": preset.to_dict()}))
+
+
+# ---- P1B subsystem isolation (long-uptime AV-sync diagnostics) ----
+# Operator-initiated probes only — never automatic production behavior.
+
+@bp.route("/api/output", methods=["GET"])
+def api_output():
+    """Audio output stream identity + queue/backlog readback."""
+    ad, e = _ad(request.args)
+    if e:
+        return e
+    try:
+        r = ad.audio_output()
+    except (DeviceError, AttributeError) as ex:
+        return jsonify(err("device_error", str(ex))), 502
+    return jsonify(r)
+
+
+@bp.route("/api/output/reopen", methods=["POST"])
+def api_output_reopen():
+    """Controlled ALSA-stream reopen — P1B isolation step 3.
+    Tears the aplay pipe+buffer state down while preserving the
+    media player; recovery evidence for the backlog hypothesis."""
+    ad, e = _ad()
+    if e:
+        return e
+    try:
+        r = ad.audio_output_reopen()
+    except (DeviceError, AttributeError) as ex:
+        return jsonify(err("device_error", str(ex))), 502
+    return jsonify(r)
+
+
+@bp.route("/api/queue_cap", methods=["GET", "POST"])
+def api_queue_cap():
+    """Get/set the sink-queue ceiling — P1B hypothesis control."""
+    ad, e = _ad(request.args if request.method == "GET" else None)
+    if e:
+        return e
+    try:
+        p = request.get_json(force=True, silent=True) or {}
+        r = ad.audio_queue_cap(None if request.method == "GET"
+                               else p.get("ms"))
+    except (DeviceError, AttributeError) as ex:
+        return jsonify(err("device_error", str(ex))), 502
+    return jsonify(r)

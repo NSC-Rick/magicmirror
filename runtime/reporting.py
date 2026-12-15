@@ -719,6 +719,12 @@ class ExecutionRecorder:
             # explicit, not implied as exec boundaries
             rep["audio"]["mixer_stats_start_elapsed_ms"] = round(
                 (time.monotonic() - rec.t0_mono) * 1000)
+        # zero the mixer's per-execution queue maxima — a run's queue
+        # evidence covers ITS window; lifetime maxima stay separate
+        try:
+            self._prov("mixer_window_reset")
+        except Exception:
+            pass
         if rec.kind in ("directed_experience", "rehearsal"):
             dfn = self._prov("definition",
                              (ex.get("experience") or {}).get("id"))
@@ -1075,6 +1081,14 @@ class ExecutionRecorder:
             datetime.now(timezone.utc).isoformat()
         rep["media"]["av"] = close_snap["av"]
         rep["audio"]["snapshot"] = close_snap["audio"]
+        # exec-window queue maxima — measured over this execution's
+        # window, distinct from the lifetime maxima in stats
+        mstats = ((close_snap["audio"] or {}).get("mixer") or
+                  {}).get("stats") or {}
+        rep["audio"]["queue_max_ms_exec"] = mstats.get(
+            "pipe_queue_max_ms_win")
+        rep["audio"]["alsa_delay_max_ms_exec"] = mstats.get(
+            "alsa_delay_max_ms_win")
         mend = self._prov("mixer_stats")
         if mend:
             rep["audio"]["mixer_stats_end"] = mend

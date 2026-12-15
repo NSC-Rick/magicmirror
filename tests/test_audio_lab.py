@@ -209,3 +209,42 @@ def test_monitor_api_rejects_esp32(client):
     r = client.get(f"/experiences/api/monitor?device_id={did}")
     assert r.status_code == 422
     assert r.get_json()["error"]["code"] == "unsupported_device"
+
+
+# -- P1B/P1C sink-queue diagnostics --------------------------------------------
+
+def test_output_endpoint_sim_runtime(client):
+    sid = _sim_runtime(client)
+    r = client.get(f"/audio/api/output?device_id={sid}")
+    assert r.status_code == 200
+    d = r.get_json()
+    assert d["ok"] and d["data"]["simulated"] is True
+
+
+def test_output_reopen_sim_runtime(client):
+    sid = _sim_runtime(client)
+    r = client.post("/audio/api/output/reopen",
+                    json={"device_id": sid})
+    assert r.status_code == 200
+    d = r.get_json()["data"]
+    assert d["simulated"] is True
+    assert d["reopened"] in (True, False)      # honest value either way
+
+
+def test_queue_cap_get_set_sim_runtime(client):
+    sid = _sim_runtime(client)
+    r = client.get(f"/audio/api/queue_cap?device_id={sid}")
+    assert r.status_code == 200
+    assert r.get_json()["data"]["sink_queue_cap_ms"] == 0.0
+    r = client.post("/audio/api/queue_cap",
+                    json={"device_id": sid, "ms": 250})
+    assert r.status_code == 200
+    assert r.get_json()["data"]["sink_queue_cap_ms"] == 250.0
+    r = client.get(f"/audio/api/queue_cap?device_id={sid}")
+    assert r.get_json()["data"]["sink_queue_cap_ms"] == 250.0
+
+
+def test_output_esp32_rejected_cleanly(client):
+    did = _esp32(client, name="FX-NoOutput")
+    r = client.get(f"/audio/api/output?device_id={did}")
+    assert r.status_code == 422

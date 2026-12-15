@@ -997,3 +997,84 @@ automation):
 
 Regression: ONP Nice List Check and Santa's Workshop behavior
 unchanged — transitions, ducking, listening branches, farewell paths.
+
+## v0.13 — Long-Uptime AV Synchronization Investigation (diagnostic build)
+
+Deployment (Pi 5):
+
+```bash
+cd /path/to/magicmirror && git pull origin main
+# restart runtime + studio services; additive-only, no migrations needed
+```
+
+This build adds observational instrumentation + controlled isolation
+levers. It does **not** change playback timing: 250 ms `av_sync_ms`
+compensation, seamless/loop/end-hold/abort/dormant behavior, and the
+queue-cap regulator (shipped `0` = off) are all unchanged. The
+`production-av-accepted` tag is untouched.
+
+### Hypothesis under test
+
+The process-lifetime `aplay` output stream is fed by an app-side 20 ms
+monotonic write clock, not by the sink. If app pacing and the ALSA
+hardware sample clock disagree, the difference accumulates as queued
+PCM in the pipe+ALSA buffers — audio progressively later, zero
+underruns/late-writes, cured by restart (restart drains the buffers).
+`mixer.stats.pipe_queue_ms` / `alsa_delay_ms` in each run report are
+the proving evidence.
+
+### Soak checkpoints (same asset each time: Elves' Council greeting,
+`e14ff180c0d847508e738fea70f9203b`, 10,034 ms)
+
+| Runtime uptime | Evidence |
+|---|---|
+| Cold start | Video + report |
+| 15 min | Report + lip-sync observation |
+| 30 min | Report + observation |
+| 1 h | Report + observation |
+| 2 h | Report + observation |
+| 4 h | Report + observation |
+| 6 h | Report + observation |
+| 8–12 h | Video + report |
+| 24 h | Final soak + report |
+
+Do NOT restart between checkpoints. Record lip-sync
+(good/degraded/unknown, audio leading or trailing) as a report
+observation each run. An extended-idle test (no playback between
+checkpoints) and a repeated-playback test are separate passes.
+
+On each checkpoint also capture live evidence:
+
+```bash
+curl -H "Authorization: Bearer $TOK" http://<mirror>:<port>/api/v1/audio/output
+```
+
+Expected signature if the hypothesis is right: `pipe_queue_ms` /
+`pipe_queue_max_ms` and `alsa_delay_ms` grow across checkpoints on the
+SAME `stream_id`, while `late_writes` stays 0.
+
+### P1B isolation procedure (only while degradation is present)
+
+Each step is a separate repro — a successful reset destroys the failed
+state. Idle-only; never mid-playback. Record a report after every step.
+
+1. **Control — replay as-is.** Same asset again. Degraded → backlog
+   survives replays (consistent with queue accumulation).
+2. **Audio-output reset** (`POST /api/v1/audio/output/reopen` or
+   Studio `/audio/api/output/reopen`). Tears the aplay pipe+ALSA
+   buffers down while the media player stays up. Replay. Sync
+   restored → the backlog lives in the output stream, not the player.
+3. **Queue-cap control** (`POST /api/v1/audio/queue_cap {"ms": 200}`).
+   Regulator suppresses queued *silence only* beyond 200 ms — content
+   always written. If sync stops degrading over a repeat soak window,
+   the write-clock/hw-clock divergence is confirmed as the mechanism.
+   Reset to `0` after the experiment (diagnostic, not shipped).
+4. **Runtime restart** — the established control. Sync restored and
+   `pipe_queue` baseline ~0 on the fresh stream.
+
+If step 2 alone restores sync: root cause is confirmed in the output
+stream → the defensible fix is periodic idle drain/reopen or a
+sink-paced write loop (never a scheduled runtime restart). If it does
+NOT: the next suspect is the player/clock domain — re-examine
+`request_to_playing_ms`, `arm_offset_ms`, `attach_to_release_ms`
+across fresh vs aged reports.

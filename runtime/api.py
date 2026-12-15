@@ -614,6 +614,43 @@ def create_api(runtime):
         return respond({"instance": inst.id, "bus": bus,
                         "simulated": runtime.audio.simulated}, 202)
 
+    # -- sink-queue diagnostics (long-uptime AV-sync, P1B/P1C) ------------
+
+    @bp.route("/audio/output", methods=["GET"])
+    def audio_output_info():
+        """Output-stream identity + queue/backlog evidence — pipe
+        occupancy, ALSA kernel delay, stream age, write pacing."""
+        return respond({"output": runtime.audio.output_info()})
+
+    @bp.route("/audio/output/reopen", methods=["POST"])
+    def audio_output_reopen():
+        """P1B isolation lever — rebuild the aplay stream without a
+        runtime restart. Refused while sources are live (idle only)."""
+        res = runtime.audio.reopen_audio_output()
+        runtime.events.log("audio_output_reopen",
+                           "diagnostic output stream reopen",
+                           correlation_id=_correlation(), data=res)
+        if not res.get("reopened"):
+            return fail("conflict", res.get("reason", "reopen failed"),
+                        409)
+        return respond(res)
+
+    @bp.route("/audio/queue_cap", methods=["GET", "POST"])
+    def audio_queue_cap():
+        """Bounded-queue regulator knob (ms). 0=off (default = unchanged
+        behavior). Live-only — deliberately not persisted."""
+        if request.method == "POST":
+            p = request.get_json(force=True, silent=True) or {}
+            res = runtime.audio.set_sink_queue_cap(p.get("ms", 0))
+            if res.get("error"):
+                return fail(C.ERR_VALIDATION, res["error"])
+            runtime.events.log("audio_queue_cap",
+                               "sink queue cap changed",
+                               correlation_id=_correlation(), data=res)
+            return respond(res)
+        return respond({"sink_queue_cap_ms":
+                        runtime.audio.sink_queue_cap_ms})
+
     # -- Guest Interaction Engine (GIE) --------------------------------------
 
     @bp.route("/interaction/status", methods=["GET"])

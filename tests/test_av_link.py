@@ -537,3 +537,31 @@ def test_full_delivery_through_live_advance(tmp_path, monkeypatch):
     assert row.nz > 0                          # audible fixture
     assert abs(row.decoded - 75) <= 2
     eng.shutdown()
+
+
+# -------------------------------------------- release stamps (P1C)
+def test_release_stamps_and_snapshot(tmp_path, monkeypatch):
+    """attach/arm/release spans are the gate evidence for the
+    long-uptime AV-sync investigation — release must stamp the
+    monotonic anchor + reason into the snapshot."""
+    p = _wav(tmp_path / "clip.wav")
+    eng = _engine()
+    link = _link(eng)
+    monkeypatch.setattr(link._am, "audio_stream_present",
+                        lambda path: True)
+    monkeypatch.setattr(link._am, "audio_start_offset",
+                        lambda path: 0.0)
+    monkeypatch.setattr(link._am, "audio_duration_frames",
+                        lambda path: 20)
+    link.attach(p, gen=1, media_type="video", asset_id="santa")
+    snap = link.snapshot()
+    assert snap["attach_at_mono"] is not None
+    assert snap["released_at_mono"] is None      # still attached
+    time.sleep(0.03)
+    link.release(reason="ended")
+    snap = link.snapshot()
+    assert snap["released_at_mono"] is not None
+    assert snap["release_reason"] == "ended"
+    # span measured over the SAME clock domain (monotonic)
+    assert snap["attach_to_release_ms"] is not None
+    assert snap["attach_to_release_ms"] >= 25

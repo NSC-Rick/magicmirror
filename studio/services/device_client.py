@@ -290,6 +290,18 @@ class RuntimeClient:
                              json={"bus": bus, "asset_id": asset_id,
                                    "path": path, "duration_s": duration_s})
 
+    def audio_output(self):
+        return self._request("GET", "/audio/output")
+
+    def audio_output_reopen(self):
+        return self._request("POST", "/audio/output/reopen", json={})
+
+    def audio_queue_cap(self, ms=None):
+        if ms is None:
+            return self._request("GET", "/audio/queue_cap")
+        return self._request("POST", "/audio/queue_cap",
+                             json={"ms": ms})
+
     # -- interaction (Guest Interaction Engine) ------------------------------
 
     def interaction_status(self):

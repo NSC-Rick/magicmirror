@@ -113,6 +113,8 @@ class AvLink:
         self.comp_ms = 0              # hold actually applied
         self.attach_error = None
         self._attach_t0 = None
+        self.released_at = None       # mono stamp, gate released
+        self.release_reason = None
         self.last_tracks = None       # tracker.audio_tracks source
         # Queued-next attach (PoC C): the FOLLOWING list item's source
         # predecodes ahead of the seam; TransSeq early-arms it inside
@@ -171,6 +173,8 @@ class AvLink:
         self.armed = False
         self.attach_error = None
         self.arm_offset_ms = None
+        self.released_at = None
+        self.release_reason = None
         self.comp_ms = 0
         self.last_tracks = None
         self.b_arm_advance_ms = None
@@ -415,6 +419,10 @@ class AvLink:
         self.src = None
         self.armed = False
         self._seq_pending = False
+        # release anchor — attach/arm/release spans are the gate
+        # evidence for the long-uptime AV-sync investigation
+        self.released_at = time.monotonic()
+        self.release_reason = reason
         if inst is None:
             return
         try:
@@ -443,6 +451,13 @@ class AvLink:
             "next_armed": bool(self._next and self._next["armed"]),
             "b_arm_advance_ms": (None if self.b_arm_advance_ms is None
                                  else round(self.b_arm_advance_ms, 1)),
+            "released_at_mono": self.released_at,
+            "release_reason": self.release_reason,
+            "attach_to_release_ms": (
+                None if self._attach_t0 is None or
+                self.released_at is None else
+                round((self.released_at - self._attach_t0) * 1e3, 1)),
+            "attach_at_mono": self._attach_t0,
             "lead_ms": self.lead_ms,
             "frames": getattr(self.src, "frames", None),
             "expected_frames": getattr(

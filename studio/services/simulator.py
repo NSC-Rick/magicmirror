@@ -1102,6 +1102,27 @@ class SimulatedRuntime:
                                path=path or f"sim://test-{bus}",
                                bus=bus, duration_s=duration_s)
 
+    def audio_output(self):
+        """Simulated stream info — honest simulated values, never
+        fabricated queue measurements."""
+        info = self.audio.output_info() if hasattr(
+            self.audio, "output_info") else None
+        return ok({"output": info, "simulated": True})
+
+    def audio_output_reopen(self):
+        res = self.audio.reopen_audio_output() if hasattr(
+            self.audio, "reopen_audio_output") else {
+            "reopened": False, "reason": "simulated"}
+        return ok({**res, "simulated": True})
+
+    def audio_queue_cap(self, ms=None):
+        if ms is None:
+            return ok({"sink_queue_cap_ms":
+                       self.audio.sink_queue_cap_ms,
+                       "simulated": True})
+        return ok({**self.audio.set_sink_queue_cap(ms),
+                   "simulated": True})
+
     # -- Sprint 2 surface ----------------------------------------------------
 
     def display_status(self):

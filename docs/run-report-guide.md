@@ -59,7 +59,42 @@ distinction this report exists to make.
 Media/AV shows the compensation actually applied; Configuration →
 overrides shows whether the YAML value was superseded by a persisted
 override. Resource summary shows whether CPU/thermal throttling
-coincided.
+coincided. For **long-uptime** drift (audio progressively later after
+hours of idle, cured by a restart), see the sink-queue evidence below.
+
+**"Audio drifts late after hours of uptime."**
+Audio → snapshot carries the sink-queue evidence gathered for the
+long-uptime AV-sync investigation:
+
+- `mixer.stats.pipe_queue_ms` — PCM bytes still queued in the aplay
+  stdin pipe at the last write tick, expressed in ms of audio
+  (kernel-measured via `FIONREAD` — never estimated; `null` where
+  unsupported).
+- `mixer.stats.pipe_queue_max_ms` / `alsa_delay_max_ms` — *lifetime*
+  maxima since stream open.
+- `audio.queue_max_ms_exec` / `audio.alsa_delay_max_ms_exec` —
+  *this execution's* window maxima (the window is zeroed at record
+  init; never subtract lifetime maxima to get a per-run figure).
+- `mixer.output.stream_id` / `opened_mono` / `uptime_s` — stream
+  identity; a stream older than the runtime uptime means the same
+  aplay survived, a different `stream_id` means a reopen happened.
+- `alsa_delay_ms` — kernel ALSA playback delay readback via
+  `/proc/asound/.../status` (`null` where unavailable).
+
+Compare Media → `playback_count`, `idle_since_last_play_ms`,
+`request_to_playing_ms` and AV → `attach_at_mono`,
+`released_at_mono`, `attach_to_release_ms`, `arm_offset_ms`,
+`comp_ms` between a fresh and an aged run of the same asset.
+
+On the device, `GET /api/v1/audio/output` returns the same evidence
+live; `POST /api/v1/audio/output/reopen` performs the **P1B
+isolation** — tears down the aplay stream while the player stays up
+(idle-only, refused while a source is live). `POST
+/api/v1/audio/queue_cap {"ms": N}` enables the diagnostic
+bounded-queue regulator (suppresses *silence only* when the queue
+exceeds N ms — content frames are always written; `0` = off = shipped
+default). From Studio these proxy through `/audio/api/output`,
+`/audio/api/output/reopen`, `/audio/api/queue_cap`.
 
 **"Did it recover cleanly?"**
 Final state lists anything still owned at close. `status: interrupted`

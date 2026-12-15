@@ -2831,7 +2831,10 @@ def test_outgoing_positions_cannot_hold_next_item(
     time.sleep(0.4)
     assert not eng.backend._holding, \
         "outgoing-item position residue armed an end-hold on B"
-    assert eng.backend._mp.paused in (None, 0), \
+    # a legitimate comp-hold resumes via a queued executor op — under
+    # load the resume lands after the sleep; a residue-driven end-hold
+    # pause never clears. Wait past the comp window for cleared.
+    assert _wait(lambda: eng.backend._mp.paused in (None, 0), 4.0), \
         "stale residue paused B's player"
     assert eng.tracker.status == "active"
     assert eng.tracker.position_ms is None    # residue never landed

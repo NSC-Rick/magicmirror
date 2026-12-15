@@ -353,6 +353,10 @@ class RuntimeContext:
                 "mixer_stats": lambda: (
                     (self.audio.snapshot().get("mixer") or {})
                     .get("stats")),
+                "mixer_window_reset": lambda: (
+                    self.audio.reset_exec_window()
+                    if getattr(self.audio, "reset_exec_window", None)
+                    else None),
                 "definition": lambda eid:
                     (self.director._defs or {}).get(eid),
                 "assets": lambda dfn: asset_manifest(self, dfn),

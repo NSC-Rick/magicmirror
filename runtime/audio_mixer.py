@@ -39,6 +39,7 @@ import subprocess
 import threading
 import time
 import wave
+from datetime import datetime, timezone
 
 log = logging.getLogger(__name__)
 
@@ -482,11 +483,68 @@ class NullOutput:
         self.writes += 1
         self.stdin.write(frame)
 
+    def queued_ms(self):
+        return None          # no real queue — honest None, not 0
+
     def alive(self):
         return not self.closed
 
     def close(self, grace_s=None):
         self.closed = True
+
+
+def alsa_pcm_status(device=None):
+    """Read kernel-side ALSA playback state via /proc/asound — the only
+    honest hardware-queue evidence available while aplay owns the PCM
+    fd (we cannot call snd_pcm_delay on a fd we don't own).
+
+    Returns {card, pcm, sub, state, delay_frames, avail_frames,
+             avail_max_frames, hw_ptr, appl_ptr, tstamp} for the busiest
+    matching subdevice, or None where unsupported/unreadable. Every
+    field is kernel-measured, never estimated."""
+    if not device or "CARD=" not in device:
+        return None
+    import glob
+    m = re.search(r"CARD=([^,\s]+)", device)
+    dm = re.search(r"DEV=(\d+)", device)
+    if not m:
+        return None
+    card, dev = m.group(1), dm.group(1) if dm else None
+    base = f"/proc/asound/{card}/pcm{dev or '*'}p/sub*/status"
+    best = None
+    for path in glob.glob(base):
+        try:
+            txt = open(path, encoding="utf8",
+                       errors="replace").read()
+        except OSError:
+            continue
+        st = {}
+        for line in txt.splitlines():
+            k, _, v = line.strip().partition(":")
+            k = k.strip()
+            if k in ("state", "delay", "avail", "avail_max",
+                     "hw_ptr", "appl_ptr", "tstamp"):
+                st[k] = v.strip()
+        if not st:
+            continue
+        running = st.get("state") == "RUNNING"
+        if best is None or (running and best[1].get("state") !=
+                            "RUNNING"):
+            best = (path, st)
+    if not best:
+        return None
+    path, st = best
+    def _i(k):
+        try:
+            return int(st.get(k) or "0")
+        except ValueError:
+            return None
+    return {
+        "proc": path, "state": st.get("state"),
+        "delay_frames": _i("delay"), "avail_frames": _i("avail"),
+        "avail_max_frames": _i("avail_max"),
+        "hw_ptr": _i("hw_ptr"), "appl_ptr": _i("appl_ptr"),
+        "tstamp": st.get("tstamp")}
 
 
 class OutputStream:
@@ -504,6 +562,8 @@ class OutputStream:
         self.proc = None
         self.on_underrun = on_underrun
         self.open_count = 0
+        self.opened_at_mono = None
+        self.opened_at_wall = None
         self.open()
 
     def open(self):
@@ -521,13 +581,16 @@ class OutputStream:
                          daemon=True, name="alsa-out-err").start()
         self.proc = p
         self.open_count += 1
-        log.info("audio output OPEN (%s)", " ".join(cmd))
+        self.opened_at_mono = time.monotonic()
+        self.opened_at_wall = time.time()
+        log.info("audio output OPEN #%d (%s)", self.open_count,
+                 " ".join(cmd))
 
     def _watch_stderr(self, p):
         try:
             for line in iter(p.stderr.readline, b""):
                 s = line.decode("utf8", "replace")
-                if re.search(r"underrun|xrun|broken", s, I):
+                if re.search(r"underrun|xrun|broken", s, re.I):
                     log.warning("alsa sink: %s", s.strip())
                     if self.on_underrun:
                         self.on_underrun(s.strip())
@@ -539,6 +602,69 @@ class OutputStream:
     @property
     def stdin(self):
         return self.proc.stdin
+
+    def queued_bytes(self):
+        """Bytes sitting unread inside the aplay stdin pipe — the
+        producer-side backlog (Linux FIONREAD). This is MEASURED
+        pending-output evidence: queued PCM lands between the mixed
+        frame and the ALSA hardware queue, i.e. added output latency.
+        None where the platform cannot measure it."""
+        p = self.proc
+        if p is None or p.stdin is None:
+            return None
+        try:
+            import array
+            import fcntl
+            import termios
+            buf = array.array("i", [0])
+            fcntl.ioctl(p.stdin.fileno(), termios.FIONREAD, buf, True)
+            return int(buf[0])
+        except Exception:
+            return None
+
+    def queued_ms(self):
+        qb = self.queued_bytes()
+        if qb is None:
+            return None
+        return qb / (self.rate * self.channels * 2) * 1000.0
+
+    def pipe_writable(self):
+        """Kernel truth: the pipe has room for one more write right
+        now. False = the pipe buffer is FULL — a steady False means
+        submissions are hardware-paced through a saturated queue."""
+        p = self.proc
+        if p is None or p.stdin is None:
+            return None
+        try:
+            import select
+            _, w, _ = select.select([], [p.stdin], [], 0)
+            return bool(w)
+        except Exception:
+            return None
+
+    def info(self):
+        """Stream identity + queue evidence for diagnostics/reporting."""
+        qb = self.queued_bytes()
+        rate_bytes = self.rate * self.channels * 2
+        return {
+            "stream_id": self.open_count,
+            "pid": self.proc.pid if self.proc else None,
+            "device": self.device,
+            "rate": self.rate,
+            "channels": self.channels,
+            "opened_at": (datetime.fromtimestamp(
+                self.opened_at_wall, tz=timezone.utc).isoformat()
+                if self.opened_at_wall else None),
+            "stream_uptime_s": (round(
+                time.monotonic() - self.opened_at_mono, 1)
+                if self.opened_at_mono else None),
+            "pipe_queue_bytes": qb,
+            "pipe_queue_ms": (round(qb / rate_bytes * 1000.0, 1)
+                              if qb is not None else None),
+            "pipe_writable": self.pipe_writable(),
+            "alsa": alsa_pcm_status(self.device),
+            "alive": self.alive(),
+        }
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -593,13 +719,60 @@ class Mixer:
                       "write_gap_max_ms": 0.0,
                       "sink_underruns": 0, "src_underruns": 0,
                       "limiter_events": 0, "errors": [],
-                      "out_peak": 0, "bytes": 0}
+                      "out_peak": 0, "bytes": 0,
+                      # sink-queue backlog evidence (long-uptime AV-sync
+                      # investigation): pipe occupancy measured each
+                      # write tick; *_win = exec-window max, reset by
+                      # the report recorder
+                      "pipe_queue_ms": None, "pipe_queue_max_ms": 0.0,
+                      "pipe_queue_max_ms_win": 0.0,
+                      "pipe_full_writes": 0,
+                      "alsa_delay_ms": None, "alsa_delay_max_ms": 0.0,
+                      "alsa_delay_max_ms_win": 0.0,
+                      "silence_skips": 0}
+        # bounded-queue write regulator — OFF by default (0): when set,
+        # pure-silence frames are not submitted while the sink queue
+        # already holds more than this many ms of PCM. Content frames
+        # are ALWAYS written; only queued silence is throttled.
+        self.sink_queue_cap_ms = 0.0
+        self._alsa_probe_tick = 0
         self.engine = mix_engine()
 
     # ------------------------------------------------------------- output
     def open_output(self):
         self.out = self._output_factory(self.device)
         self.stats["output_opens"] += 1
+
+    def reopen_output(self):
+        """Diagnostic isolation lever (P1B): tear down and re-create the
+        single-owner aplay stream while the media player stays up —
+        resets the queued backlog WITHOUT a runtime restart. Idle-only
+        by contract: refused while any source is live, because killing
+        the stream mid-frame would cut real audio."""
+        live = [s for s in self.sources.values()
+                if s.state in ("playing", "paused", "stopping")]
+        if live:
+            return {"reopened": False, "reason": "sources_active",
+                    "live_sources": [s.id for s in live]}
+        if self.out is not None:
+            try:
+                self.out.close()
+            except Exception:
+                pass
+        try:
+            self.open_output()
+            self.reopens += 1
+            return {"reopened": True,
+                    "stream_id": getattr(self.out, "open_count", None)}
+        except Exception as e:
+            self.last_output_error = str(e)
+            return {"reopened": False, "reason": str(e)}
+
+    def reset_window_stats(self):
+        """Recorder hook — zero the per-execution maxima so a run's
+        report measures ITS window, never a lifetime peak."""
+        for k in ("pipe_queue_max_ms_win", "alsa_delay_max_ms_win"):
+            self.stats[k] = 0.0
 
     def _maybe_reopen(self):
         """Bounded reopen — at most one attempt per cooldown. The PCM
@@ -701,7 +874,38 @@ class Mixer:
             fp = peak(frame)
             self.stats["out_peak"] = max(self.stats["out_peak"], fp)
             out = self.out
-            if out is not None and out.alive():
+            qprobe = getattr(out, "queued_ms", None)
+            qms = qprobe() if qprobe else None
+            if qms is not None:
+                self.stats["pipe_queue_ms"] = round(qms, 1)
+                if qms > self.stats["pipe_queue_max_ms"]:
+                    self.stats["pipe_queue_max_ms"] = round(qms, 1)
+                if qms > self.stats["pipe_queue_max_ms_win"]:
+                    self.stats["pipe_queue_max_ms_win"] = round(qms, 1)
+                wprobe = getattr(out, "pipe_writable", None)
+                if wprobe is not None and wprobe() is False:
+                    # writes hardware-paced through a saturated pipe —
+                    # the accumulating-backlog signature
+                    self.stats["pipe_full_writes"] += 1
+            self._alsa_probe_tick += 1
+            if self._alsa_probe_tick % 10 == 0 and out is not None:
+                st = alsa_pcm_status(getattr(out, "device", None))
+                if st and st.get("delay_frames") is not None:
+                    dms = (st["delay_frames"] /
+                           (getattr(out, "rate", 48000) * 1.0)) * 1e3
+                    self.stats["alsa_delay_ms"] = round(dms, 1)
+                    if dms > self.stats["alsa_delay_max_ms"]:
+                        self.stats["alsa_delay_max_ms"] = round(dms, 1)
+                    if dms > self.stats["alsa_delay_max_ms_win"]:
+                        self.stats["alsa_delay_max_ms_win"] = \
+                            round(dms, 1)
+            # bounded-queue regulator: only ever suppresses SILENCE —
+            # a queued backlog is idle-writer accumulation, while any
+            # real content frame must always reach the sink
+            skip = (self.sink_queue_cap_ms > 0 and fp <= 1
+                    and qms is not None and qms >
+                    self.sink_queue_cap_ms)
+            if out is not None and out.alive() and not skip:
                 try:
                     out.stdin.write(frame)
                     out.stdin.flush()
@@ -712,6 +916,8 @@ class Mixer:
                     self.stats["errors"].append(
                         f"output write: {e}")
                     log.error("audio output write failed: %s", e)
+            elif skip:
+                self.stats["silence_skips"] += 1
             else:
                 self._maybe_reopen()
             # 20 ms frame clock — explicit pacing (the sink's stdin
@@ -763,13 +969,25 @@ class Mixer:
         with self._lock:
             sources = [self._src_row(s) for s in self.sources.values()]
             hist = self.history[-20:]
+        info = None
+        if self.out is not None:
+            try:
+                info = (self.out.info()
+                        if hasattr(self.out, "info") else
+                        {"alive": self.out.alive(),
+                         "stream_id": getattr(
+                             self.out, "open_count", None)})
+            except Exception:
+                info = {"error": "info failed"}
         return {
             "engine": self.engine,
             "device": self.device,
             "output_open": bool(self.out and self.out.alive()),
+            "output": info,
             "output_opens": self.stats["output_opens"],
             "reopens": self.reopens,
             "last_output_error": self.last_output_error,
+            "sink_queue_cap_ms": self.sink_queue_cap_ms,
             "running": self.running,
             "sources": sources,
             "history": [self._src_row(s) for s in hist],

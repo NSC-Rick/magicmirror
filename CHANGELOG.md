@@ -5,6 +5,47 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Long-Uptime AV Synchronization Diagnostics (P1B/P1C)
+
+Observational instrumentation + operator-controlled isolation levers
+for the audio-late-after-hours investigation. **No playback timing
+change**: 250 ms `av_sync_ms`, seamless/loop/end-hold/abort/dormant,
+mix/ducking/suppression all unchanged; the queue-cap regulator ships
+`0` = off.
+
+- **Sink-queue evidence** (`runtime/audio_mixer.py`): per-write pipe
+  occupancy `pipe_queue_ms` via `FIONREAD` on the aplay stdin pipe
+  (kernel-measured, never estimated; `null` off-Linux), ALSA kernel
+  delay readback `alsa_delay_ms` via `/proc/asound/.../status`,
+  lifetime + exec-window maxima (`pipe_queue_max_ms`,
+  `pipe_queue_max_ms_win`, `alsa_delay_max_ms`, `_win`),
+  `pipe_full_writes`, `silence_skips`. Stream identity: `stream_id`
+  (`open_count`), `opened_mono`, `uptime_s`, mixer `reopens`,
+  `sink_queue_cap_ms`.
+- **Exec-window counter integrity** (`runtime/reporting.py`): record
+  init calls the new `mixer_window_reset` provider so a run's queue
+  maxima cover ITS window; `audio.queue_max_ms_exec` /
+  `audio.alsa_delay_max_ms_exec` ride the report. Lifetime maxima
+  remain separate — never a lifetime-max subtraction presented as a
+  per-run max.
+- **Media/AV anchors** (`runtime/media_engine.py`,
+  `runtime/av_link.py`): tracker `requested_mono` +
+  `request_to_playing_ms`, backend `playback_count` +
+  `idle_since_last_play_ms`; av_link `released_at_mono`,
+  `release_reason`, `attach_to_release_ms`, `attach_at_mono` — the
+  play→attach→arm→release gate spans in one clock domain.
+- **P1B isolation levers**: `POST /audio/output/reopen` — controlled
+  aplay teardown while the player stays up (idle-only; refused while
+  sources are live); `GET/POST /audio/queue_cap` — bounded-queue
+  regulator suppressing queued *silence only* beyond the cap (content
+  frames always written; live-only, deliberately not persisted);
+  `GET /audio/output` — live queue evidence. Studio proxies:
+  `/audio/api/output*`, `/audio/api/queue_cap`. All logged as events.
+- **Docs**: `docs/commissioning.md` §v0.13 — soak checkpoint table +
+  P1B isolation procedure; `docs/observability.md` clock-domain model
+  + evidence matrix rows; `docs/run-report-guide.md` sink-queue
+  evidence walkthrough.
+
 ### Added — Christmas Readiness & Experience Lifecycle
 
 - **P1a — experience-driven ambient calibration**

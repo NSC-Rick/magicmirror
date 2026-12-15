@@ -61,6 +61,8 @@ renderings of that record — no parallel evidence pipeline exists.
 | Unified chronological journal (§14) | EventManager listener feed; `seq` + `t_mono` + UTC per entry; `scope` = execution\|context; ±context_s window | implemented |
 | Final state reconciliation (§15) | post-finish subsystem snapshots + findings rules; `final_state` = at-termination truth, `final_state_verified` = second snapshot after `verify_delay_s` (1.5 s) with `cleanup.resolved`/`persistent`/`new` reconciliation | implemented |
 | History vs current evidence | cumulative mixer counters are exec-attributed via `audio.mixer_stats_start`/`_end`/`_delta`; `mixer.history` remains the persistent log; resource samples only append to open records | implemented |
+| Sink-queue backlog evidence (long-uptime AV sync) | `pipe_queue_ms` per-write FIONREAD occupancy + `alsa_delay_ms` procfs readback + exec-window maxima (`*_win`, zeroed at record init → `audio.queue_max_ms_exec`/`alsa_delay_max_ms_exec`) + stream identity (`stream_id`, `open_count`, `uptime_s`, `reopens`) + `request_to_playing_ms`, `playback_count`, `idle_since_last_play_ms`, av_link `attach_at_mono`/`released_at_mono`/`attach_to_release_ms` | implemented (observational; `null` off-Linux) |
+| Subsystem isolation (P1B) | `POST /audio/output/reopen` — controlled aplay teardown while the player stays up (idle-only); `GET/POST /audio/queue_cap` — bounded-queue regulator suppressing *silence only* (0 = off = default); both logged as events | implemented (diagnostic levers, not automatic) |
 | Execution ownership | `exec_id` threads Director→subsystem→media engine→embedded audio (`AudioInstance.embedded` + `exec_id`); internal cues never open standalone `manual_playback`/`audio_playback` records; duplicate advisory `playback_started` events fold into the single open playback record | implemented |
 | Operator observations (§16) | `POST /reports/<id>/observations` — stored inside the record, acceptance statuses | implemented |
 | Video correlation (§17) | `recording` block (reference/notes) + chronological milestones; no runtime video | implemented (fields) |
@@ -82,6 +84,23 @@ renderings of that record — no parallel evidence pipeline exists.
 - VLC `time`/`length` callbacks are evidence writes, not lifecycle
   verdicts — `time` is **not** journaled (per-frame volume); `length`,
   `vout`, `next_item`, `paused` are.
+
+### Clock domains (long-uptime AV-sync investigation)
+
+The Mirror has *five* potentially-independent clocks: `CLOCK_MONOTONIC`
+(app pacing + all `*_mono` stamps), `CLOCK_REALTIME` (UTC display),
+the ALSA hardware sample clock (drains the aplay buffer at the codec
+rate), the video presentation clock (vout scheduling), and VLC's
+internal input clock. The mixer write loop is paced by monotonic —
+**not** by the sink. If app pacing and the hardware sample clock
+disagree, the difference accumulates as queued PCM in the pipe+ALSA
+buffers: audio arrives at the speaker progressively later while
+`late_writes` stays zero (the app is never *behind its own* clock).
+This is the primary hypothesis for audio-late-after-hours; the
+`pipe_queue_ms`/`alsa_delay_ms` evidence exists to prove or disprove
+it. `wall_minus_mono_ms` catches NTP steps/suspend but cannot measure
+drift inside CLOCK_MONOTONIC itself vs the hardware clocks — that gap
+is why the queue readbacks matter.
 
 ### Speech latency semantics
 

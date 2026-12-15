@@ -181,6 +181,7 @@ class PlaybackTracker:
         # vout frame — playing→vout drift over uptime is a sync suspect
         self.played_at = None      # mono stamp, verified Playing
         self.vout_at = None        # mono stamp, first mapped frame
+        self.requested_mono = None # mono stamp, play() request
         # Audio truth (defect #005): commissioned device the media path
         # pinned + the playing clip's real audio-track count — silence
         # is diagnosable, not assumed.
@@ -216,6 +217,10 @@ class PlaybackTracker:
             "playing_to_vout_ms": (
                 None if self.played_at is None or self.vout_at is None
                 else round((self.vout_at - self.played_at) * 1e3, 1)),
+            "request_to_playing_ms": (
+                None if self.requested_mono is None or
+                self.played_at is None else
+                round((self.played_at - self.requested_mono) * 1e3, 1)),
             "audio_output": self.audio_output,
             "audio_tracks": self.audio_tracks,
         }
@@ -1887,7 +1892,16 @@ class LibVlcBackend(PlayerBackend):
         self._play_serial = getattr(self, "_play_serial", 0) + 1
         self._seen_item_events = set()
         self._item_played_at = 0.0
+        # playback identity/cadence (long-uptime AV-sync diagnostics):
+        # count of plays since process start + idle gap before this one
+        self._plays = getattr(self, "_plays", 0) + 1
+        now_mono = time.monotonic()
+        self._idle_since_play_ms = (
+            None if not getattr(self, "_last_play_mono", None)
+            else round((now_mono - self._last_play_mono) * 1e3, 1))
+        self._last_play_mono = now_mono
         t = self._tracker
+        t.requested_mono = now_mono    # play() call — request anchor
         t.generation = self._play_serial
         t.player_session = self._player_session
         t.item_index = None
@@ -3067,6 +3081,10 @@ class MediaEngine:
         if dur and dur > 0:
             self.tracker.duration_ms = dur
         snap = self.tracker.snapshot()
+        # runtime/session identity (long-uptime AV-sync diagnostics)
+        snap["playback_count"] = getattr(self.backend, "_plays", 0)
+        snap["idle_since_last_play_ms"] = getattr(
+            self.backend, "_idle_since_play_ms", None)
         es = getattr(self.backend, "executor_state", None)
         if es:
             snap["executor"] = es()

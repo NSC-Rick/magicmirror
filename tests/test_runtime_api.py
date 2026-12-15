@@ -210,3 +210,40 @@ def test_invalid_persisted_interaction_values_rejected(tmp_path):
         "min_speech_ms": 5}))                # below bound → all dropped
     app = _mk_rt(tmp_path)
     assert app.ctx.interaction._cfg["min_speech_ms"] == 300
+
+
+def test_audio_output_endpoint(runtime_client):
+    r = runtime_client.get("/api/v1/audio/output", headers=AUTH)
+    assert r.status_code == 200
+    assert "output" in r.get_json()["data"]
+
+
+def test_audio_queue_cap_get_set(runtime_client):
+    r = runtime_client.get("/api/v1/audio/queue_cap", headers=AUTH)
+    assert r.status_code == 200
+    assert r.get_json()["data"]["sink_queue_cap_ms"] == 0.0
+    r = runtime_client.post("/api/v1/audio/queue_cap",
+                            json={"ms": 300}, headers=AUTH)
+    assert r.status_code == 200
+    assert r.get_json()["data"]["sink_queue_cap_ms"] == 300.0
+    r = runtime_client.get("/api/v1/audio/queue_cap", headers=AUTH)
+    assert r.get_json()["data"]["sink_queue_cap_ms"] == 300.0
+
+
+def test_audio_queue_cap_rejects_nonnumeric(runtime_client):
+    r = runtime_client.post("/api/v1/audio/queue_cap",
+                            json={"ms": "loud"}, headers=AUTH)
+    assert r.status_code == 400
+
+
+def test_audio_output_reopen_responds(runtime_client):
+    """Null/simulated backend → honest refusal, never a fabricated
+    success. Status is a conflict (idle-only diagnostic lever)."""
+    r = runtime_client.post("/api/v1/audio/output/reopen",
+                            json={}, headers=AUTH)
+    assert r.status_code in (200, 409)
+    body = r.get_json()
+    if r.status_code == 409:
+        assert body["error"]["code"] == "conflict"
+    else:
+        assert body["data"]["reopened"] is True

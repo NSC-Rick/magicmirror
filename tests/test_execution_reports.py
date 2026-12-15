@@ -906,3 +906,41 @@ def test_calibration_recorded_in_report():
     assert cal["quality"]["samples"] == 57
     assert cal["quality"]["suppressed_ms"] == 450
     assert validate_report(rep) == []
+
+
+def test_exec_window_queue_maxima_attribution():
+    """P1C counter integrity — queue_max_ms_exec reads the
+    close-time mixer stats' *_win fields (exec window), NOT the
+    lifetime maxima; and the recorder zeroes the window at init."""
+    resets = {"n": 0}
+
+    def _reset():
+        resets["n"] += 1
+
+    stats = {"pipe_queue_ms": 120.0, "pipe_queue_max_ms": 4800.0,
+             "pipe_queue_max_ms_win": 88.0, "alsa_delay_ms": 40.1,
+             "alsa_delay_max_ms": 900.0, "alsa_delay_max_ms_win": 51.2}
+    rec, evts = recorder(providers={
+        "audio": lambda: {"instances": [],
+                          "mixer": {"stats": dict(stats),
+                                    "history": []}},
+        "mixer_stats": lambda: dict(stats),
+        "mixer_window_reset": _reset})
+    exec_events(evts)
+    drain(rec)
+    au = rec.get("e1")["audio"]
+    assert au["queue_max_ms_exec"] == 88.0
+    assert au["alsa_delay_max_ms_exec"] == 51.2
+    # lifetime maxima remain in the stats snapshot — distinct evidence
+    assert au["snapshot"]["mixer"]["stats"]["pipe_queue_max_ms"] == 4800.0
+    assert resets["n"] == 1       # window zeroed once at record init
+
+
+def test_exec_window_queue_maxima_absent_is_none():
+    """No mixer backend (simulated) → honest None, not a fabricated 0."""
+    rec, evts = recorder()
+    exec_events(evts)
+    drain(rec)
+    au = rec.get("e1")["audio"]
+    assert au["queue_max_ms_exec"] is None
+    assert au["alsa_delay_max_ms_exec"] is None

@@ -355,6 +355,15 @@ class AudioEngine:
         # (video leads audio by this many ms). Commissioned per
         # hardware — persisted in .audio.json with the mixer state.
         self.av_sync_ms = int(cfg.get("av_sync_ms") or 0)
+        # Sink-queue backlog cap (long-uptime AV-sync investigation):
+        # 0 = off (unchanged behavior); >0 = the mixer throttles
+        # silence-only frames once the pending output queue exceeds
+        # the cap. Live diagnostic knob — deliberately NOT persisted.
+        self.sink_queue_cap_ms = float(
+            cfg.get("sink_queue_cap_ms") or 0)
+        mixer = getattr(self.backend, "mixer", None)
+        if mixer is not None:
+            mixer.sink_queue_cap_ms = self.sink_queue_cap_ms
         # Bus seed may come from config.yaml or a persisted mixer file;
         # invalid values clamp to deterministic defaults.
         saved_buses = cfg.get("buses") or {}
@@ -843,6 +852,52 @@ class AudioEngine:
                     os.readlink(f"/proc/self/fd/{f}").endswith("p")]
         except OSError:
             return None
+
+    # -- sink-queue diagnostics (long-uptime AV-sync, P1B/P1C) -----------
+    def output_info(self):
+        """Output-stream identity + queue/backlog evidence for the
+        AV-sync investigation. None on non-mixer backends."""
+        mixer = getattr(self.backend, "mixer", None)
+        if mixer is None:
+            return None
+        snap = mixer.snapshot()
+        return {"output": snap.get("output"),
+                "sink_queue_cap_ms": self.sink_queue_cap_ms,
+                "stats": {k: v for k, v in snap.get(
+                    "stats", {}).items()
+                    if k in ("pipe_queue_ms", "pipe_queue_max_ms",
+                             "pipe_full_writes", "alsa_delay_ms",
+                             "alsa_delay_max_ms", "silence_skips",
+                             "writes", "bytes", "late_writes",
+                             "write_gap_max_ms")}}
+
+    def reopen_audio_output(self):
+        """P1B isolation lever — rebuild the aplay stream while the
+        player/mixer process stays up. Idle-only (mixer enforces)."""
+        mixer = getattr(self.backend, "mixer", None)
+        if mixer is None:
+            return {"reopened": False,
+                    "reason": "no mixer backend (simulated)"}
+        return mixer.reopen_output()
+
+    def set_sink_queue_cap(self, ms):
+        """Live toggle of the bounded-queue regulator — diagnostic, not
+        persisted; restart restores config default (off)."""
+        try:
+            ms = max(0.0, float(ms))
+        except (TypeError, ValueError):
+            return {"error": "cap must be numeric ms"}
+        self.sink_queue_cap_ms = ms
+        mixer = getattr(self.backend, "mixer", None)
+        if mixer is not None:
+            mixer.sink_queue_cap_ms = ms
+        return {"sink_queue_cap_ms": ms}
+
+    def reset_exec_window(self):
+        """Recorder hook — zero per-execution maxima in the mixer."""
+        mixer = getattr(self.backend, "mixer", None)
+        if mixer is not None:
+            mixer.reset_window_stats()
 
     def snapshot(self):
         # Single-owner truth: with the mixer the PCM handle lives in

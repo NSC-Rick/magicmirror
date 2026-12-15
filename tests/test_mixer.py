@@ -282,3 +282,112 @@ def test_finish_is_bounded_and_reaps(tmp_path):
 def test_pcm_holders_is_pure_scan():
     """No /proc on dev machines → empty set, never raises."""
     assert isinstance(M.pcm_holders(), set)
+
+
+# --------------------------------------- sink-queue diagnostics (P1B/P1C)
+class _QueueOutput(M.NullOutput):
+    """NullOutput with a controllable queue-depth probe."""
+    def __init__(self, queued_ms_val=None):
+        super().__init__()
+        self._q = queued_ms_val
+        self.open_count = 1
+        self.device = "plughw:CARD=X,DEV=0"
+
+    def queued_ms(self):
+        return self._q
+
+
+def test_null_output_queued_ms_is_none():
+    """Non-Linux/unknown queue → honest None, never a fabricated 0."""
+    assert M.NullOutput().queued_ms() is None
+
+
+def test_alsa_status_graceful_on_unsupported(tmp_path):
+    """procfs probe returns None off-Linux / for unknown devices —
+    never raises (Windows dev box runs the suite)."""
+    assert M.alsa_pcm_status(None) is None
+    assert M.alsa_pcm_status("default") is None
+    assert M.alsa_pcm_status("plughw:CARD=NoSuchCard,DEV=9") is None
+
+
+def test_reset_window_stats_preserves_lifetime():
+    mx = _dead_mixer()
+    mx.stats["pipe_queue_max_ms"] = 400.0
+    mx.stats["pipe_queue_max_ms_win"] = 120.0
+    mx.stats["alsa_delay_max_ms"] = 300.0
+    mx.stats["alsa_delay_max_ms_win"] = 95.0
+    mx.reset_window_stats()
+    assert mx.stats["pipe_queue_max_ms_win"] == 0.0
+    assert mx.stats["alsa_delay_max_ms_win"] == 0.0
+    assert mx.stats["pipe_queue_max_ms"] == 400.0   # lifetime kept
+    assert mx.stats["alsa_delay_max_ms"] == 300.0
+
+
+def test_reopen_output_idle_and_reject(tmp_path):
+    """Idle: reopen tears down + re-opens (reopens+output_opens count).
+    Live source: refused — no mid-playback audio cut."""
+    p = _wav(tmp_path / "r.wav", dur_s=2.0)
+    mx = _dead_mixer()
+    mx.start()
+    mx.open_output()                      # simulate running loop owner
+    sid = mx.add(M.MixSource(p, "character_media"))
+    src = mx.get(sid)
+    src.state = "playing"                 # force live state deterministically
+    r = mx.reopen_output()
+    assert r["reopened"] is False and r["reason"] == "sources_active"
+    assert sid in r["live_sources"]
+    src.state = "done"
+    mx.sources.pop(sid, None)
+    opens_before = mx.stats["output_opens"]
+    r = mx.reopen_output()
+    assert r["reopened"] is True
+    assert mx.reopens == 1
+    assert mx.stats["output_opens"] == opens_before + 1
+    mx.finish()
+
+
+def test_queue_cap_suppresses_only_silence(tmp_path):
+    """Regulator: when sink queue > cap, SILENCE frames are withheld
+    but content frames are ALWAYS written — the safety invariant."""
+    mx = M.Mixer(device="x",
+                 output_factory=lambda dev: _QueueOutput(9999.0))
+    mx.sink_queue_cap_ms = 500.0
+    mx.start()
+    p = _wav(tmp_path / "c.wav", dur_s=0.4)
+    sid = mx.add(M.MixSource(p, "character_media"))
+    deadline = time.monotonic() + 8
+    while mx.get(sid) is not None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(0.15)                          # idle ticks: queued silence
+    mx.finish()
+    assert mx.stats["writes"] > 0              # content reached sink
+    # queued silence was withheld while the (fake) queue reported
+    # 9999 ms > 500 ms cap — the backlog-absorber invariant
+    assert mx.stats["silence_skips"] > 0
+
+
+def test_queue_cap_off_means_no_skips(tmp_path):
+    """Default cap=0 → regulator inert, zero skips (constraint:
+    no playback behavior change until the operator sets the cap)."""
+    mx = M.Mixer(device="x",
+                 output_factory=lambda dev: _QueueOutput(9999.0))
+    mx.start()
+    time.sleep(0.15)                          # a few silent ticks
+    mx.finish()
+    assert mx.sink_queue_cap_ms == 0.0
+    assert mx.stats["silence_skips"] == 0
+
+
+def test_snapshot_exposes_stream_identity(tmp_path):
+    mx = M.Mixer(device="x",
+                 output_factory=lambda dev: _QueueOutput(12.5))
+    mx.start()
+    time.sleep(0.1)
+    snap = mx.snapshot()
+    mx.finish()
+    assert "sink_queue_cap_ms" in snap
+    assert "reopens" in snap
+    assert "pipe_queue_ms" in snap["stats"]
+    assert "pipe_queue_max_ms_win" in snap["stats"]
+    assert "alsa_delay_ms" in snap["stats"]
+    assert snap["stats"]["pipe_queue_ms"] == 12.5
