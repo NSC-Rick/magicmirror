@@ -75,26 +75,33 @@ long-uptime AV-sync investigation:
 - `audio.queue_max_ms_exec` / `audio.alsa_delay_max_ms_exec` —
   *this execution's* window maxima (the window is zeroed at record
   init; never subtract lifetime maxima to get a per-run figure).
-- `mixer.output.stream_id` / `opened_mono` / `uptime_s` — stream
-  identity; a stream older than the runtime uptime means the same
-  aplay survived, a different `stream_id` means a reopen happened.
+- `mixer.output.stream_id` — session-unique serial from the mixer's
+  lifetime open counter; a different id between reports means a
+  reopen happened. `reopens` counts supervisor reopens,
+  `manual_reopens` operator-initiated ones.
 - `alsa_delay_ms` — kernel ALSA playback delay readback via
   `/proc/asound/.../status` (`null` where unavailable).
+- `mixer.stats.silence_skips` — regulator interventions: idle
+  silence frames withheld because the queue exceeded
+  `sink_queue_cap_ms`.
 
 Compare Media → `playback_count`, `idle_since_last_play_ms`,
-`request_to_playing_ms` and AV → `attach_at_mono`,
-`released_at_mono`, `attach_to_release_ms`, `arm_offset_ms`,
-`comp_ms` between a fresh and an aged run of the same asset.
+`request_to_playing_ms` (play request → verified Playing; always a
+small positive span — a negative value is a stale-stamp defect, not
+a real interval) and AV → `attach_at_mono`, `armed_at_mono`,
+`released_at_mono`, `attach_to_release_ms` (≈ clip duration by
+design — a resource lifecycle span, NOT audio-start latency; that is
+`arm_offset_ms`), `comp_ms` between a fresh and an aged run.
 
-On the device, `GET /api/v1/audio/output` returns the same evidence
-live; `POST /api/v1/audio/output/reopen` performs the **P1B
-isolation** — tears down the aplay stream while the player stays up
-(idle-only, refused while a source is live). `POST
-/api/v1/audio/queue_cap {"ms": N}` enables the diagnostic
-bounded-queue regulator (suppresses *silence only* when the queue
-exceeds N ms — content frames are always written; `0` = off = shipped
-default). From Studio these proxy through `/audio/api/output`,
-`/audio/api/output/reopen`, `/audio/api/queue_cap`.
+The **shipped correction** (`audio.sink_queue_cap_ms`, default 40 ms)
+withholds generated idle silence while the queue exceeds the cap —
+authored frames are always written. `queue_max_ms_exec` riding near
+the cap + one frame with nonzero `silence_skips` is the healthy
+corrected signature; `pipe_queue_max_ms` climbing for hours is the
+pre-fix signature. Rollback: config `0` or `POST
+/api/v1/audio/queue_cap {"ms": 0}`. The Studio Audio Lab **Reopen
+Audio Output** button performs the idle-only operator reset without
+SSH.
 
 **"Did it recover cleanly?"**
 Final state lists anything still owned at close. `status: interrupted`

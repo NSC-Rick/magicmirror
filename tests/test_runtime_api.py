@@ -221,7 +221,8 @@ def test_audio_output_endpoint(runtime_client):
 def test_audio_queue_cap_get_set(runtime_client):
     r = runtime_client.get("/api/v1/audio/queue_cap", headers=AUTH)
     assert r.status_code == 200
-    assert r.get_json()["data"]["sink_queue_cap_ms"] == 0.0
+    # shipped corrective default (audio.sink_queue_cap_ms)
+    assert r.get_json()["data"]["sink_queue_cap_ms"] == 40.0
     r = runtime_client.post("/api/v1/audio/queue_cap",
                             json={"ms": 300}, headers=AUTH)
     assert r.status_code == 200

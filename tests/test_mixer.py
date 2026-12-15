@@ -341,7 +341,8 @@ def test_reopen_output_idle_and_reject(tmp_path):
     opens_before = mx.stats["output_opens"]
     r = mx.reopen_output()
     assert r["reopened"] is True
-    assert mx.reopens == 1
+    assert mx.manual_reopens == 1
+    assert mx.reopens == 0            # supervisor counter untouched
     assert mx.stats["output_opens"] == opens_before + 1
     mx.finish()
 
@@ -391,3 +392,171 @@ def test_snapshot_exposes_stream_identity(tmp_path):
     assert "pipe_queue_max_ms_win" in snap["stats"]
     assert "alsa_delay_ms" in snap["stats"]
     assert snap["stats"]["pipe_queue_ms"] == 12.5
+
+
+class _DrainingSink(M.NullOutput):
+    """Sink double modelling a consumer on a DIFFERENT clock: it drains
+    the queue at `drain_ratio` of real time — a sustained
+    producer/consumer divergence like the 54 ppm USB-codec skew that
+    caused the R0116 backlog. Produced PCM is metered from the BytesIO
+    position (the loop writes via out.stdin directly)."""
+    def __init__(self, drain_ratio=1.0, start_q_ms=0.0):
+        super().__init__()
+        self.drain_ratio = drain_ratio
+        self.start_q_ms = start_q_ms
+        self._t0 = None              # lazily set on first probe —
+        self.open_count = 1          # drain starts when the stream
+        self.device = "plughw:CARD=X,DEV=0"  # opens, not at ctor
+
+    def _written_ms(self):
+        return self.stdin.tell() / (M.RATE * M.CH * M.SW / 1000.0)
+
+    def queued_ms(self):
+        if self._t0 is None:
+            self._t0 = time.monotonic()
+        consumed_ms = ((time.monotonic() - self._t0) * 1000.0 *
+                       self.drain_ratio)
+        return max(0.0, self.start_q_ms +
+                   self._written_ms() - consumed_ms)
+
+
+def _silent_wav(path, dur_s=0.5, rate=M.RATE):
+    import wave as _w
+    w = _w.open(str(path), "wb")
+    w.setframerate(rate)
+    w.setsampwidth(M.SW)
+    w.setnchannels(M.CH)
+    w.writeframes(b"\x00" * int(rate * dur_s) * M.SW * M.CH)
+    w.close()
+    return str(path)
+
+
+def test_slow_consumer_backlog_accumulates_without_cap(tmp_path):
+    """Mechanism repro (R0115→R0116): a consumer slower than the
+    producer accumulates an unbounded queue when the regulator is
+    off — the pre-fix defect state. The modeled divergence is
+    amplified so a few ticks prove the mechanism; the real defect was
+    ~54 ppm over hours."""
+    sink = _DrainingSink(drain_ratio=0.5)
+    mx = M.Mixer(device="x", output_factory=lambda d: sink)
+    mx.start()
+    time.sleep(0.4)                  # idle — pure generated silence
+    mx.finish()
+    assert mx.stats["silence_skips"] == 0
+    # loop-sampled queue maximum: the backlog clearly grew — the
+    # healthy same-clock baseline rides at ~0 ms
+    assert mx.stats["pipe_queue_max_ms"] > 20
+
+
+def test_queue_cap_bounds_idle_backlog(tmp_path):
+    """The shipped correction: entering with an existing backlog (the
+    R0116 state), the same slow consumer is drained to the cap and
+    held there — the queue can never accumulate past cap + frame."""
+    sink = _DrainingSink(drain_ratio=0.95, start_q_ms=200.0)
+    mx = M.Mixer(device="x", output_factory=lambda d: sink)
+    mx.sink_queue_cap_ms = 40.0
+    mx.start()
+    time.sleep(0.6)
+    mx.finish()
+    assert mx.stats["silence_skips"] > 0
+    assert sink.queued_ms() <= 40.0 + M.FRAME_MS
+    # the OBSERVED max never grew past the inherited backlog + one
+    # frame — suppression held production at the cap, so entry-state
+    # 200 ms is the ceiling, and the drained steady state ≤ cap+frame
+    assert mx.stats["pipe_queue_max_ms_win"] <= 200.0 + M.FRAME_MS + 1
+
+
+def test_authored_silent_frames_always_written(tmp_path):
+    """Authored media silence is CONTENT — a WAV of zeros playing
+    through an over-cap queue is never suppressed; only generated
+    idle silence is."""
+    sink = _DrainingSink(drain_ratio=0.95, start_q_ms=500.0)
+    mx = M.Mixer(device="x", output_factory=lambda d: sink)
+    mx.sink_queue_cap_ms = 40.0
+    mx.start()
+    p = _silent_wav(tmp_path / "quiet.wav", dur_s=0.4)
+    writes_before = mx.stats["writes"]
+    sid = mx.add(M.MixSource(p, "character_media"))
+    deadline = time.monotonic() + 8
+    while mx.get(sid) is not None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    mx.finish()
+    src = mx.history[-1]
+    # EVERY authored zero-frame reached the sink — the suppress test is
+    # 'no contributing source', never frame amplitude. Fill/priming
+    # ticks emit no PCM and may be suppressed legitimately; emitted
+    # fragments never are (one write per emitting tick).
+    assert src.frames > 0
+    assert src.discarded == 0
+    assert mx.stats["writes"] - writes_before >= src.frames
+
+
+def test_idle_to_active_transition_unblocked(tmp_path):
+    """Starting playback while the regulator is suppressing never
+    delays the source's frames — content ticks write immediately."""
+    sink = _DrainingSink(drain_ratio=0.95, start_q_ms=300.0)
+    mx = M.Mixer(device="x", output_factory=lambda d: sink)
+    mx.sink_queue_cap_ms = 40.0
+    mx.start()
+    time.sleep(0.15)                          # suppression engaged
+    writes_before = mx.stats["writes"]
+    p = _wav(tmp_path / "talk.wav", dur_s=0.3)
+    sid = mx.add(M.MixSource(p, "character_media"))
+    deadline = time.monotonic() + 8
+    while mx.get(sid) is not None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    mx.finish()
+    assert mx.stats["writes"] > writes_before   # content flowed
+    src = mx.history[-1]
+    assert src.frames > 0 and src.discarded == 0
+
+
+def test_stream_identity_is_session_unique():
+    """Each reopened stream gets a distinct session serial —
+    R0117's stream_id=1-after-reopen defect."""
+    mx = _dead_mixer()
+    mx.open_output()
+    assert mx.out.stream_serial == 1
+    mx.out.close()
+    mx.open_output()
+    assert mx.out.stream_serial == 2
+    snap = mx.snapshot()
+    assert snap["output"]["stream_id"] == 2
+
+
+def test_supervisor_reopen_blocked_during_manual_reopen():
+    """The write loop must not fire its own reopen inside the
+    operator's close→open window (R0117's 3-opens/2-reopens race)."""
+    mx = _dead_mixer()
+    mx._manual_reopen = True
+    mx._reopen_at = 0            # cooldown expired — would fire
+    mx._maybe_reopen()
+    assert mx.reopens == 0
+    mx._manual_reopen = False
+    mx._maybe_reopen()
+    assert mx.reopens == 1       # supervisor works again
+
+
+def test_manual_reopen_counted_separately(tmp_path):
+    mx = _dead_mixer()
+    mx.start()
+    mx.open_output()
+    r = mx.reopen_output()       # idle — allowed
+    assert r["reopened"] is True
+    assert r["stream_id"] == mx.stats["output_opens"]
+    assert mx.manual_reopens == 1
+    assert mx.reopens == 0       # supervisor counter untouched
+    mx.finish()
+
+
+def test_queue_cap_zero_is_off(tmp_path):
+    """Rollback path: cap 0 restores pre-fix behavior — regulator
+    inert, no skips ever counted."""
+    sink = _DrainingSink(drain_ratio=0.5, start_q_ms=0)
+    mx = M.Mixer(device="x", output_factory=lambda d: sink)
+    mx.sink_queue_cap_ms = 0.0
+    mx.start()
+    time.sleep(0.4)
+    mx.finish()
+    assert mx.stats["silence_skips"] == 0
+    assert mx.stats["pipe_queue_max_ms"] > 100   # backlog grew freely

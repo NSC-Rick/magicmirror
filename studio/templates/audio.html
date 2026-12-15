@@ -16,6 +16,8 @@
       {% endfor %}
     </select>
     <button class="btn" onclick="refresh()">Refresh</button>
+    <button class="btn" id="reopenOutBtn" onclick="reopenOutput()"
+            title="Diagnostic: rebuild the ALSA output stream without restarting the runtime (clears queued PCM backlog). Idle only — refused while audio is playing">Reopen Audio Output</button>
     <button class="btn danger" id="stopAllBtn" onclick="stopAll()">Stop All</button>
   </div>
 </div>
@@ -163,7 +165,7 @@ function effVol(b) {
 function setEnabled(on) {
   ENABLED = on;
   document.querySelectorAll(
-    '#mixerBox input, #mixerBox button, #dkApply, #sdTest, #stopAllBtn')
+    '#mixerBox input, #mixerBox button, #dkApply, #sdTest, #stopAllBtn, #reopenOutBtn')
     .forEach(el => el.disabled = !on);
 }
 
@@ -239,6 +241,21 @@ async function refresh() {
     (ml.linked === false ? '' :
      ` · media link eff <b>${ml.effective_pct ?? '—'}%</b> → player ` +
      `<b>${ml.player_pct ?? ml.pushed_pct ?? '—'}%</b>`);
+  const mx = a.mixer || {};
+  const out = mx.output || {};
+  const mst = mx.stats || {};
+  if (mx.engine || out.stream_id !== undefined) {
+    devState.innerHTML +=
+      ` · stream <b>#${out.stream_id ?? '—'}</b>` +
+      ` up ${fmtDuration(out.stream_uptime_s)}` +
+      ` · queue ${mst.pipe_queue_ms ?? '—'}ms` +
+      ` (max ${mst.pipe_queue_max_ms ?? '—'}ms)` +
+      (mst.alsa_delay_ms != null ?
+        ` · alsa ${mst.alsa_delay_ms}ms` : '') +
+      ` · reopens ${(mx.reopens ?? 0) + (mx.manual_reopens ?? 0)}` +
+      (mst.silence_skips ?
+        ` · silence-skips ${mst.silence_skips}` : '');
+  }
   try { BUSES.forEach(updateStrip); }
   catch (e) { devState.innerHTML = '<span class="err">render error: ' +
     e.message + '</span>'; }
@@ -259,6 +276,19 @@ async function refresh() {
 async function stopAll() {
   if (!confirm('Stop all runtime audio?')) return;
   mixerCmd('stop_all', {});
+}
+async function reopenOutput() {
+  if (!confirm('Reopen the audio output stream? The runtime keeps ' +
+               'running — only the ALSA stream is torn down and ' +
+               'rebuilt, clearing queued PCM backlog. Idle only: ' +
+               'refused while audio is playing.')) return;
+  try {
+    const r = await post('/audio/api/output/reopen',
+                         {device_id: devSel.value});
+    toast('audio output reopened — stream #' + (r.stream_id ?? '?') +
+          (r.simulated ? ' (simulated)' : ''));
+    refresh();
+  } catch (e) { toast('reopen refused: ' + e.message, 'err'); }
 }
 async function saveDuck() {
   mixerCmd('ducking', {policy: {enabled: dk_en.checked,

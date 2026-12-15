@@ -355,10 +355,14 @@ class AudioEngine:
         # (video leads audio by this many ms). Commissioned per
         # hardware — persisted in .audio.json with the mixer state.
         self.av_sync_ms = int(cfg.get("av_sync_ms") or 0)
-        # Sink-queue backlog cap (long-uptime AV-sync investigation):
-        # 0 = off (unchanged behavior); >0 = the mixer throttles
-        # silence-only frames once the pending output queue exceeds
-        # the cap. Live diagnostic knob — deliberately NOT persisted.
+        # Sink-queue backlog cap (long-uptime AV-sync fix, R0115-R0117):
+        # the aplay stream is app-clock paced while the USB codec
+        # drains on its own clock — divergence accumulates as queued
+        # PCM (~1 s late after ~5 h idle). >0 = the mixer withholds
+        # GENERATED idle silence once the queue exceeds the cap;
+        # authored frames are always written. Config default 40 ms;
+        # deliberately NOT persisted — rollback = config 0 or the
+        # live /audio/queue_cap endpoint.
         self.sink_queue_cap_ms = float(
             cfg.get("sink_queue_cap_ms") or 0)
         mixer = getattr(self.backend, "mixer", None)

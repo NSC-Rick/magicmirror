@@ -1078,3 +1078,61 @@ sink-paced write loop (never a scheduled runtime restart). If it does
 NOT: the next suspect is the player/clock domain — re-examine
 `request_to_playing_ms`, `arm_offset_ms`, `attach_to_release_ms`
 across fresh vs aged reports.
+
+## v0.14 — Permanent Long-Uptime AV Synchronization Correction
+
+Deployment (Pi 5):
+
+```bash
+cd /path/to/magicmirror && git pull origin main
+# restart runtime + studio services; additive-only, no migrations
+```
+
+The bounded-queue regulator now ships **ON**:
+`audio.sink_queue_cap_ms: 40` in config defaults. While the measured
+aplay pipe queue exceeds the cap, the mixer withholds GENERATED idle
+silence only (ticks with no contributing source) — authored frames,
+including authored silence, are always written. Rollback: set
+`audio.sink_queue_cap_ms: 0` in config.yaml, or live
+`POST /api/v1/audio/queue_cap {"ms": 0}` / Studio
+`/audio/api/queue_cap`.
+
+Audio Lab gained **Reopen Audio Output** — the idle-only operator
+recovery control (no SSH needed), with a stream-identity/uptime/queue
+readout in the device status line.
+
+### Soak checklist (extended idle is the critical repro)
+
+Same asset throughout: Elves' Council greeting
+`e14ff180c0d847508e738fea70f9203b`. Fresh-runtime baseline first.
+Export a Run Report + record lip-sync (good/degraded, audio leading
+or trailing) as a report observation at each checkpoint:
+
+- [ ] Cold start
+- [ ] 30 min
+- [ ] 1 h
+- [ ] 2 h
+- [ ] 4 h
+- [ ] 6 h
+- [ ] 8–12 h
+- [ ] 24 h
+- [ ] Separate repeated-playback soak
+
+Do NOT reopen the stream or restart the runtime during a successful
+soak. Expected healthy signature: `pipe_queue_ms` rides ≤ ~60 ms,
+`silence_skips` grows during idle windows, `alsa_delay_ms` ≈ 450 ms
+nominal, `request_to_playing_ms` a small positive span, `stream_id`
+stable and unique per stream.
+
+If degradation returns: preserve state, capture report + video,
+record `/audio/api/output` output, then try the Audio Lab reopen —
+that isolates whether the backlog re-formed.
+
+### Revalidation
+
+- [ ] Five-run commissioned AV fixture (lip sync)
+- [ ] Nice List Check · Santa's Workshop · Elves' Council
+- [ ] Loop-to-response replacement
+- [ ] Abort during playback and during replacement
+- [ ] Return to dormant
+- [ ] Voice interaction (detection suppression + restoration)

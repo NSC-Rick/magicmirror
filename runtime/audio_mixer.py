@@ -647,7 +647,13 @@ class OutputStream:
         qb = self.queued_bytes()
         rate_bytes = self.rate * self.channels * 2
         return {
-            "stream_id": self.open_count,
+            # session-unique stream identity — the Mixer stamps
+            # stream_serial from its lifetime open counter; a new
+            # native stream must NEVER repeat an id within a runtime
+            # (R0117 reported stream_id=1 after a successful reopen)
+            "stream_id": getattr(self, "stream_serial",
+                                 self.open_count),
+            "open_count": self.open_count,
             "pid": self.proc.pid if self.proc else None,
             "device": self.device,
             "rate": self.rate,
@@ -712,7 +718,9 @@ class Mixer:
         # output supervision — throttled reopen, honest counters
         self.reopen_cooldown_s = float(reopen_cooldown_s)
         self._reopen_at = 0.0
-        self.reopens = 0
+        self.reopens = 0               # supervisor-initiated reopens
+        self.manual_reopens = 0        # operator-initiated reopens
+        self._manual_reopen = False    # reopen-in-flight guard
         self.last_output_error = None
         # instrumentation (names mirror the PoC acceptance matrix)
         self.stats = {"output_opens": 0, "writes": 0, "late_writes": 0,
@@ -730,10 +738,13 @@ class Mixer:
                       "alsa_delay_ms": None, "alsa_delay_max_ms": 0.0,
                       "alsa_delay_max_ms_win": 0.0,
                       "silence_skips": 0}
-        # bounded-queue write regulator — OFF by default (0): when set,
-        # pure-silence frames are not submitted while the sink queue
-        # already holds more than this many ms of PCM. Content frames
-        # are ALWAYS written; only queued silence is throttled.
+        # bounded-queue write regulator — the long-uptime AV-sync fix
+        # (R0115-R0117). >0: GENERATED idle-silence frames (no
+        # contributing source) are not submitted while the sink queue
+        # already holds more than this many ms of PCM; authored frames
+        # are ALWAYS written. The engine seeds this from config
+        # (audio.sink_queue_cap_ms, shipped 40); 0 restores pre-fix
+        # behavior for rollback.
         self.sink_queue_cap_ms = 0.0
         self._alsa_probe_tick = 0
         self.engine = mix_engine()
@@ -742,6 +753,12 @@ class Mixer:
     def open_output(self):
         self.out = self._output_factory(self.device)
         self.stats["output_opens"] += 1
+        # session-unique stream identity across reopens — the output
+        # instance's own open_count resets with each new object
+        try:
+            self.out.stream_serial = self.stats["output_opens"]
+        except Exception:
+            pass
 
     def reopen_output(self):
         """Diagnostic isolation lever (P1B): tear down and re-create the
@@ -754,19 +771,29 @@ class Mixer:
         if live:
             return {"reopened": False, "reason": "sources_active",
                     "live_sources": [s.id for s in live]}
-        if self.out is not None:
-            try:
-                self.out.close()
-            except Exception:
-                pass
+        # The write loop sees the dead stream between close() and
+        # open_output() — without the guard the supervisor fires its
+        # OWN reopen in that window (R0117: one operator reopen
+        # recorded output_opens=3/reopens=2 — a race, not two resets)
+        self._manual_reopen = True
         try:
-            self.open_output()
-            self.reopens += 1
-            return {"reopened": True,
-                    "stream_id": getattr(self.out, "open_count", None)}
-        except Exception as e:
-            self.last_output_error = str(e)
-            return {"reopened": False, "reason": str(e)}
+            if self.out is not None:
+                try:
+                    self.out.close()
+                except Exception:
+                    pass
+            try:
+                self.open_output()
+                self.manual_reopens += 1
+                return {"reopened": True,
+                        "stream_id": getattr(
+                            self.out, "stream_serial",
+                            getattr(self.out, "open_count", None))}
+            except Exception as e:
+                self.last_output_error = str(e)
+                return {"reopened": False, "reason": str(e)}
+        finally:
+            self._manual_reopen = False
 
     def reset_window_stats(self):
         """Recorder hook — zero the per-execution maxima so a run's
@@ -778,6 +805,8 @@ class Mixer:
         """Bounded reopen — at most one attempt per cooldown. The PCM
         holder set is the truth that an aout actually acquired
         hardware."""
+        if self._manual_reopen:
+            return             # operator reopen owns this window
         now = self._now()
         if now < self._reopen_at:
             return
@@ -899,10 +928,15 @@ class Mixer:
                     if dms > self.stats["alsa_delay_max_ms_win"]:
                         self.stats["alsa_delay_max_ms_win"] = \
                             round(dms, 1)
-            # bounded-queue regulator: only ever suppresses SILENCE —
-            # a queued backlog is idle-writer accumulation, while any
-            # real content frame must always reach the sink
-            skip = (self.sink_queue_cap_ms > 0 and fp <= 1
+            # bounded-queue regulator: only ever suppresses GENERATED
+            # idle silence (no contributing source this tick). An
+            # authored frame — even one that decodes to zeros — lands
+            # in `weighted` and is ALWAYS written; the cap can never
+            # drop authored audio, only the mixer's own keep-alive
+            # padding. While suppressed the sink drains the queued
+            # backlog at hardware rate; production resumes the tick
+            # the queue falls below the cap.
+            skip = (self.sink_queue_cap_ms > 0 and not weighted
                     and qms is not None and qms >
                     self.sink_queue_cap_ms)
             if out is not None and out.alive() and not skip:
@@ -976,7 +1010,8 @@ class Mixer:
                         if hasattr(self.out, "info") else
                         {"alive": self.out.alive(),
                          "stream_id": getattr(
-                             self.out, "open_count", None)})
+                             self.out, "stream_serial",
+                             getattr(self.out, "open_count", None))})
             except Exception:
                 info = {"error": "info failed"}
         return {
@@ -986,6 +1021,7 @@ class Mixer:
             "output": info,
             "output_opens": self.stats["output_opens"],
             "reopens": self.reopens,
+            "manual_reopens": self.manual_reopens,
             "last_output_error": self.last_output_error,
             "sink_queue_cap_ms": self.sink_queue_cap_ms,
             "running": self.running,

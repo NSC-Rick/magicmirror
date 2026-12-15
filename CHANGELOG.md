@@ -5,6 +5,46 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Long-Uptime AV Synchronization (permanent correction, R0115–R0117)
+
+Root cause proven by physical subsystem isolation: the process-lifetime
+aplay stream is fed by `Mixer._loop`'s monotonic 20 ms write clock while
+the USB codec drains on its own hardware clock — a sustained ~54 ppm
+divergence accumulated queued PCM in the pipe+ALSA buffers
+(≈1,040 ms after ~5.4 h idle, measured via `FIONREAD`; R0116).
+`POST /audio/output/reopen` cleared it with the player untouched
+("lip sync is back to normal", R0117). Restart fixed it the same way —
+a new stream starts with empty buffers.
+
+- **Bounded-queue regulator shipped ON** (`runtime/config.py`
+  `audio.sink_queue_cap_ms: 40`, `runtime/audio_mixer.py`): while the
+  measured pipe queue exceeds the cap, the mixer withholds **generated
+  idle silence only** — ticks with no contributing source. Authored
+  frames always write, including frames that decode to zeros (the
+  suppress test is `not weighted`, never frame amplitude — authored
+  media silence is content, not discardable padding). The queue rides
+  at ≤ cap + one frame, drains at hardware rate when suppressed, and
+  the idle→active transition adds ≤ cap ms — bounded at 40 ms ≈ two
+  frames of cushion over the healthy ~0 ms baseline, far under the
+  ~450 ms ALSA operating latency and lip-sync perceptibility. Config
+  `0` or `POST /audio/queue_cap {"ms": 0}` rolls back.
+- **Diagnostic integrity** (P1C): `request_to_playing_ms` no longer
+  reports negative spans — `tracker.played_at`/`vout_at` were once-set
+  gates never cleared per play (play #2's fresh `requested_mono`
+  subtracted play #1's stamp, yielding ≈ −uptime; R0116/R0117).
+  `stream_id` is now a session-unique serial from the mixer's lifetime
+  open counter (was the per-instance `open_count`, which reset to 1 on
+  every reopen). Operator vs supervisor reopens are counted
+  separately (`manual_reopens`/`reopens`) and a `_manual_reopen` guard
+  closes the race where the supervisor fired its own reopen inside the
+  operator's close→open window (R0117's opens=3/reopens=2 for one
+  action). av_link distinguishes `armed_at_mono`/`arm_to_release_ms`
+  (arm-for-playback) from `released_at_mono`/`attach_to_release_ms`
+  (resource lifecycle, ≈ clip duration by design).
+- **P2 — Audio Lab operator control**: "Reopen Audio Output" button —
+  idle-only with confirmation, refusal surfaced, stream
+  identity/uptime/queue readout refreshed from the status snapshot.
+
 ### Added — Long-Uptime AV Synchronization Diagnostics (P1B/P1C)
 
 Observational instrumentation + operator-controlled isolation levers

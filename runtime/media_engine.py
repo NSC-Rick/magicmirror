@@ -1902,6 +1902,11 @@ class LibVlcBackend(PlayerBackend):
         self._last_play_mono = now_mono
         t = self._tracker
         t.requested_mono = now_mono    # play() call — request anchor
+        # clear prior-play stamps — played_at/vout_at are once-set
+        # gates; carrying them across plays made
+        # request_to_playing_ms a negative span (R0116/R0117)
+        t.played_at = None
+        t.vout_at = None
         t.generation = self._play_serial
         t.player_session = self._player_session
         t.item_index = None

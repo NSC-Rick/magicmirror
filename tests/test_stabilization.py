@@ -1956,8 +1956,9 @@ def test_blocked_stop_contained_by_executor(monkeypatch, tmp_path):
     t0 = time.time()
     backend.tracker_position()
     assert time.time() - t0 < 0.5
-    # watchdog surfaces the stall honestly
-    deadline = time.time() + 3
+    # watchdog surfaces the stall honestly — the watchdog sleeps 1s per
+    # tick; under suite load a tick can outrun a short deadline
+    deadline = time.time() + 8
     while time.time() < deadline and "executor_stall" not in stalls:
         time.sleep(0.05)
     assert "executor_stall" in stalls
@@ -2912,3 +2913,40 @@ def test_reordered_terminal_notifications(monkeypatch, tmp_path):
     backend._inst.mlps[-1].state = "ended"
     _fire(backend, EVT.ENDED)
     assert _wait(lambda: tracker.status == C.PB_COMPLETED)
+
+
+def test_request_to_playing_ms_reset_per_play(monkeypatch, tmp_path):
+    """R0116/R0117 defect: played_at/vout_at were once-set gates never
+    cleared per play — play #2's fresh requested_mono subtracted play
+    #1's played_at, producing request_to_playing_ms ≈ -uptime. Each
+    play() must reset the stamp so the span is this request → this
+    Playing."""
+    eng, aeng = _gate_b1_stack(monkeypatch, tmp_path)
+    p = _gate_b1_wav(tmp_path / "a.wav", dur_s=1.0)
+    mp = eng.backend._inst.player.em
+    eng.play(p, media_type="video", end_black=False)
+    eng.backend._exec.wait_idle()
+    mp.fire(1)
+    assert _wait(lambda: eng._av.armed)
+    s1 = eng.playback_status()
+    assert s1["request_to_playing_ms"] is not None
+    assert 0 <= s1["request_to_playing_ms"] < 2000
+    assert s1["playback_count"] == 1
+    first_played = eng.tracker.played_at
+    eng.backend.stop()
+    time.sleep(0.05)
+    # second play — the stale-stamp bug made this span NEGATIVE ≈ -uptime
+    eng.play(p, media_type="video", end_black=False)
+    eng.backend._exec.wait_idle()
+    assert eng.tracker.played_at is None     # cleared at request
+    mp.fire(1)
+    assert _wait(lambda: eng.tracker.played_at is not None)
+    s2 = eng.playback_status()
+    assert s2["request_to_playing_ms"] is not None
+    assert 0 <= s2["request_to_playing_ms"] < 2000
+    assert s2["playback_count"] == 2
+    assert s2["idle_since_last_play_ms"] is not None
+    assert s2["idle_since_last_play_ms"] >= 0
+    assert eng.tracker.played_at > first_played
+    eng.backend.stop()
+    aeng.shutdown()

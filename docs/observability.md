@@ -62,7 +62,7 @@ renderings of that record — no parallel evidence pipeline exists.
 | Final state reconciliation (§15) | post-finish subsystem snapshots + findings rules; `final_state` = at-termination truth, `final_state_verified` = second snapshot after `verify_delay_s` (1.5 s) with `cleanup.resolved`/`persistent`/`new` reconciliation | implemented |
 | History vs current evidence | cumulative mixer counters are exec-attributed via `audio.mixer_stats_start`/`_end`/`_delta`; `mixer.history` remains the persistent log; resource samples only append to open records | implemented |
 | Sink-queue backlog evidence (long-uptime AV sync) | `pipe_queue_ms` per-write FIONREAD occupancy + `alsa_delay_ms` procfs readback + exec-window maxima (`*_win`, zeroed at record init → `audio.queue_max_ms_exec`/`alsa_delay_max_ms_exec`) + stream identity (`stream_id`, `open_count`, `uptime_s`, `reopens`) + `request_to_playing_ms`, `playback_count`, `idle_since_last_play_ms`, av_link `attach_at_mono`/`released_at_mono`/`attach_to_release_ms` | implemented (observational; `null` off-Linux) |
-| Subsystem isolation (P1B) | `POST /audio/output/reopen` — controlled aplay teardown while the player stays up (idle-only); `GET/POST /audio/queue_cap` — bounded-queue regulator suppressing *silence only* (0 = off = default); both logged as events | implemented (diagnostic levers, not automatic) |
+| Subsystem isolation (P1B) | `POST /audio/output/reopen` — controlled aplay teardown while the player stays up (idle-only, `manual_reopens` counted separately from supervisor `reopens`); `GET/POST /audio/queue_cap` — bounded-queue regulator suppressing *generated idle silence only* (shipped default 40 ms, `audio.sink_queue_cap_ms`; 0 = off = rollback); both logged as events | implemented (regulator is production; reopen is an operator lever) |
 | Execution ownership | `exec_id` threads Director→subsystem→media engine→embedded audio (`AudioInstance.embedded` + `exec_id`); internal cues never open standalone `manual_playback`/`audio_playback` records; duplicate advisory `playback_started` events fold into the single open playback record | implemented |
 | Operator observations (§16) | `POST /reports/<id>/observations` — stored inside the record, acceptance statuses | implemented |
 | Video correlation (§17) | `recording` block (reference/notes) + chronological milestones; no runtime video | implemented (fields) |
@@ -96,9 +96,13 @@ internal input clock. The mixer write loop is paced by monotonic —
 disagree, the difference accumulates as queued PCM in the pipe+ALSA
 buffers: audio arrives at the speaker progressively later while
 `late_writes` stays zero (the app is never *behind its own* clock).
-This is the primary hypothesis for audio-late-after-hours; the
-`pipe_queue_ms`/`alsa_delay_ms` evidence exists to prove or disprove
-it. `wall_minus_mono_ms` catches NTP steps/suspend but cannot measure
+**Confirmed by physical isolation (R0115–R0117)**: ~54 ppm divergence
+→ ~1,040 ms queued after ~5.4 h idle; `POST /audio/output/reopen`
+restored sync with the player untouched. The shipped correction
+(`audio.sink_queue_cap_ms`, default 40) withholds GENERATED idle
+silence — ticks with no contributing source — while the queue
+exceeds the cap; authored frames are always written.
+`wall_minus_mono_ms` catches NTP steps/suspend but cannot measure
 drift inside CLOCK_MONOTONIC itself vs the hardware clocks — that gap
 is why the queue readbacks matter.
 

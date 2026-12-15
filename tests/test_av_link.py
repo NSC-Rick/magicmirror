@@ -557,6 +557,10 @@ def test_release_stamps_and_snapshot(tmp_path, monkeypatch):
     snap = link.snapshot()
     assert snap["attach_at_mono"] is not None
     assert snap["released_at_mono"] is None      # still attached
+    assert snap["armed_at_mono"] is None         # not armed yet
+    link.on_playing()                            # video Playing → arm
+    snap = link.snapshot()
+    assert snap["armed_at_mono"] is not None     # arm-for-playback stamp
     time.sleep(0.03)
     link.release(reason="ended")
     snap = link.snapshot()
@@ -565,3 +569,8 @@ def test_release_stamps_and_snapshot(tmp_path, monkeypatch):
     # span measured over the SAME clock domain (monotonic)
     assert snap["attach_to_release_ms"] is not None
     assert snap["attach_to_release_ms"] >= 25
+    # lifecycle semantics: attach→release ≈ clip duration (resource
+    # lifecycle), attach→arm = audio-start latency — distinct fields
+    assert snap["armed_at_mono"] is not None
+    assert snap["arm_to_release_ms"] is not None
+    assert snap["arm_to_release_ms"] <= snap["attach_to_release_ms"]

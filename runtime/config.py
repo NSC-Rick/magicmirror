@@ -66,6 +66,17 @@ DEFAULTS = {
     # this long after Playing while predecoded audio catches up.
     # Calibrate per device (25 ms steps); the commissioned Pi uses
     # 250 — 0 is the safe default, NOT a universal truth.
+    # sink_queue_cap_ms: bounded-queue regulator (long-uptime AV-sync
+    # fix, R0115-R0117). The process-lifetime aplay stream is fed by a
+    # monotonic write clock; the USB codec drains on its own clock —
+    # the ~54 ppm divergence otherwise accumulates as queued PCM in
+    # the pipe (~1 s late after ~5 h idle). While the queue exceeds
+    # the cap the mixer withholds GENERATED idle silence only (ticks
+    # with no contributing source); authored frames are always
+    # written. 40 ms ≈ 2 frames of cushion over the healthy ~0 ms
+    # baseline — bounds transition delay to a sub-perceptible
+    # fraction of the ~450 ms ALSA operating latency. 0 = off
+    # (pre-fix behavior, for rollback only).
     "audio": {
         "backend": "auto",
         "output_device": None,
@@ -73,6 +84,7 @@ DEFAULTS = {
         "max_output": 90,
         "ducking": None,          # overrides engine default policy
         "av_sync_ms": 0,
+        "sink_queue_cap_ms": 40.0,
     },
     # Sprint 7 — Guest Interaction Engine. provider: auto|simulated|
     # arecord; device: ALSA capture id (None = default). All timings

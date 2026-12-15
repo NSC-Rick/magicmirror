@@ -113,7 +113,8 @@ class AvLink:
         self.comp_ms = 0              # hold actually applied
         self.attach_error = None
         self._attach_t0 = None
-        self.released_at = None       # mono stamp, gate released
+        self.armed_at = None          # mono stamp, gate released for playback
+        self.released_at = None       # mono stamp, resource released
         self.release_reason = None
         self.last_tracks = None       # tracker.audio_tracks source
         # Queued-next attach (PoC C): the FOLLOWING list item's source
@@ -173,6 +174,7 @@ class AvLink:
         self.armed = False
         self.attach_error = None
         self.arm_offset_ms = None
+        self.armed_at = None
         self.released_at = None
         self.release_reason = None
         self.comp_ms = 0
@@ -361,7 +363,8 @@ class AvLink:
         if arm:
             arm()
         self.armed = True
-        self.arm_offset_ms = ((time.monotonic() - self._attach_t0)
+        self.armed_at = time.monotonic()
+        self.arm_offset_ms = ((self.armed_at - self._attach_t0)
                               * 1e3 if self._attach_t0 else None)
         self.comp_ms = self.av_sync_ms
         if self.av_sync_ms > 0:
@@ -453,10 +456,19 @@ class AvLink:
                                  else round(self.b_arm_advance_ms, 1)),
             "released_at_mono": self.released_at,
             "release_reason": self.release_reason,
+            "armed_at_mono": self.armed_at,
+            # attach→release spans the whole clip (attach at play(),
+            # release at end-of-resource) — it is a lifecycle span,
+            # NOT attach→audio-start; audio-start latency is
+            # arm_offset_ms (attach→arm), not this field
             "attach_to_release_ms": (
                 None if self._attach_t0 is None or
                 self.released_at is None else
                 round((self.released_at - self._attach_t0) * 1e3, 1)),
+            "arm_to_release_ms": (
+                None if self.armed_at is None or
+                self.released_at is None else
+                round((self.released_at - self.armed_at) * 1e3, 1)),
             "attach_at_mono": self._attach_t0,
             "lead_ms": self.lead_ms,
             "frames": getattr(self.src, "frames", None),
