@@ -200,3 +200,45 @@ re-measure under a real playback load.
   truncate the context window; `telemetry.context_truncated` flags it.
 - **Rehearsal clock**: rehearsal records use the injected clock for
   elapsed time; `t_mono` fields there are sim-clock seconds.
+
+## 8. Diagnostic methodology — lessons from the AV-sync investigation
+
+The long-uptime audio backlog (R0109–R0160) is the reference case for
+how Mirror defects should be run down. The sequence that worked:
+
+1. **Observe a reproducible physical problem.** "Audio drifts late
+   after hours; restart fixes it" — captured as correlated Run Report
+   telemetry (arm-offset means on the same asset: fresh 307.7 ms vs
+   aged 174.6 ms, non-overlapping) before any code was touched.
+2. **Capture diagnostic evidence.** Instrumented the pipeline
+   observationally first (`pipe_queue_ms`, `alsa_delay_ms`, stream
+   identity, exec-window maxima) — a diagnostic build, not a
+   speculative rewrite.
+3. **Form a testable hypothesis.** App-clock production vs
+   hardware-clock consumption → unbounded pipe backlog. Predicted
+   rising queue on the same `stream_id` with zero underruns.
+4. **Isolate the suspected mechanism.** `POST /audio/output/reopen`
+   cleared the backlog with the player and runtime untouched —
+   proving the backlog lived in the output stream, not elsewhere.
+   One intervention, one variable.
+5. **Implement the smallest justified correction.** The
+   generated-silence-only watermark — no timing constants tuned to
+   mask symptoms, no scheduled restarts, authored frames untouchable.
+6. **Validate under physical operating conditions.** Automated suite
+   for mechanism correctness; lip-sync acceptance stayed a human
+   judgment at real checkpoints.
+7. **Monitor over extended uptime.** 24 h 47 m soak with per-checkpoint
+   reports; `silence_skips` counter proved the regulator was actually
+   exercising, not just inert.
+8. **Establish a verified acceptance baseline.** Tagged commit, honest
+   limitations recorded (continuous-playback coverage, `git_dirty`
+   caveat) rather than implied.
+
+Two transferable rules:
+
+- **Never subtract cumulative counters to fake a per-run figure** —
+  exec windows are zeroed at record init; lifetime maxima stay
+  separate (P2b/P1C lineage).
+- **Honest null beats fabricated precision** — unavailable probes
+  report null, advisory player events are never labeled physical
+  presentation, and simulated backends label every value simulated.

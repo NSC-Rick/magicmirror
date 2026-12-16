@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed — Long-Uptime AV Synchronization (permanent correction, R0115–R0117)
 
+**Physically accepted December 16, 2026** — 24 h 47 m soak (R0160):
+45 ms peak exec-window queue, 234 idle silence skips, zero
+underruns/late-writes, lip sync confirmed good by Rick at every
+checkpoint. Tagged `production-av-uptime-accepted`.
+
 Root cause proven by physical subsystem isolation: the process-lifetime
 aplay stream is fed by `Mixer._loop`'s monotonic 20 ms write clock while
 the USB codec drains on its own hardware clock — a sustained ~54 ppm

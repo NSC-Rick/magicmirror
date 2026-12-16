@@ -1136,3 +1136,72 @@ that isolates whether the backlog re-formed.
 - [ ] Abort during playback and during replacement
 - [ ] Return to dormant
 - [ ] Voice interaction (detection suppression + restoration)
+
+## Physical Acceptance — Long-Uptime AV Synchronization (December 16, 2026)
+
+**Accepted build:** `fef6e25` (runtime commit `fef6e25d739a25617bb4a24f8883658afef7d607`)
+**Accepted tag:** `production-av-uptime-accepted`
+**Acceptance asset:** `SANTA-ELFS-GREETNG_AND_QUESTION-001-v1.0.mp4`
+(`e14ff180c0d847508e738fea70f9203b`, 10,034 ms)
+**Physical acceptance:** confirmed by Rick — all checkpoint lip-sync
+observations positive, including the final test at **24 h 47 m** of
+uninterrupted runtime.
+
+### Confirmed defect
+
+`Mixer._loop` produces PCM on an application monotonic 20 ms write
+clock; the USB audio device consumes on its own hardware clock. The
+sustained ~54 ppm rate difference accumulated queued PCM in the aplay
+pipe+ALSA buffers during extended uptime — ~1,040 ms after ~5.4 h idle
+(R0116), delaying all audio. `POST /audio/output/reopen` alone restored
+sync (R0117), proving the backlog lived in the output stream. The
+correction (`audio.sink_queue_cap_ms`, shipped 40 ms) withholds
+GENERATED idle silence while the queue exceeds the watermark —
+authored frames are always written.
+
+### Acceptance evidence
+
+| Report | Runtime uptime | Queue evidence | Lip sync |
+|---|---|---|---|
+| R0116 (pre-fix) | ~5 h 24 m | 1,040 ms at termination | significant lag |
+| R0127 | ~1 h 18 m | see report | good |
+| R0128 | 4 h 14 m | 25 ms exec max | good |
+| R0129 | 16 h 21 m | 30 ms exec max | good |
+| R0160 | **24 h 47 m** | 45 ms exec max, 0 ms at close | good |
+
+R0160 detail: one output stream (PID 2070278, `stream_id` 1, zero
+reopens of either kind), 234 idle silence skips — the regulator
+actively holding the watermark — zero underruns/late-writes, 250 ms
+compensation unchanged. Defect closed for normal intermittent
+playback.
+
+### Continued monitoring
+
+Each Run Report still carries `pipe_queue_ms`/`pipe_queue_max_ms`,
+`queue_max_ms_exec`, `alsa_delay_ms`, `silence_skips`, stream
+identity, `request_to_playing_ms`, and `reopens`/`manual_reopens`.
+Healthy steady state: queue ≤ ~60 ms (cap + one frame), silence
+skips accumulating during idle windows, ALSA delay ≈ 450 ms. If a
+report ever shows sustained growth past ~100 ms, capture the report
+and use Audio Lab → **Reopen Audio Output** — do not restart.
+
+### Rollback
+
+`audio.sink_queue_cap_ms: 0` in `runtime/config.yaml`, or live
+`POST /api/v1/audio/queue_cap {"ms": 0}` — restores pre-correction
+behavior (unbounded queue).
+
+### Remaining limitations
+
+- **Continuous playback is not covered by the regulator** — authored
+  frames are never suppressed, so a multi-hour uninterrupted
+  media/music experience could still accumulate queue at ~54 ppm.
+  Not validated, not claimed. Idle windows drain any such residue.
+- `pipe_queue_ms`/`alsa_delay_ms` are Linux-only readbacks.
+- Accepted Pi reports show `git_dirty: true` — Pi-local untracked or
+  modified state unverifiable from the repo. `runtime/config.yaml` is
+  gitignored (device-local), so config cannot explain it; the tag
+  marks the committed build `fef6e25`, which is the verified source.
+- `arm_offset_ms` (~180 ms aged vs ~310 ms fresh) was investigated
+  and determined not to be the physical sync error — left as
+  diagnostic telemetry, not corrected.
