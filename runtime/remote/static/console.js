@@ -1,0 +1,605 @@
+/* Magic Mirror Remote — operator console client.
+   Plain fetch + DOM. Talks only to /api/v1 with the session cookie;
+   mutating calls carry X-Remote-CSRF + a per-tap X-Command-ID. The
+   device API token never appears in this file or in served markup. */
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const V = (v, suffix) => (v === null || v === undefined || v === "")
+  ? "—" : v + (suffix || "");
+const fmtDb = (v) => (v === null || v === undefined) ? "—"
+  : Number(v).toFixed(1) + " dBFS";
+
+let CSRF = null;
+let FAST = null, SLOW = null;
+let pollFails = 0;
+let lastCalib = {active: false, outcome: null};
+let volDragging = false;
+
+/* ---------------- API ---------------- */
+
+async function api(path, opts) {
+  opts = opts || {};
+  const headers = {"Accept": "application/json"};
+  if (opts.method && opts.method !== "GET") {
+    headers["Content-Type"] = "application/json";
+    if (CSRF) headers["X-Remote-CSRF"] = CSRF;
+    // dedup protection — one command id per operator tap
+    headers["X-Command-ID"] = (crypto.randomUUID
+      ? crypto.randomUUID() : String(Date.now()) + Math.random());
+  }
+  const r = await fetch("/api/v1" + path, {
+    method: opts.method || "GET",
+    headers: headers,
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    credentials: "same-origin",
+  });
+  if (r.status === 401) { showLogin("session expired — sign in again"); }
+  let body = null;
+  try { body = await r.json(); } catch (e) { /* non-json */ }
+  return {status: r.status, body: body};
+}
+
+async function cmd(path, body, msgEl) {
+  const el = msgEl || $("actMsg");
+  setMsg(el, "requested…", "");
+  const r = await api(path, {method: "POST", body: body || {}});
+  if (!r.body) { setMsg(el, "unavailable (no response)", "err"); return null; }
+  if (!r.body.ok) {
+    const e = r.body.error || {};
+    setMsg(el, "failed: " + (e.message || e.code || r.status), "err");
+    return null;
+  }
+  setMsg(el, "accepted", "okm");
+  return r.body.data;
+}
+
+function setMsg(el, text, cls) {
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = "msg" + (cls ? " " + cls : "");
+}
+
+/* ---------------- fmt ---------------- */
+
+function fmtUptime(sec) {
+  if (sec === null || sec === undefined) return "—";
+  sec = Math.max(0, Math.round(sec));
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600),
+        m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  if (d) return d + "d " + h + "h " + m + "m";
+  if (h) return h + "h " + m + "m";
+  if (m) return m + "m " + s + "s";
+  return s + "s";
+}
+function fmtClock(epoch) {
+  if (!epoch) return "—";
+  const d = new Date(epoch * 1000);
+  return d.toLocaleDateString() + " " + d.toLocaleTimeString();
+}
+function fmtDur(ms) {
+  if (ms === null || ms === undefined) return "—";
+  return (ms / 1000).toFixed(1) + "s";
+}
+
+/* ---------------- views ---------------- */
+
+function showLogin(note) {
+  CSRF = null;
+  stopPolling();
+  $("consoleView").classList.add("hidden");
+  $("loginView").classList.remove("hidden");
+  if (note) setMsg($("loginMsg"), note, "err");
+}
+function showConsole() {
+  $("loginView").classList.add("hidden");
+  $("consoleView").classList.remove("hidden");
+  startPolling();
+}
+
+async function doLogin() {
+  const btn = $("loginBtn");
+  btn.disabled = true;
+  setMsg($("loginMsg"), "verifying…", "");
+  try {
+    const r = await fetch("/remote/login", {
+      method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({token: $("loginToken").value}),
+    });
+    const b = await r.json().catch(() => null);
+    if (!r.ok || !b || !b.ok) {
+      setMsg($("loginMsg"),
+        (b && b.error && b.error.message) || "login failed", "err");
+      return;
+    }
+    CSRF = b.data.csrf;
+    $("loginToken").value = "";
+    setMsg($("loginMsg"), "", "");
+    showConsole();
+  } catch (e) {
+    setMsg($("loginMsg"), "cannot reach runtime", "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function doLogout() {
+  await fetch("/remote/logout", {method: "POST",
+    credentials: "same-origin"}).catch(() => {});
+  showLogin("signed out");
+}
+
+async function boot() {
+  const r = await fetch("/remote/session", {credentials: "same-origin"});
+  const b = await r.json().catch(() => null);
+  if (b && b.ok && b.data.authenticated) {
+    CSRF = b.data.csrf;
+    $("hdrIdentity").textContent =
+      (b.data.device_name || "Magic Mirror") + " · " + b.data.device_id;
+    showConsole();
+  } else {
+    $("loginView").classList.remove("hidden");
+  }
+}
+
+/* ---------------- polling ---------------- */
+
+function startPolling() {
+  stopPolling();
+  pollFast(); pollSlow();
+  FAST = setInterval(() => { if (!document.hidden) pollFast(); }, 3000);
+  SLOW = setInterval(() => { if (!document.hidden) pollSlow(); }, 12000);
+}
+function stopPolling() {
+  if (FAST) clearInterval(FAST);
+  if (SLOW) clearInterval(SLOW);
+  FAST = SLOW = null;
+}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && CSRF) { pollFast(); pollSlow(); }
+});
+
+async function pollFast() {
+  const [st, dir] = await Promise.all([
+    api("/status"), api("/experiences/director")]);
+  const okc = (st.body && st.body.ok) || (dir.body && dir.body.ok);
+  connState(okc);
+  if (st.body && st.body.ok) renderStatus(st.body.data);
+  if (dir.body && dir.body.ok) renderDirector(dir.body.data.director);
+}
+
+async function pollSlow() {
+  const [life, diag, itx, sp, au, exps, groups, rules, runs, net, chars] =
+    await Promise.all([
+      api("/system/lifecycle"), api("/diagnostics"),
+      api("/interaction/status"), api("/speech/status"),
+      api("/audio/status"), api("/experiences"),
+      api("/speech/groups"), api("/speech/rules"),
+      api("/reports?limit=8"), api("/network/status"),
+      api("/characters")]);
+  const okc = (life.body && life.body.ok) || (diag.body && diag.body.ok);
+  connState(okc);
+  if (life.body && life.body.ok) renderLifecycle(life.body.data);
+  if (diag.body && diag.body.ok) renderDiag(diag.body.data);
+  if (itx.body && itx.body.ok) renderInteraction(itx.body.data.interaction);
+  if (sp.body && sp.body.ok) renderSpeech(sp.body.data.speech);
+  if (au.body && au.body.ok) renderAudio(au.body.data.audio);
+  if (exps.body && exps.body.ok) renderExperiences(exps.body.data.experiences);
+  renderSequences(
+    groups.body && groups.body.ok ? groups.body.data.groups : null,
+    rules.body && rules.body.ok ? rules.body.data.rules : null);
+  if (runs.body && runs.body.ok) renderRuns(runs.body.data.reports);
+  if (net.body && net.body.ok) renderNet(net.body.data.network);
+  if (chars.body && chars.body.ok)
+    window.__chars = chars.body.data.profiles || {};
+}
+
+function connState(okc) {
+  if (okc) {
+    pollFails = 0;
+    setPill($("connPill"), "connected", "ok");
+  } else {
+    pollFails++;
+    setPill($("connPill"), pollFails >= 2 ? "disconnected" : "retrying",
+            pollFails >= 2 ? "bad" : "warn");
+  }
+}
+function setPill(el, text, cls) {
+  el.textContent = text;
+  el.className = "pill" + (cls ? " " + cls : "");
+}
+
+/* ---------------- render: dashboard ---------------- */
+
+function renderStatus(s) {
+  $("dashState").textContent = s.state || "—";
+  $("dUptime").textContent = fmtUptime(s.uptime_sec);
+  $("dStarted").textContent = fmtClock(s.started_at);
+  $("dMaint").classList.toggle("hidden", !s.maintenance);
+  const ch = (window.__chars || {})[s.active_character_id] || {};
+  $("dChar").textContent =
+    s.active_character_id ? (ch.name || s.active_character_id) : "—";
+  const itx = s.interaction || {};
+  $("dMic").textContent = itx.provider === undefined ? "unavailable"
+    : (itx.capturing ? "capturing" : (itx.simulated ? "simulated" :
+      (itx.connected === false ? "disconnected" : "idle"))) +
+      (itx.device ? " · " + itx.device : "");
+  const sp = s.speech;
+  $("dSpeech").textContent = sp == null ? "unavailable"
+    : (sp.enabled === false ? "disabled"
+      : (sp.inhibited ? "inhibited (" + (sp.inhibition_reason || "?") + ")"
+        : (sp.capturing ? "listening" : (sp.mode || "—"))));
+}
+
+function renderDirector(d) {
+  if (!d) { $("dExp").textContent = "unavailable"; return; }
+  const box = $("expRunning");
+  if (d.state === "running") {
+    $("dExp").textContent = (d.name || d.exp_id || "?") +
+      (d.scene_id ? " · " + d.scene_id : "");
+    box.classList.remove("hidden");
+    box.innerHTML =
+      '<div class="t">Running: ' + esc(d.name || d.exp_id) + '</div>' +
+      '<div class="dim">scene ' + esc(d.scene_id || "—") +
+      ' · stage ' + esc(d.stage || "—") +
+      ' · ' + fmtDur(d.elapsed_ms) + ' elapsed</div>';
+  } else {
+    $("dExp").textContent = d.busy ? "busy" : "none";
+    box.classList.add("hidden");
+  }
+  markLaunchButtons(d);
+}
+
+function renderLifecycle(d) {
+  const l = d.lifecycle || {};
+  // uptime only — lifecycle.started_at is a monotonic stamp, not a
+  // wall clock; /status.started_at stays the display authority
+  if (l.uptime_s != null) $("dUptime").textContent = fmtUptime(l.uptime_s);
+}
+
+function renderDiag(d) {
+  $("dTemp").textContent = V(d.cpu_temp_c, " °C");
+}
+
+function renderNet(n) {
+  if (!n) { $("dNet").textContent = "unavailable"; return; }
+  $("dNet").textContent =
+    n.available === false ? "unavailable"
+    : (n.connected ? ((n.ip || "?") + (n.ssid ? " · " + n.ssid : ""))
+      : (n.state || "offline"));
+}
+
+/* ---------------- render: audio ---------------- */
+
+function renderAudio(a) {
+  const m = a.master || {};
+  $("volVal").textContent = m.volume != null ? m.volume + "%" : "—";
+  if (!volDragging && m.volume != null) $("volSlider").value = m.volume;
+  setPill($("audMute"), m.muted ? "muted" : "live", m.muted ? "bad" : "ok");
+  $("muteBtn").textContent = m.muted ? "Unmute" : "Mute";
+  const link = a.media_link || {};
+  const eff = link.player_pct != null ? link.player_pct
+    : link.effective_pct;
+  $("volEff").textContent = eff != null ? eff + "%" : "unavailable";
+}
+
+/* ---------------- render: interaction ---------------- */
+
+function renderInteraction(itx) {
+  if (!itx) { setPill($("itxState"), "unavailable", "bad"); return; }
+  const p = itx.provider || {}, c = itx.config || {};
+  setPill($("itxState"),
+    p.capturing ? "capturing" : (p.simulated ? "simulated" : "idle"),
+    p.capturing ? "ok" : "warn");
+  $("iDevice").textContent = p.device ||
+    (p.simulated ? "simulated-mic" : "—");
+  $("iLevel").textContent = fmtDb(p.level_dbfs);
+  $("iAmbient").textContent = fmtDb(p.ambient_dbfs);
+  $("iThresh").textContent = fmtDb(p.threshold_dbfs);
+  // level meter: dBFS -80..0
+  if (p.level_dbfs != null) {
+    const pct = Math.max(0, Math.min(100, (p.level_dbfs + 80) / 80 * 100));
+    $("iLevelBar").style.width = pct + "%";
+  }
+  if (p.threshold_dbfs != null) {
+    $("iThreshMark").style.left =
+      Math.max(0, Math.min(100, (p.threshold_dbfs + 80) / 80 * 100)) + "%";
+  }
+  renderCalib(itx, p);
+  // applied settings (readback, not merely requested values)
+  if (c.sensitivity !== undefined) {
+    $("fSens").value = c.sensitivity;
+    $("sSens").textContent = c.sensitivity;
+  }
+  if (c.min_speech_ms !== undefined) $("fMinSpeech").value = c.min_speech_ms;
+  if (c.end_silence_ms !== undefined) $("fEndSil").value = c.end_silence_ms;
+  if (c.response_timeout_s !== undefined)
+    $("fTimeout").value = c.response_timeout_s;
+  if (c.suppress_ms !== undefined) $("fSuppress").value = c.suppress_ms;
+}
+
+function renderCalib(itx, p) {
+  const box = $("calibBox");
+  const running = !!itx.calibrating;
+  const out = itx.calibration_outcome;
+  $("calibCancelBtn").disabled = !running;
+  if (running) {
+    lastCalib.active = true;
+    box.className = "calib-box run";
+    box.textContent = "Calibrating — keep the room quiet…";
+    $("dCalib").textContent = "measuring…";
+    return;
+  }
+  if (lastCalib.active && out) {
+    // terminal transition observed through the same status contract
+    lastCalib.active = false;
+    lastCalib.outcome = out;
+  }
+  if (out) {
+    const okc = out.outcome === "completed" || out.ambient_dbfs != null;
+    box.className = "calib-box " + (okc ? "good" : "bad");
+    box.textContent = "Calibration " + (out.outcome || "finished") +
+      (out.ambient_dbfs != null
+        ? " — ambient floor " + Number(out.ambient_dbfs).toFixed(1)
+          + " dBFS" : "") +
+      (out.reason ? " (" + out.reason + ")" : "");
+  }
+  $("dCalib").textContent =
+    running ? "measuring…"
+    : (p.ambient_dbfs != null ? fmtDb(p.ambient_dbfs) : "uncalibrated");
+}
+
+/* ---------------- render: experiences ---------------- */
+
+function renderExperiences(list) {
+  const el = $("expList");
+  if (!list || !list.length) {
+    el.innerHTML = '<div class="dim pad">No experiences deployed on this device.</div>';
+    return;
+  }
+  el.innerHTML = "";
+  for (const e of list) {
+    const div = document.createElement("div");
+    div.className = "exp-item";
+    div.innerHTML =
+      '<div><div class="exp-name">' + esc(e.name) + '</div>' +
+      '<div class="exp-meta">' +
+      esc(e.character_id || "—") +
+      (e.version ? " · v" + esc(e.version) : "") +
+      ' · ' + esc(e.kind || "?") +
+      (e.director_armed === false ? " · not armed" : "") +
+      '</div></div>';
+    const b = document.createElement("button");
+    b.className = "btn primary";
+    b.textContent = "Launch";
+    b.dataset.exp = e.id;
+    b.onclick = () => launchExp(e.id);
+    div.appendChild(b);
+    el.appendChild(div);
+  }
+  markLaunchButtons(window.__director || null);
+}
+
+function markLaunchButtons(d) {
+  window.__director = d;
+  const busy = d && (d.state === "running" || d.busy);
+  document.querySelectorAll("#expList button[data-exp]").forEach(b => {
+    b.disabled = !!busy;
+    b.textContent = busy ? "Busy" : "Launch";
+  });
+}
+
+async function launchExp(id) {
+  const d = await cmd("/experiences/start",
+    {experience_id: id, source: "remote"}, $("actMsg"));
+  if (d) {
+    setMsg($("actMsg"),
+      "accepted — " + (d.exp_id || id) + " starting", "okm");
+    $("expResult").classList.add("hidden");
+    pollFast();
+  }
+}
+
+/* ---------------- render: sequences ---------------- */
+
+function renderSequences(groups, rules) {
+  const el = $("seqList");
+  if (groups == null && rules == null) {
+    el.innerHTML = '<div class="dim pad">Sequence data unavailable.</div>';
+    return;
+  }
+  const specs = {};
+  (rules || []).forEach(r => {
+    if (r.group && r.group.id) specs[r.group.id] = r.group;
+  });
+  const gids = Object.keys(groups || {});
+  for (const g in specs) if (!gids.includes(g)) gids.push(g);
+  if (!gids.length) {
+    el.innerHTML = '<div class="dim pad">No summoning sequences configured.</div>';
+    return;
+  }
+  el.innerHTML = "";
+  for (const gid of gids) {
+    const g = (groups || {})[gid] || {};
+    const spec = specs[gid] || {};
+    const members = spec.members || [];
+    const hist = g.history || [];
+    const done = new Set(hist);
+    const remaining = members.filter(m => !done.has(m));
+    const cd = g.cooldown_remaining_s || 0;
+    const ucd = g.unavailable_cooldown_remaining_s || 0;
+    const div = document.createElement("div");
+    div.className = "seq-item";
+    let dots = "";
+    for (const m of members) {
+      const cls = done.has(m) ? "done"
+        : (g.pending && g.pending.exp_id === m ? "pend" : "avail");
+      dots += '<span class="seq-dot ' + cls + '" title="' + esc(m) + '"></span>';
+    }
+    div.innerHTML =
+      '<div class="seq-head"><span class="seq-title">' + esc(gid) + '</span>' +
+      '<button class="btn ghost sm seq-reset" data-gid="' + esc(gid) +
+      '">Reset</button></div>' +
+      '<div class="seq-prog">' + (dots || '<span class="dim">—</span>') +
+      '</div>' +
+      '<div class="seq-meta">' +
+      hist.length + ' done · ' + remaining.length + ' remaining' +
+      (g.pending ? ' · pending: ' + esc(g.pending.exp_id || "?") : "") +
+      (cd > 0 ? ' · cooldown ' + Math.ceil(cd) + 's' : '') +
+      (ucd > 0 ? ' · unavailable cooldown ' + Math.ceil(ucd) + 's' : '') +
+      (spec.mode ? ' · ' + esc(spec.mode) : '') +
+      '</div>';
+    el.appendChild(div);
+  }
+  el.querySelectorAll(".seq-reset").forEach(b => {
+    b.onclick = () => seqReset(b.dataset.gid, b);
+  });
+}
+
+async function seqReset(gid, btn) {
+  // two-tap confirmation — resetting sequence history is deliberate
+  if (btn.dataset.arm !== "1") {
+    btn.dataset.arm = "1";
+    btn.textContent = "Tap again to confirm";
+    setTimeout(() => { btn.dataset.arm = "0"; btn.textContent = "Reset"; },
+               4000);
+    return;
+  }
+  btn.dataset.arm = "0"; btn.textContent = "Reset";
+  const d = await cmd("/speech/groups/reset", {group_id: gid});
+  if (d) setMsg($("actMsg"), "sequence '" + gid + "' reset", "okm");
+  pollSlow();
+}
+
+/* ---------------- render: runs ---------------- */
+
+function renderRuns(list) {
+  const el = $("runsList");
+  if (!list || !list.length) {
+    el.innerHTML = '<div class="dim pad">No runs recorded yet.</div>';
+    return;
+  }
+  el.innerHTML = "";
+  for (const r of list) {
+    const div = document.createElement("div");
+    div.className = "run-item";
+    const oc = r.outcome || r.status || "unknown";
+    div.innerHTML =
+      '<div><div class="run-name">' + esc(r.experience_name || "—") +
+      '</div><div class="run-id">' + esc(r.run_id || r.id || "") +
+      ' · ' + fmtDur(r.elapsed_ms) +
+      (r.started_at ? ' · ' + new Date(r.started_at).toLocaleTimeString()
+        : "") +
+      (r.warnings ? ' · <span class="run-warn">⚠ ' + r.warnings +
+        ' warning(s)</span>' : "") +
+      ' · <a class="run-link" data-rid="' + esc(r.id) + '">report</a>' +
+      '</div></div>' +
+      '<span class="run-out ' + esc(oc) + '">' + esc(oc) + '</span>';
+    el.appendChild(div);
+  }
+  el.querySelectorAll(".run-link").forEach(a => {
+    a.onclick = () => showReport(a.dataset.rid);
+  });
+}
+
+async function showReport(rid) {
+  const box = $("reportView");
+  box.classList.remove("hidden");
+  box.textContent = "loading report " + rid + "…";
+  const r = await api("/reports/" + encodeURIComponent(rid));
+  if (r.body && r.body.ok) {
+    box.textContent = JSON.stringify(r.body.data.report, null, 1);
+  } else {
+    box.textContent = "report unavailable (" + r.status + ")";
+  }
+}
+
+/* ---------------- commands ---------------- */
+
+function esc(s) {
+  return String(s === null || s === undefined ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+async function quickAction(act) {
+  if (act === "launch") {
+    document.getElementById("expCard").scrollIntoView({behavior: "smooth"});
+    return;
+  }
+  if (act === "awaken") {
+    await cmd("/animation/state", {state: "AWAKENING"});
+  } else if (act === "abort") {
+    // /experiences/stop covers the sequence engine AND aborts the director
+    const d = await cmd("/experiences/stop", {});
+    if (d) setMsg($("actMsg"), "abort accepted", "okm");
+  } else if (act === "dormant") {
+    await cmd("/experiences/stop", {});
+    await cmd("/playback/black", {});
+  } else if (act === "calibrate") {
+    const d = await cmd("/interaction/calibrate", {seconds: 3});
+    if (d) {
+      setMsg($("actMsg"), "calibration running — keep room quiet", "okm");
+      pollSlow();
+    }
+  } else if (act === "calibcancel") {
+    await cmd("/interaction/calibrate/cancel", {});
+    pollSlow();
+  }
+  setTimeout(pollFast, 800);
+}
+
+/* ---------------- wiring ---------------- */
+
+document.addEventListener("DOMContentLoaded", () => {
+  $("loginBtn").onclick = doLogin;
+  $("loginToken").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") doLogin();
+  });
+  $("logoutBtn").onclick = doLogout;
+  document.querySelectorAll("[data-act]").forEach(b => {
+    b.onclick = () => quickAction(b.dataset.act);
+  });
+  $("expRefresh").onclick = () => pollSlow();
+  $("seqRefresh").onclick = () => pollSlow();
+  $("runsRefresh").onclick = () => pollSlow();
+  $("volSlider").addEventListener("input", () => {
+    volDragging = true;
+    $("volVal").textContent = $("volSlider").value + "%";
+  });
+  $("volSlider").addEventListener("change", async () => {
+    volDragging = false;
+    const d = await cmd("/audio/volume",
+      {bus: "master", level: parseInt($("volSlider").value, 10)});
+    if (d) $("volVal").textContent = d.level + "%";
+    pollSlow();
+  });
+  $("muteBtn").onclick = async () => {
+    const muted = $("audMute").textContent !== "muted";
+    await cmd("/audio/mute", {bus: "master", muted: muted});
+    pollSlow();
+  };
+  $("fSens").addEventListener("input", () => {
+    $("sSens").textContent = $("fSens").value;
+  });
+  $("cfgApply").onclick = async () => {
+    const body = {
+      sensitivity: parseInt($("fSens").value, 10),
+      min_speech_ms: parseInt($("fMinSpeech").value, 10),
+      end_silence_ms: parseInt($("fEndSil").value, 10),
+      response_timeout_s: parseInt($("fTimeout").value, 10),
+      suppress_ms: parseInt($("fSuppress").value, 10),
+    };
+    const d = await cmd("/interaction/config", body, $("cfgMsg"));
+    if (d) {
+      const rb = d.readback || {};
+      setMsg($("cfgMsg"),
+        "applied — threshold " +
+          (rb.threshold_dbfs != null ? rb.threshold_dbfs + " dBFS" : "—"),
+        "okm");
+      pollSlow();
+    }
+  };
+  boot();
+});

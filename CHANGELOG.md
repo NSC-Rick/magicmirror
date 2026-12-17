@@ -5,6 +5,49 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Magic Mirror Remote (Sprint 1A, mobile operator console)
+
+A mobile-first operator console hosted by the runtime's existing
+Flask app at `/remote` — operate a deployed mirror from an iPhone on
+the trusted LAN without desktop Studio or internet. No extra server
+process, database, or build step; all assets self-hosted under a
+self-only CSP. The console is a client of the existing `/api/v1`
+contract — no business logic duplicated, no subsystem internals
+touched. See `docs/sprint-1a-remote-report.md` for the architecture,
+API capability mapping, security design, deployment + iPhone
+instructions, commissioning checklist, limitations and rollback.
+
+- `runtime/remote/` blueprint: one-time operator login (the device
+  API token as passphrase, `hmac.compare_digest`, IP rate-limited),
+  signed session cookie + per-session CSRF token, logout, security
+  headers, `remote.enabled` kill switch. `/api/v1` accepts the
+  session as an alternate credential; mutating verbs additionally
+  require `X-Remote-CSRF` plus same-origin `Origin`/`Sec-Fetch-Site`
+  checks, so ambient-cookie cross-origin requests cannot drive
+  commands. The token is never embedded in served HTML/JS.
+- `GET /api/v1/experiences` — deployed-experiences list adapter
+  (id, name, version, character, armed flag) for the launcher.
+- `POST /experiences/start` accepts `source:"remote"` — recorded in
+  the `experience_started` event's `trigger.source` so Run Reports
+  retain launch provenance.
+- `GET /status` now returns `uptime_sec` + `started_at` on the
+  runtime-process boot clock — the human-readable uptime contract
+  both the Remote dashboard and the Studio uptime card read.
+- `/speech/*` endpoints and `/capabilities` now guard the optional
+  speech engine being `None` (honest "unavailable" instead of 500s
+  on `/status` and every speech route when init fails).
+- `studio/templates/dashboard.html` — uptime card renders
+  human-readable runtime-process uptime from the new contract.
+- `tests/test_remote.py` — 30 tests covering the §10 matrix
+  (routes, session+CSRF auth, unauthorized commands, launch/overlap,
+  abort/dormant, volume readback, interaction config + calibration
+  lifecycle, uptime semantics, group reset, unavailable states).
+- Calibration bootstrap (§7) verified and documented: awakening
+  incantation recognition does NOT depend on ambient calibration
+  (ASR path is ungated); the interaction VAD threshold does
+  (`ambient_dbfs or -60` + margin). Failed/cancelled calibration
+  preserves the previous floor.
+
 ### Fixed — Long-Uptime AV Synchronization (permanent correction, R0115–R0117)
 
 **Physically accepted December 16, 2026** — 24 h 47 m soak (R0160):

@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0b12">
+<title>Magic Mirror Remote</title>
+<link rel="stylesheet" href="/remote/static/console.css">
+</head>
+<body>
+
+<!-- ===================== LOGIN ===================== -->
+<section id="loginView" class="view hidden">
+  <div class="login-card">
+    <div class="brand">
+      <div class="brand-mark">✦</div>
+      <h1>Magic Mirror</h1>
+      <div class="brand-sub">Operator Console</div>
+    </div>
+    <label class="field-label" for="loginToken">Operator credential</label>
+    <input id="loginToken" type="password" autocomplete="off"
+           autocapitalize="off" spellcheck="false"
+           placeholder="device API token" enterkeyhint="go">
+    <button id="loginBtn" class="btn primary big">Unlock Console</button>
+    <div id="loginMsg" class="msg"></div>
+    <div class="login-note">Same Wi-Fi network as the Mirror · trusted
+      private network only</div>
+  </div>
+</section>
+
+<!-- ===================== CONSOLE ===================== -->
+<section id="consoleView" class="view hidden">
+
+  <header class="topbar">
+    <div>
+      <div class="top-title">Magic Mirror <span class="gold">Remote</span></div>
+      <div id="hdrIdentity" class="top-sub">—</div>
+    </div>
+    <div class="top-right">
+      <span id="connPill" class="pill warn">connecting</span>
+      <button id="logoutBtn" class="btn ghost sm">Logout</button>
+    </div>
+  </header>
+
+  <!-- Dashboard -->
+  <div class="card">
+    <div class="card-head">
+      <h2>Mirror</h2><span id="dashState" class="state-badge">—</span>
+    </div>
+    <div class="kv-grid">
+      <div class="kv"><span class="k">Uptime</span><span id="dUptime" class="v">—</span></div>
+      <div class="kv"><span class="k">Started</span><span id="dStarted" class="v">—</span></div>
+      <div class="kv"><span class="k">Version</span><span id="dVersion" class="v">—</span></div>
+      <div class="kv"><span class="k">CPU temp</span><span id="dTemp" class="v">—</span></div>
+      <div class="kv"><span class="k">Character</span><span id="dChar" class="v">—</span></div>
+      <div class="kv"><span class="k">Experience</span><span id="dExp" class="v">—</span></div>
+      <div class="kv"><span class="k">Microphone</span><span id="dMic" class="v">—</span></div>
+      <div class="kv"><span class="k">Speech</span><span id="dSpeech" class="v">—</span></div>
+      <div class="kv"><span class="k">Calibration</span><span id="dCalib" class="v">—</span></div>
+      <div class="kv"><span class="k">Network</span><span id="dNet" class="v">—</span></div>
+    </div>
+    <div id="dMaint" class="banner hidden">Maintenance mode — desktop accessible</div>
+  </div>
+
+  <!-- Quick actions -->
+  <div class="card">
+    <h2>Quick Actions</h2>
+    <div class="action-grid">
+      <button class="btn primary big" data-act="launch">Launch<br><span class="btn-sub">experience</span></button>
+      <button class="btn big" data-act="awaken">Rite of<br><span class="btn-sub">Awakening</span></button>
+      <button class="btn big warn2" data-act="abort">Abort<br><span class="btn-sub">experience</span></button>
+      <button class="btn big danger" data-act="dormant">Return to<br><span class="btn-sub">Dormant</span></button>
+      <button class="btn big" data-act="calibrate">Calibrate<br><span class="btn-sub">microphone</span></button>
+      <button class="btn big" data-act="calibcancel" id="calibCancelBtn" disabled>Cancel<br><span class="btn-sub">calibration</span></button>
+    </div>
+    <div id="actMsg" class="msg"></div>
+  </div>
+
+  <!-- Experience launcher -->
+  <div class="card" id="expCard">
+    <div class="card-head"><h2>Experiences</h2>
+      <button class="btn ghost sm" id="expRefresh">Refresh</button></div>
+    <div id="expRunning" class="run-now hidden"></div>
+    <div id="expList" class="exp-list"><div class="dim pad">loading…</div></div>
+    <div id="expResult" class="run-result hidden"></div>
+  </div>
+
+  <!-- Audio -->
+  <div class="card">
+    <div class="card-head"><h2>Audio</h2><span id="audMute" class="pill">—</span></div>
+    <label class="field-label">Master volume <span id="volVal" class="gold">—</span></label>
+    <input type="range" id="volSlider" min="0" max="100" value="60">
+    <div class="row">
+      <button id="muteBtn" class="btn">Mute</button>
+      <div class="dim">effective at player: <span id="volEff">—</span></div>
+    </div>
+  </div>
+
+  <!-- Interaction commissioning -->
+  <div class="card" id="itxCard">
+    <div class="card-head"><h2>Microphone &amp; Interaction</h2>
+      <span id="itxState" class="pill">—</span></div>
+    <div class="kv-grid">
+      <div class="kv"><span class="k">Capture device</span><span id="iDevice" class="v">—</span></div>
+      <div class="kv"><span class="k">Live level</span><span id="iLevel" class="v">—</span></div>
+      <div class="kv"><span class="k">Ambient floor</span><span id="iAmbient" class="v">—</span></div>
+      <div class="kv"><span class="k">Speech threshold</span><span id="iThresh" class="v">—</span></div>
+    </div>
+    <div class="level-wrap"><div id="iLevelBar" class="level-bar"></div>
+      <div id="iThreshMark" class="level-mark"></div></div>
+    <div id="calibBox" class="calib-box hidden"></div>
+
+    <details class="settings">
+      <summary>Detection settings</summary>
+      <label class="field-label">Sensitivity <span id="sSens" class="gold">—</span></label>
+      <input type="range" id="fSens" min="0" max="100">
+      <label class="field-label">Min speech duration <span class="dim">ms</span></label>
+      <input type="number" id="fMinSpeech" min="50" max="10000" step="50">
+      <label class="field-label">End silence <span class="dim">ms</span></label>
+      <input type="number" id="fEndSil" min="100" max="10000" step="100">
+      <label class="field-label">No-response timeout <span class="dim">s</span></label>
+      <input type="number" id="fTimeout" min="1" max="120" step="1">
+      <label class="field-label">Echo suppression <span class="dim">ms</span></label>
+      <input type="number" id="fSuppress" min="0" max="5000" step="50">
+      <button id="cfgApply" class="btn primary">Apply settings</button>
+      <div id="cfgMsg" class="msg"></div>
+    </details>
+  </div>
+
+  <!-- Summoning sequences -->
+  <div class="card" id="seqCard">
+    <div class="card-head"><h2>Summoning Sequences</h2>
+      <button class="btn ghost sm" id="seqRefresh">Refresh</button></div>
+    <div id="seqList"><div class="dim pad">loading…</div></div>
+  </div>
+
+  <!-- Recent runs -->
+  <div class="card" id="runsCard">
+    <div class="card-head"><h2>Recent Runs</h2>
+      <button class="btn ghost sm" id="runsRefresh">Refresh</button></div>
+    <div id="runsList"><div class="dim pad">loading…</div></div>
+    <pre id="reportView" class="report-view hidden"></pre>
+  </div>
+
+  <div class="foot">Magic Mirror Remote · operator console · local network only</div>
+</section>
+
+<script src="/remote/static/console.js"></script>
+</body>
+</html>

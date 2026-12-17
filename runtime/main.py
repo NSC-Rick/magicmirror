@@ -44,6 +44,7 @@ class RuntimeContext:
     def __init__(self, config):
         self.config = config
         self._boot_mono = time.monotonic()
+        self._boot_wall = time.time()
         self.events = EventManager(config.log_file)
         # Operational resilience (v0.9): lifecycle journal first — it
         # records this boot against the previous run's termination, then
@@ -1061,7 +1062,25 @@ def create_app(config=None):
     app.config["MAX_CONTENT_LENGTH"] = \
         int(config.max_upload_mb) * 1024 * 1024
     app.register_blueprint(create_api(ctx))
+    # Magic Mirror Remote (Sprint 1A) — mobile operator console at
+    # /remote. Session secret derives from api_token: sessions survive
+    # runtime restarts and invalidate when the credential rotates.
+    # Cookie auth on /api/v1 requires the per-session CSRF header for
+    # mutating verbs (see remote.remote_session_ok).
+    import hashlib
+    from datetime import timedelta
+    from .remote import create_remote
+    app.secret_key = hashlib.sha256(
+        ("mm-remote-session|" + config.api_token).encode()).hexdigest()
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(
+        hours=int(dict(getattr(config, "remote", {}) or {})
+                  .get("session_hours", 12)))
+    app.register_blueprint(create_remote(ctx))
     ctx.readiness.record("http_api")
+    ctx.readiness.record("remote_console", critical=False,
+                         detail="operator console at /remote")
     app.ctx = ctx
     return app
 

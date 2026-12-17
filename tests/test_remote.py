@@ -1,0 +1,411 @@
+"""Magic Mirror Remote (Sprint 1A) — mobile operator console.
+
+Covers the sprint §10 matrix: console routes, session+CSRF auth,
+unauthorized commands, API contracts used by the console, launch /
+overlap / abort / dormant, audio effective readback, interaction
+config + calibration lifecycle, uptime semantics, summoning reset and
+unavailable-state honesty.
+"""
+
+import time
+
+import pytest
+
+AUTH = {"Authorization": "Bearer test-token"}
+API = "/api/v1"
+
+
+def _login(client, token="test-token"):
+    return client.post("/remote/login", json={"token": token})
+
+
+def _login_csrf(client):
+    r = _login(client)
+    assert r.status_code == 200
+    assert r.get_json()["ok"] is True
+    return r.get_json()["data"]["csrf"]
+
+
+def _session_headers(client):
+    """Login and return headers that pass remote_session_ok for
+    mutating verbs (per-session CSRF)."""
+    csrf = _login_csrf(client)
+    return {"X-Remote-CSRF": csrf}
+
+
+def _directed_def():
+    """Minimal definition whose only cue waits on an event that never
+    arrives — the experience stays active until aborted."""
+    return {
+        "experience": {"id": "exp1", "name": "Test Experience",
+                       "version": 1, "entry_scene": "s1",
+                       "activation": {"auto": False},
+                       "capabilities_required": []},
+        "scenes": [{"id": "s1", "stage": "engagement",
+                    "completion": "all_cues_done",
+                    "cues": [{"id": "c1",
+                              "type": "control.wait_event",
+                              "params": {"event": "never_fires"}}],
+                    "transitions": []}],
+    }
+
+
+def _deploy(client, headers=AUTH):
+    r = client.post(f"{API}/experiences/definition",
+                    json={"definition": _directed_def()},
+                    headers=headers)
+    assert r.status_code == 200, r.get_json()
+    return r
+
+
+# -- console routes -----------------------------------------------------------
+
+
+def test_remote_index_and_assets(runtime_client):
+    for path in ("/remote", "/remote/", "/remote/static/index.html"):
+        r = runtime_client.get(path)
+        assert r.status_code == 200, path
+        assert b"Magic Mirror" in r.data
+    for asset in ("console.js", "console.css"):
+        r = runtime_client.get(f"/remote/static/{asset}")
+        assert r.status_code == 200, asset
+    assert runtime_client.get(
+        "/remote/static/nope.txt").status_code == 404
+
+
+def test_remote_security_headers(runtime_client):
+    r = runtime_client.get("/remote/")
+    assert r.headers.get("X-Frame-Options") == "DENY"
+    assert r.headers.get("X-Content-Type-Options") == "nosniff"
+    csp = r.headers.get("Content-Security-Policy", "")
+    assert "default-src 'self'" in csp
+    assert "connect-src 'self'" in csp
+
+
+def test_token_never_in_served_assets(runtime_client):
+    """§4 — the API token must not appear in anything we serve."""
+    for path in ("/remote/", "/remote/static/console.js",
+                 "/remote/static/console.css",
+                 "/remote/static/index.html"):
+        r = runtime_client.get(path)
+        assert b"test-token" not in r.data, path
+
+
+def test_remote_session_probe_unauthenticated(runtime_client):
+    r = runtime_client.get("/remote/session")
+    assert r.status_code == 200
+    assert r.get_json()["data"]["authenticated"] is False
+
+
+# -- auth: login / session / CSRF ---------------------------------------------
+
+
+def test_login_bad_token_rejected(runtime_client):
+    r = _login(runtime_client, token="wrong")
+    assert r.status_code == 401
+    assert r.get_json()["ok"] is False
+
+
+def test_login_ok_issues_session_and_csrf(runtime_client):
+    csrf = _login_csrf(runtime_client)
+    assert csrf and len(csrf) >= 20
+    r = runtime_client.get("/remote/session")
+    d = r.get_json()["data"]
+    assert d["authenticated"] is True
+    assert d["csrf"] == csrf
+    assert d["device_id"] == "test-mirror"
+
+
+def test_logout_clears_session(runtime_client):
+    csrf = _login_csrf(runtime_client)
+    r = runtime_client.post("/remote/logout",
+                            headers={"X-Remote-CSRF": csrf})
+    assert r.status_code == 200
+    r = runtime_client.get("/remote/session")
+    assert r.get_json()["data"]["authenticated"] is False
+    # session no longer authorizes the API
+    r = runtime_client.get(f"{API}/status")
+    assert r.status_code == 401
+
+
+def test_api_requires_auth(runtime_client):
+    for method, path in (
+            ("get", "/status"), ("get", "/diagnostics"),
+            ("post", "/playback/stop"),
+            ("post", "/interaction/calibrate"),
+            ("post", "/speech/groups/reset"),
+            ("post", "/experiences/start")):
+        r = getattr(runtime_client, method)(f"{API}{path}", json={})
+        assert r.status_code == 401, (method, path)
+
+
+def test_session_read_requests_authorized(runtime_client):
+    _login_csrf(runtime_client)
+    for path in ("/status", "/diagnostics", "/health",
+                 "/interaction/status", "/interaction/config"):
+        r = runtime_client.get(f"{API}{path}")
+        assert r.status_code == 200, path
+
+
+def test_session_mutating_requires_csrf(runtime_client):
+    """Ambient session cookie alone must not drive commands."""
+    _login_csrf(runtime_client)
+    r = runtime_client.post(f"{API}/playback/stop", json={})
+    assert r.status_code == 401
+    r = runtime_client.post(f"{API}/playback/stop", json={},
+                            headers={"X-Remote-CSRF": "bogus"})
+    assert r.status_code == 401
+
+
+def test_session_mutating_with_csrf_authorized(runtime_client):
+    h = _session_headers(runtime_client)
+    r = runtime_client.post(f"{API}/playback/stop", json={},
+                            headers=h)
+    assert r.status_code == 200
+    assert r.get_json()["data"]["stopped"] is True
+
+
+def test_session_csrf_cross_origin_rejected(runtime_client):
+    """A forged cross-site request carrying the cookie + a valid CSRF
+    header but a foreign Origin must still fail."""
+    h = _session_headers(runtime_client)
+    r = runtime_client.post(
+        f"{API}/playback/stop", json={},
+        headers={**h, "Origin": "http://evil.example"})
+    assert r.status_code == 401
+
+
+def test_bearer_token_still_works(runtime_client):
+    """Existing token auth is unchanged — Studio does not break."""
+    r = runtime_client.get(f"{API}/status", headers=AUTH)
+    assert r.status_code == 200
+    r = runtime_client.post(f"{API}/playback/stop", json={},
+                            headers=AUTH)
+    assert r.status_code == 200
+
+
+# -- experiences list + launch -------------------------------------------------
+
+
+def test_experiences_list_empty(runtime_client):
+    r = runtime_client.get(f"{API}/experiences", headers=AUTH)
+    assert r.status_code == 200
+    assert r.get_json()["data"]["experiences"] == []
+
+
+def test_experiences_list_after_deploy(runtime_client):
+    _deploy(runtime_client)
+    r = runtime_client.get(f"{API}/experiences", headers=AUTH)
+    exps = r.get_json()["data"]["experiences"]
+    assert len(exps) == 1
+    e = exps[0]
+    assert e["id"] == "exp1"
+    assert e["name"] == "Test Experience"
+    assert e["director_armed"] is True
+
+
+def test_launch_and_overlap_rejected(runtime_client):
+    _deploy(runtime_client)
+    r = runtime_client.post(f"{API}/experiences/start",
+                            json={"experience_id": "exp1",
+                                  "source": "remote"},
+                            headers=AUTH)
+    assert r.status_code == 202, r.get_json()
+    assert r.get_json()["data"]["exp_id"] == "exp1"
+    # overlapping launch must be refused, not queued
+    r = runtime_client.post(f"{API}/experiences/start",
+                            json={"experience_id": "exp1"},
+                            headers=AUTH)
+    assert r.status_code == 409
+    assert r.get_json()["error"]["code"] == "busy"
+    # cleanup
+    runtime_client.post(f"{API}/experiences/abort", json={},
+                        headers=AUTH)
+
+
+def test_launch_via_session_and_provenance(runtime_client):
+    """Remote launch carries trigger.source=remote into the event
+    record so reports can distinguish console launches."""
+    h = _session_headers(runtime_client)
+    _deploy(runtime_client, headers=h)
+    r = runtime_client.post(f"{API}/experiences/start",
+                            json={"experience_id": "exp1",
+                                  "source": "remote"},
+                            headers=h)
+    assert r.status_code == 202
+    # provenance recorded on the started event
+    r = runtime_client.get(f"{API}/events?limit=50", headers=h)
+    evts = r.get_json()["data"]["events"]
+    started = [e for e in evts
+               if e["event_type"] == "experience_started"]
+    assert started, "experience_started event missing"
+    trig = (started[-1].get("data") or {}).get("trigger") or {}
+    assert trig.get("source") == "remote"
+    runtime_client.post(f"{API}/experiences/abort", json={}, headers=h)
+
+
+def test_abort_and_dormant(runtime_client):
+    _deploy(runtime_client)
+    runtime_client.post(f"{API}/experiences/start",
+                        json={"experience_id": "exp1"}, headers=AUTH)
+    r = runtime_client.get(f"{API}/experiences/director",
+                           headers=AUTH)
+    assert r.get_json()["data"]["director"]["state"] == "running"
+    r = runtime_client.post(f"{API}/experiences/abort", json={},
+                            headers=AUTH)
+    assert r.status_code == 200
+    r = runtime_client.get(f"{API}/experiences/director",
+                           headers=AUTH)
+    assert r.get_json()["data"]["director"]["state"] == "idle"
+    # dormant is reachable during/after operation
+    r = runtime_client.post(f"{API}/playback/black", json={},
+                            headers=AUTH)
+    assert r.status_code == 200
+    assert r.get_json()["data"]["state"] == "DORMANT"
+
+
+def test_launch_unknown_experience(runtime_client):
+    r = runtime_client.post(f"{API}/experiences/start",
+                            json={"experience_id": "ghost"},
+                            headers=AUTH)
+    assert r.status_code in (400, 404)
+
+
+# -- audio readback ------------------------------------------------------------
+
+
+def test_volume_apply_and_effective_readback(runtime_client):
+    r = runtime_client.post(f"{API}/playback/volume",
+                            json={"volume": 42}, headers=AUTH)
+    assert r.status_code == 200
+    st = runtime_client.get(f"{API}/status", headers=AUTH).get_json()[
+        "data"]
+    assert st["volume"] == 42                    # media bus level
+    assert "volume_effective" in st              # player-level readback
+    au = runtime_client.get(f"{API}/audio/status",
+                            headers=AUTH).get_json()["data"]
+    assert "master" in au["audio"]            # master bus readback
+    assert "player_pct" in (au["audio"].get("media_link") or {})
+
+
+def test_volume_out_of_range_rejected(runtime_client):
+    r = runtime_client.post(f"{API}/playback/volume",
+                            json={"volume": 140}, headers=AUTH)
+    assert r.status_code == 400
+
+
+# -- interaction config + calibration ------------------------------------------
+
+
+def test_interaction_config_apply_and_readback(runtime_client):
+    r = runtime_client.post(f"{API}/interaction/config",
+                            json={"sensitivity": 45,
+                                  "min_speech_ms": 400,
+                                  "end_silence_ms": 1200,
+                                  "response_timeout_s": 12},
+                            headers=AUTH)
+    assert r.status_code == 200, r.get_json()
+    d = r.get_json()["data"]
+    assert d.get("applied"), "applied settings missing from response"
+    cfg = runtime_client.get(f"{API}/interaction/config",
+                             headers=AUTH).get_json()["data"]["config"]
+    assert cfg["sensitivity"] == 45
+    assert cfg["min_speech_ms"] == 400
+    assert cfg["end_silence_ms"] == 1200
+    assert cfg["response_timeout_s"] == 12
+
+
+def test_interaction_config_invalid_rejected(runtime_client):
+    r = runtime_client.post(f"{API}/interaction/config",
+                            json={"sensitivity": 999}, headers=AUTH)
+    assert r.status_code == 400
+
+
+def test_interaction_status_shape(runtime_client):
+    r = runtime_client.get(f"{API}/interaction/status", headers=AUTH)
+    assert r.status_code == 200
+    st = r.get_json()["data"]["interaction"]
+    for key in ("calibrating", "state"):
+        assert key in st, key
+
+
+def test_calibration_lifecycle_and_cancel(runtime_client):
+    # reject while a session could be active is engine-guarded; start
+    # a long window so cancel deterministically lands mid-calibration
+    r = runtime_client.post(f"{API}/interaction/calibrate",
+                            json={"seconds": 30, "timeout_s": 60},
+                            headers=AUTH)
+    assert r.status_code == 202, r.get_json()
+    assert r.get_json()["data"]["calibrating"] is True
+    # overlap refused
+    r = runtime_client.post(f"{API}/interaction/calibrate",
+                            json={"seconds": 30}, headers=AUTH)
+    assert r.status_code == 409
+    # status reflects calibrating state
+    st = runtime_client.get(f"{API}/interaction/status",
+                            headers=AUTH).get_json()["data"]
+    assert st["interaction"]["calibrating"] is True
+    # cancel accepted; ambient floor preserved
+    r = runtime_client.post(f"{API}/interaction/calibrate/cancel",
+                            json={}, headers=AUTH)
+    assert r.status_code == 200
+    assert r.get_json()["data"]["cancelled"] is True
+    st = runtime_client.get(f"{API}/interaction/status",
+                            headers=AUTH).get_json()["data"]
+    assert st["interaction"]["calibrating"] is False
+
+
+# -- uptime semantics ------------------------------------------------------------
+
+
+def test_status_uptime_is_runtime_process(runtime_client):
+    r = runtime_client.get(f"{API}/status", headers=AUTH)
+    d = r.get_json()["data"]
+    assert d["uptime_sec"] >= 0
+    assert abs(d["started_at"] - time.time()) < 600
+    # /health agrees on the same process clock
+    h = runtime_client.get(f"{API}/health", headers=AUTH).get_json()[
+        "data"]
+    assert h["uptime_sec"] >= d["uptime_sec"] - 1
+
+
+# -- summoning sequence ---------------------------------------------------------
+
+
+def test_speech_groups_status_and_reset(runtime_client):
+    r = runtime_client.get(f"{API}/speech/groups", headers=AUTH)
+    assert r.status_code == 200
+    assert "groups" in r.get_json()["data"]
+    r = runtime_client.post(f"{API}/speech/groups/reset", json={},
+                            headers=AUTH)
+    assert r.status_code == 200
+    assert r.get_json()["data"]["reset"] is True
+
+
+def test_speech_groups_reset_via_session(runtime_client):
+    h = _session_headers(runtime_client)
+    r = runtime_client.post(f"{API}/speech/groups/reset",
+                            json={}, headers=h)
+    assert r.status_code == 200
+
+
+# -- honest disconnected / unavailable states ------------------------------------
+
+
+def test_status_reports_optional_components(runtime_client):
+    """/status must not 500 when optional engines are absent; the
+    console renders 'unavailable' from None fields."""
+    r = runtime_client.get(f"{API}/status", headers=AUTH)
+    assert r.status_code == 200
+    d = r.get_json()["data"]
+    assert "speech" in d            # None or health dict — never 500
+    assert "interaction" in d       # health dict or honest fields
+    ih = d["interaction"]
+    for key in ("simulated", "capturing", "connected"):
+        assert key in ih, key
+
+
+def test_reports_listing_contract(runtime_client):
+    r = runtime_client.get(f"{API}/reports", headers=AUTH)
+    assert r.status_code == 200
+    assert "reports" in r.get_json()["data"]

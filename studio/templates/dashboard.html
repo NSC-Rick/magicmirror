@@ -34,7 +34,7 @@
     <div class="stat-label" id="rreachable">checking…</div></div>
   <div class="card"><h3>Uptime</h3>
     <div id="ruptime" class="stat">—</div>
-    <div class="stat-label">runtime seconds</div></div>
+    <div class="stat-label">runtime uptime</div></div>
   <div class="card"><h3>CPU Temp</h3>
     <div id="rtemp" class="stat">—</div>
     <div class="stat-label">when available</div></div>
@@ -150,6 +150,16 @@ let SEL_MODE = 'auto';
 let OPEN_CAT = null;
 const PORTRAITS = {{ portraits | tojson }};
 
+function fmtUptime(sec) {
+  sec = Math.max(0, Math.round(sec));
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600),
+        m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  if (d) return d + 'd ' + h + 'h ' + m + 'm';
+  if (h) return h + 'h ' + m + 'm ' + s + 's';
+  if (m) return m + 'm ' + s + 's';
+  return s + 's';
+}
+
 function setDevice(id) { DEVICE_ID = id; poll(); ccLoad(); }
 
 function setSelMode(mode) {
@@ -182,8 +192,11 @@ async function poll() {
     document.getElementById('rstate').innerHTML = stateBadge(s.state || '—', s.simulated);
     document.getElementById('rreachable').textContent =
       d.reachable ? (s.simulated ? 'simulated runtime' : 'live hardware') : 'unreachable';
+    // runtime-process uptime — /status now carries uptime_sec via the
+    // same read-only contract; diagnostics is the fallback source
+    const up = s.uptime_sec ?? g.uptime_sec;
     document.getElementById('ruptime').textContent =
-      s.uptime_sec !== undefined ? Math.round(s.uptime_sec) : '—';
+      up != null ? fmtUptime(up) : '—';
     document.getElementById('rtemp').textContent =
       g.cpu_temp_c != null ? g.cpu_temp_c + '°C' : '—';
     document.getElementById('dstate').textContent = s.state || '—';

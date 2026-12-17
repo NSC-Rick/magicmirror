@@ -28,8 +28,14 @@ def create_api(runtime):
         token = request.headers.get("Authorization", "")
         expected = f"Bearer {runtime.config.api_token}"
         if token != expected:
-            return jsonify(err(C.ERR_UNAUTHORIZED, "invalid or missing token",
-                               _correlation())), 401
+            # Magic Mirror Remote session cookie — the operator logged
+            # in at /remote/login; mutating calls additionally carry
+            # the per-session CSRF header (see remote_session_ok).
+            from .remote import remote_session_ok
+            if not remote_session_ok():
+                return jsonify(err(C.ERR_UNAUTHORIZED,
+                                   "invalid or missing token",
+                                   _correlation())), 401
         if request.method in ("POST", "PUT", "DELETE"):
             runtime._last_command = {
                 "method": request.method, "path": request.path,
@@ -73,6 +79,12 @@ def create_api(runtime):
     def status():
         snap = runtime.sm.snapshot()
         return respond({**snap,
+                        # runtime-process uptime on the monotonic boot
+                        # clock — the same contract Studio's dashboard
+                        # uptime card reads (s.uptime_sec)
+                        "uptime_sec": round(
+                            time.monotonic() - runtime._boot_mono, 1),
+                        "started_at": getattr(runtime, "_boot_wall", None),
                         "active_character_id": runtime.active_character,
                         "current_asset": runtime.media.current,
                         # slider semantics: the character_media bus level
@@ -90,7 +102,10 @@ def create_api(runtime):
                                   "simulated": runtime.audio.simulated,
                                   "instances": len(runtime.audio._instances)},
                         "interaction": runtime.interaction.health(),
-                        "speech": runtime.speech.health(),
+                        # optional component — None means the engine
+                        # failed init; surface it, don't 500 the poll
+                        "speech": (runtime.speech.health()
+                                   if runtime.speech else None),
                         "simulated": False})
 
     @bp.route("/diagnostics")
@@ -148,9 +163,12 @@ def create_api(runtime):
             },
             "speech": {
                 "version": C.SPEECH_CONTRACT_VERSION,
-                "enabled": runtime.speech.health()["enabled"],
-                "provider": runtime.speech.provider.name,
-                "simulated": runtime.speech.provider.simulated,
+                "enabled": runtime.speech.health()["enabled"]
+                           if runtime.speech else False,
+                "provider": (runtime.speech.provider.name
+                             if runtime.speech else None),
+                "simulated": (runtime.speech.provider.simulated
+                              if runtime.speech else None),
                 "modes": C.SPEECH_MODES,
                 "match_strategies": C.SPEECH_MATCH_STRATEGIES,
                 "events": C.SPEECH_EVENTS,
@@ -399,6 +417,34 @@ def create_api(runtime):
                            correlation_id=_correlation())
         return respond({"deployed": exp["id"]})
 
+    @bp.route("/experiences", methods=["GET"])
+    def exp_list():
+        """Published experience catalog — id/name/character/kind plus
+        launch-readiness metadata. Read-only adapter (Sprint 1A): Studio
+        kept its own catalog so a device-side listing never existed;
+        the remote console (and any local operator) needs it."""
+        armed = set(getattr(runtime.director, "_defs", None) or {})
+        out = []
+        for eid, exp in (runtime.experiences or {}).items():
+            if not isinstance(exp, dict):
+                continue
+            info = exp.get("experience") \
+                if isinstance(exp.get("experience"), dict) else exp
+            out.append({
+                "id": eid,
+                "name": info.get("name") or eid,
+                "character_id": info.get("character_id"),
+                "version": info.get("version"),
+                "kind": info.get("kind") or
+                        ("directed" if exp.get("scenes") else "sequence"),
+                "auto": bool((info.get("activation") or {}).get("auto")),
+                "tags": info.get("tags") or [],
+                "scenes": len(exp.get("scenes") or []),
+                "director_armed": eid in armed,
+            })
+        out.sort(key=lambda e: (e["name"] or "").lower())
+        return respond({"experiences": out})
+
     @bp.route("/experiences/execute", methods=["POST"])
     def exp_execute():
         p = request.get_json(force=True, silent=True) or {}
@@ -457,7 +503,10 @@ def create_api(runtime):
                 p.get("experience_id"), scene_id=p.get("scene_id"),
                 auto=bool(p.get("auto")),
                 trigger={"kind": "auto" if p.get("auto") else "api",
-                         "source": "experiences/start"})
+                         # trigger provenance — "remote" marks
+                         # remote-console launches in Run Reports
+                         "source": ("remote" if p.get("source") == "remote"
+                                    else "experiences/start")})
         except DirectorError as e:
             return fail(e.code, str(e),
                         409 if e.code == "busy" else 400)
@@ -744,12 +793,26 @@ def create_api(runtime):
 
     # -- Speech Recognition Engine (v0.8) ------------------------------------
 
+    def _speech():
+        """Optional component — failed init degrades readiness but
+        must not turn every speech endpoint into an unhandled 500."""
+        if runtime.speech is None:
+            return fail(C.ERR_UNSUPPORTED,
+                        "speech engine unavailable", 503)
+        return None
+
     @bp.route("/speech/status", methods=["GET"])
     def speech_status():
+        e = _speech()
+        if e:
+            return e
         return respond({"speech": runtime.speech.status()})
 
     @bp.route("/speech/config", methods=["GET", "POST"])
     def speech_config():
+        e = _speech()
+        if e:
+            return e
         if request.method == "GET":
             return respond({"config": dict(runtime.speech._cfg)})
         p = request.get_json(force=True, silent=True) or {}
@@ -763,6 +826,9 @@ def create_api(runtime):
 
     @bp.route("/speech/models", methods=["GET"])
     def speech_models():
+        e = _speech()
+        if e:
+            return e
         from .speech import discover_models
         cfg = runtime.speech._cfg
         from .speech.providers import default_models_dir
@@ -777,6 +843,9 @@ def create_api(runtime):
 
     @bp.route("/speech/mode", methods=["POST"])
     def speech_mode():
+        e = _speech()
+        if e:
+            return e
         p = request.get_json(force=True, silent=True) or {}
         res = runtime.speech.set_mode(p.get("mode"))
         if res.get("error"):
@@ -788,6 +857,9 @@ def create_api(runtime):
 
     @bp.route("/speech/rules", methods=["GET", "PUT", "POST"])
     def speech_rules():
+        e = _speech()
+        if e:
+            return e
         if request.method == "GET":
             return respond({"rules": runtime.speech.rules()})
         p = request.get_json(force=True, silent=True) or {}
@@ -803,6 +875,9 @@ def create_api(runtime):
 
     @bp.route("/speech/rules/<rule_id>", methods=["DELETE"])
     def speech_rule_delete(rule_id):
+        e = _speech()
+        if e:
+            return e
         res = runtime.speech.delete_rule(rule_id)
         if not res.get("deleted"):
             return fail(C.ERR_NOT_FOUND, f"rule '{rule_id}' not found",
@@ -813,6 +888,9 @@ def create_api(runtime):
     def speech_test():
         """Dry-run activation rules against supplied text — diagnostics
         only, never launches an experience."""
+        e = _speech()
+        if e:
+            return e
         p = request.get_json(force=True, silent=True) or {}
         text = p.get("text")
         if not text:
@@ -822,6 +900,9 @@ def create_api(runtime):
     @bp.route("/speech/control", methods=["POST"])
     def speech_control():
         """clear_transcript | clear_journal | reset (recognizer buffer)."""
+        e = _speech()
+        if e:
+            return e
         p = request.get_json(force=True, silent=True) or {}
         action = p.get("action")
         if action == "clear_transcript":
@@ -837,6 +918,9 @@ def create_api(runtime):
     @bp.route("/speech/simulate", methods=["POST"])
     def speech_simulate():
         """Scripted transcript injection — simulated provider only."""
+        e = _speech()
+        if e:
+            return e
         p = request.get_json(force=True, silent=True) or {}
         prov = runtime.speech.provider
         if not getattr(prov, "simulated", False):
@@ -865,6 +949,9 @@ def create_api(runtime):
 
     @bp.route("/speech/journal", methods=["GET"])
     def speech_journal():
+        e = _speech()
+        if e:
+            return e
         limit = min(int(request.args.get("limit", 100)), 500)
         return respond({"events": runtime.speech.journal(limit)})
 
@@ -872,12 +959,18 @@ def create_api(runtime):
     def speech_groups():
         """Encounter-sequence state — history, cooldowns, pending
         selections per group (P1b observability)."""
+        e = _speech()
+        if e:
+            return e
         return respond({"groups": runtime.speech.group_status()})
 
     @bp.route("/speech/groups/reset", methods=["POST"])
     def speech_groups_reset():
         """Operator reset of encounter history — one group or all.
         Persists; restart preserves the reset."""
+        e = _speech()
+        if e:
+            return e
         p = request.get_json(force=True, silent=True) or {}
         res = runtime.speech.reset_group_history(p.get("group_id"))
         runtime.events.log("speech_groups_reset",
