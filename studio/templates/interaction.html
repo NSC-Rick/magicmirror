@@ -140,7 +140,7 @@
   <div class="card">
     <h3>Voice activation rules</h3>
     <div id="ruleList"></div>
-    <h4 class="mt">Add / update rule</h4>
+    <h4 class="mt" id="ruleFormTitle">Add Voice Activation Rule</h4>
     <div class="form-row">
       <div><label>Name</label>
         <input id="rule_name" placeholder="Santa Summoning"></div>
@@ -187,7 +187,12 @@
       <div><label><input type="checkbox" id="rule_enabled" checked>
         Enabled</label></div>
     </div>
-    <button class="btn ok" onclick="saveRule()">Save rule</button>
+    <div class="btn-row">
+      <button class="btn ok" id="ruleSaveBtn"
+              onclick="saveRule()">Save rule</button>
+      <button class="btn" id="ruleCancelBtn" style="display:none"
+              onclick="cancelRuleEdit()">Cancel</button>
+    </div>
     <div id="ruleErr" class="err"></div>
   </div>
 
@@ -512,6 +517,8 @@ function renderRules() {
         <span>
           <span class="badge ${r.enabled ? 'ok' : ''}">${r.enabled ? 'on' : 'off'}</span>
           <button class="btn" style="padding:1px 8px"
+            onclick="editRule('${r.id}')">Edit</button>
+          <button class="btn" style="padding:1px 8px"
             onclick="toggleRule('${r.id}', ${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
           <button class="btn danger" style="padding:1px 8px"
             onclick="delRule('${r.id}')">✕</button>
@@ -578,6 +585,57 @@ function slug(s) {
     .replace(/^-+|-+$/g, '') || 'rule';
 }
 
+let editingRuleId = null;   // rule id being edited (null = add mode)
+
+function editRule(id) {
+  /* Populate the form from the deployed rule; the id is locked so an
+     update can never mint a duplicate — the runtime upserts by id. */
+  const r = ((SP && SP.rules) || []).find(x => x.id === id);
+  if (!r) return;
+  editingRuleId = id;
+  $('rule_name').value = r.name || '';
+  $('rule_id').value = r.id;
+  $('rule_id').readOnly = true;
+  $('rule_phrase').value = r.phrase || '';
+  $('rule_phrases').value = (r.phrases || []).join(', ');
+  $('rule_match').value = r.match || 'exact';
+  $('rule_fuzzy').value =
+    r.fuzzy_threshold != null ? r.fuzzy_threshold : 0.8;
+  $('rule_conf').value = r.confidence_min != null ? r.confidence_min : '';
+  $('rule_cooldown').value = r.cooldown_s != null ? r.cooldown_s : 0;
+  const rs = r.required_state;
+  $('rule_state').value =
+    Array.isArray(rs) ? (rs[0] || '') : (rs || '');
+  const sel = $('rule_exp');
+  const inList = Array.from(sel.options)
+    .some(o => o.value === r.experience_id);
+  sel.value = inList ? r.experience_id : '';
+  $('rule_exp_free').value = inList ? '' : (r.experience_id || '');
+  $('rule_enabled').checked = r.enabled !== false;
+  $('ruleFormTitle').textContent = 'Edit Voice Activation Rule';
+  $('ruleSaveBtn').textContent = 'Update Rule';
+  $('ruleCancelBtn').style.display = '';
+  $('ruleErr').textContent = '';
+  $('rule_name').focus();
+}
+
+function cancelRuleEdit() {
+  editingRuleId = null;
+  ['rule_name', 'rule_id', 'rule_phrase', 'rule_phrases',
+   'rule_conf', 'rule_exp_free'].forEach(i => $(i).value = '');
+  $('rule_id').readOnly = false;
+  $('rule_match').selectedIndex = 0;
+  $('rule_fuzzy').value = 0.8;
+  $('rule_cooldown').value = 20;
+  $('rule_state').value = '';
+  $('rule_exp').value = '';
+  $('rule_enabled').checked = true;
+  $('ruleFormTitle').textContent = 'Add Voice Activation Rule';
+  $('ruleSaveBtn').textContent = 'Save rule';
+  $('ruleCancelBtn').style.display = 'none';
+  $('ruleErr').textContent = '';
+}
+
 async function saveRule() {
   $('ruleErr').textContent = '';
   const name = $('rule_name').value.trim();
@@ -599,7 +657,9 @@ async function saveRule() {
   try {
     await post('/interaction/api/speech/rules',
       {device_id: devSel.value, rule});
-    toast('rule saved'); refreshSpeech();
+    toast(editingRuleId ? 'rule updated' : 'rule saved');
+    cancelRuleEdit();
+    refreshSpeech();
   } catch (e) {
     $('ruleErr').textContent = e.message;
     toast(e.message, 'err');
