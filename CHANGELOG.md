@@ -48,6 +48,39 @@ instructions, commissioning checklist, limitations and rollback.
   (`ambient_dbfs or -60` + margin). Failed/cancelled calibration
   preserves the previous floor.
 
+### Fixed — Remote Console commissioning defects (physical, iPhone Safari)
+
+Found on Pi 5 + iPhone Safari commissioning despite a green suite —
+the suite never bound console.js to real routes.
+
+- `pollSlow()` called `renderSpeech()` which was never defined —
+  the `ReferenceError` killed every render after it (audio, exp
+  list, sequences, runs, network) while earlier renders and the
+  connection pill kept working. `renderSpeech` now exists and every
+  render call is fault-isolated via `tryRender`.
+- Launcher hard-coded `/experiences/start` (director path); classic
+  sequence-kind experiences deploy+run via `/experiences/deploy` +
+  `/experiences/execute`. Launch now dispatches on the list's `kind`.
+- `api()` could reject (network error/hang) — one bad request killed
+  the whole `Promise.all` poll. `api()` now never rejects and has an
+  8 s `AbortController` timeout; `boot()` no longer leaves a blank
+  page when the session probe fails.
+- Loading placeholders had no error path — panels now render
+  explicit "unavailable (HTTP n / no response)" states instead of
+  `loading…` forever.
+- Commands reported "accepted" on any 2xx without confirming effect —
+  abort/dormant/awaken/calibrate-cancel now poll the runtime until
+  the resulting state lands ("applied — mirror dormant") or report
+  "awaiting state confirmation" honestly.
+- Sequence-engine runs now display in the running banner and gate
+  the launch buttons (previously director-only); completed launches
+  surface the final Run Report outcome in the launcher card.
+- Dashboard Version field is now bound (`/system/lifecycle`).
+- New contract tests: every literal `api()/cmd()` path resolves on
+  the real Flask url_map, every `renderX()` call has a definition,
+  every `$("id")` exists in index.html, the full poll set returns
+  ok envelopes, and sequence-kind launch/stop works end to end.
+
 ### Fixed — Long-Uptime AV Synchronization (permanent correction, R0115–R0117)
 
 **Physically accepted December 16, 2026** — 24 h 47 m soak (R0160):

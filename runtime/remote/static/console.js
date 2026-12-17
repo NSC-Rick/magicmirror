@@ -19,6 +19,9 @@ let volDragging = false;
 /* ---------------- API ---------------- */
 
 async function api(path, opts) {
+  /* NEVER rejects — a timed-out/failed request returns {status: 0}
+     so one bad endpoint degrades to "unavailable" instead of
+     rejecting the whole Promise.all and killing every panel. */
   opts = opts || {};
   const headers = {"Accept": "application/json"};
   if (opts.method && opts.method !== "GET") {
@@ -28,16 +31,26 @@ async function api(path, opts) {
     headers["X-Command-ID"] = (crypto.randomUUID
       ? crypto.randomUUID() : String(Date.now()) + Math.random());
   }
-  const r = await fetch("/api/v1" + path, {
-    method: opts.method || "GET",
-    headers: headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    credentials: "same-origin",
-  });
-  if (r.status === 401) { showLogin("session expired — sign in again"); }
-  let body = null;
-  try { body = await r.json(); } catch (e) { /* non-json */ }
-  return {status: r.status, body: body};
+  const ctl = (typeof AbortController !== "undefined")
+    ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => ctl.abort(), 8000) : null;
+  try {
+    const r = await fetch("/api/v1" + path, {
+      method: opts.method || "GET",
+      headers: headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      credentials: "same-origin",
+      signal: ctl ? ctl.signal : undefined,
+    });
+    if (r.status === 401) { showLogin("session expired — sign in again"); }
+    let body = null;
+    try { body = await r.json(); } catch (e) { /* non-json */ }
+    return {status: r.status, body: body};
+  } catch (e) {
+    return {status: 0, body: null};
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function cmd(path, body, msgEl) {
@@ -131,8 +144,11 @@ async function doLogout() {
 }
 
 async function boot() {
-  const r = await fetch("/remote/session", {credentials: "same-origin"});
-  const b = await r.json().catch(() => null);
+  let b = null;
+  try {
+    const r = await fetch("/remote/session", {credentials: "same-origin"});
+    b = await r.json().catch(() => null);
+  } catch (e) { /* runtime unreachable */ }
   if (b && b.ok && b.data.authenticated) {
     CSRF = b.data.csrf;
     $("hdrIdentity").textContent =
@@ -140,6 +156,9 @@ async function boot() {
     showConsole();
   } else {
     $("loginView").classList.remove("hidden");
+    if (b === null)
+      setMsg($("loginMsg"), "cannot reach runtime — check connection",
+             "err");
   }
 }
 
@@ -160,13 +179,22 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && CSRF) { pollFast(); pollSlow(); }
 });
 
+const okRes = (r) => r && r.body && r.body.ok;
+function tryRender(fn, arg) {
+  // one malformed payload must not take sibling panels down with it
+  try { fn(arg); } catch (e) { /* keep polling */ }
+}
+function httpNote(st) {
+  return st ? " (HTTP " + st + ")" : " (no response)";
+}
+
 async function pollFast() {
   const [st, dir] = await Promise.all([
     api("/status"), api("/experiences/director")]);
-  const okc = (st.body && st.body.ok) || (dir.body && dir.body.ok);
+  const okc = okRes(st) || okRes(dir);
   connState(okc);
-  if (st.body && st.body.ok) renderStatus(st.body.data);
-  if (dir.body && dir.body.ok) renderDirector(dir.body.data.director);
+  if (okRes(st)) tryRender(renderStatus, st.body.data);
+  if (okRes(dir)) tryRender(renderDirector, dir.body.data.director);
 }
 
 async function pollSlow() {
@@ -178,20 +206,19 @@ async function pollSlow() {
       api("/speech/groups"), api("/speech/rules"),
       api("/reports?limit=8"), api("/network/status"),
       api("/characters")]);
-  const okc = (life.body && life.body.ok) || (diag.body && diag.body.ok);
+  const okc = okRes(life) || okRes(diag);
   connState(okc);
-  if (life.body && life.body.ok) renderLifecycle(life.body.data);
-  if (diag.body && diag.body.ok) renderDiag(diag.body.data);
-  if (itx.body && itx.body.ok) renderInteraction(itx.body.data.interaction);
-  if (sp.body && sp.body.ok) renderSpeech(sp.body.data.speech);
-  if (au.body && au.body.ok) renderAudio(au.body.data.audio);
-  if (exps.body && exps.body.ok) renderExperiences(exps.body.data.experiences);
-  renderSequences(
-    groups.body && groups.body.ok ? groups.body.data.groups : null,
-    rules.body && rules.body.ok ? rules.body.data.rules : null);
-  if (runs.body && runs.body.ok) renderRuns(runs.body.data.reports);
-  if (net.body && net.body.ok) renderNet(net.body.data.network);
-  if (chars.body && chars.body.ok)
+  tryRender(renderLifecycle, okRes(life) ? life.body.data : null);
+  tryRender(renderDiag, okRes(diag) ? diag.body.data : null);
+  tryRender(renderInteraction,
+            okRes(itx) ? itx.body.data.interaction : null);
+  tryRender(renderSpeech, okRes(sp) ? sp.body.data.speech : null);
+  tryRender(renderAudio, okRes(au) ? au.body.data.audio : null);
+  renderExpList(exps);
+  renderSeqList(groups, rules);
+  renderRunList(runs);
+  tryRender(renderNet, okRes(net) ? net.body.data.network : null);
+  if (okRes(chars))
     window.__chars = chars.body.data.profiles || {};
 }
 
@@ -213,6 +240,11 @@ function setPill(el, text, cls) {
 /* ---------------- render: dashboard ---------------- */
 
 function renderStatus(s) {
+  window.__lastStatus = s;
+  // sequence-engine run transitions (director handled separately)
+  if (window.__seqRunning && !s.experience_running && watchExp)
+    fetchRunResult(watchExp);
+  window.__seqRunning = !!s.experience_running;
   $("dashState").textContent = s.state || "—";
   $("dUptime").textContent = fmtUptime(s.uptime_sec);
   $("dStarted").textContent = fmtClock(s.started_at);
@@ -235,6 +267,10 @@ function renderStatus(s) {
 function renderDirector(d) {
   if (!d) { $("dExp").textContent = "unavailable"; return; }
   const box = $("expRunning");
+  // run-completion transition → surface the recorded outcome
+  if (window.__dirRunning && d.state !== "running" && watchExp)
+    fetchRunResult(watchExp);
+  window.__dirRunning = d.state === "running";
   if (d.state === "running") {
     $("dExp").textContent = (d.name || d.exp_id || "?") +
       (d.scene_id ? " · " + d.scene_id : "");
@@ -245,20 +281,32 @@ function renderDirector(d) {
       ' · stage ' + esc(d.stage || "—") +
       ' · ' + fmtDur(d.elapsed_ms) + ' elapsed</div>';
   } else {
-    $("dExp").textContent = d.busy ? "busy" : "none";
-    box.classList.add("hidden");
+    // a classic sequence run shows in /status, not the director
+    const seq = window.__lastStatus && window.__lastStatus.experience_running;
+    if (seq) {
+      $("dExp").textContent = seq;
+      box.classList.remove("hidden");
+      box.innerHTML = '<div class="t">Running: ' + esc(seq) + '</div>' +
+        '<div class="dim">sequence engine</div>';
+    } else {
+      $("dExp").textContent = d.busy ? "busy" : "none";
+      box.classList.add("hidden");
+    }
   }
   markLaunchButtons(d);
 }
 
 function renderLifecycle(d) {
+  if (!d) return;
   const l = d.lifecycle || {};
   // uptime only — lifecycle.started_at is a monotonic stamp, not a
   // wall clock; /status.started_at stays the display authority
   if (l.uptime_s != null) $("dUptime").textContent = fmtUptime(l.uptime_s);
+  if (l.version) $("dVersion").textContent = l.version;
 }
 
 function renderDiag(d) {
+  if (!d) return;
   $("dTemp").textContent = V(d.cpu_temp_c, " °C");
 }
 
@@ -273,6 +321,12 @@ function renderNet(n) {
 /* ---------------- render: audio ---------------- */
 
 function renderAudio(a) {
+  if (!a) {
+    $("volVal").textContent = "—";
+    $("volEff").textContent = "unavailable";
+    setPill($("audMute"), "—", "");
+    return;
+  }
   const m = a.master || {};
   $("volVal").textContent = m.volume != null ? m.volume + "%" : "—";
   if (!volDragging && m.volume != null) $("volSlider").value = m.volume;
@@ -282,6 +336,19 @@ function renderAudio(a) {
   const eff = link.player_pct != null ? link.player_pct
     : link.effective_pct;
   $("volEff").textContent = eff != null ? eff + "%" : "unavailable";
+}
+
+/* ---------------- render: speech ---------------- */
+
+function renderSpeech(sp) {
+  /* /speech/status — richer than the /status health blurb; updates
+     the dashboard speech cell. sp === null → endpoint failed. */
+  if (!sp) { $("dSpeech").textContent = "unavailable"; return; }
+  $("dSpeech").textContent =
+    sp.enabled === false ? "disabled"
+    : (sp.inhibited ? "inhibited (" + (sp.inhibition_reason || "?") + ")"
+      : (sp.listening ? "listening · " + (sp.mode || "")
+        : (sp.mode || "—")));
 }
 
 /* ---------------- render: interaction ---------------- */
@@ -352,6 +419,18 @@ function renderCalib(itx, p) {
 
 /* ---------------- render: experiences ---------------- */
 
+let watchExp = null;    // launched exp id awaiting a final result
+
+function renderExpList(res) {
+  const el = $("expList");
+  if (!okRes(res)) {
+    el.innerHTML = '<div class="dim pad">experience list unavailable'
+      + httpNote(res.status) + ' — tap Refresh</div>';
+    return;
+  }
+  renderExperiences(res.body.data.experiences);
+}
+
 function renderExperiences(list) {
   const el = $("expList");
   if (!list || !list.length) {
@@ -368,13 +447,14 @@ function renderExperiences(list) {
       esc(e.character_id || "—") +
       (e.version ? " · v" + esc(e.version) : "") +
       ' · ' + esc(e.kind || "?") +
-      (e.director_armed === false ? " · not armed" : "") +
+      (e.director_armed === false && e.kind !== "sequence"
+        ? " · not armed" : "") +
       '</div></div>';
     const b = document.createElement("button");
     b.className = "btn primary";
     b.textContent = "Launch";
     b.dataset.exp = e.id;
-    b.onclick = () => launchExp(e.id);
+    b.onclick = () => launchExp(e.id, e.kind);
     div.appendChild(b);
     el.appendChild(div);
   }
@@ -383,25 +463,73 @@ function renderExperiences(list) {
 
 function markLaunchButtons(d) {
   window.__director = d;
-  const busy = d && (d.state === "running" || d.busy);
+  const seqRunning = window.__lastStatus &&
+    window.__lastStatus.experience_running;
+  const busy = !!seqRunning || (d && (d.state === "running" || d.busy));
   document.querySelectorAll("#expList button[data-exp]").forEach(b => {
     b.disabled = !!busy;
     b.textContent = busy ? "Busy" : "Launch";
   });
 }
 
-async function launchExp(id) {
-  const d = await cmd("/experiences/start",
-    {experience_id: id, source: "remote"}, $("actMsg"));
+async function launchExp(id, kind) {
+  /* Two launch paths exist on the runtime contract: directed defs run
+     through the director (/experiences/start), classic sequences run
+     through the sequence engine (/experiences/execute). The list's
+     `kind` field picks the right one. */
+  const seq = (kind === "sequence");
+  const d = await cmd(
+    seq ? "/experiences/execute" : "/experiences/start",
+    seq ? {experience_id: id}
+        : {experience_id: id, source: "remote"},
+    $("actMsg"));
   if (d) {
+    watchExp = d.exp_id || d.executing || id;
     setMsg($("actMsg"),
-      "accepted — " + (d.exp_id || id) + " starting", "okm");
+      "accepted — " + (watchExp) + " starting", "okm");
     $("expResult").classList.add("hidden");
     pollFast();
   }
 }
 
+function fetchRunResult(expId, tries) {
+  /* Final outcome from the Run Report index — the report is finalized
+     asynchronously, so allow a few retries before giving up. */
+  tries = tries === undefined ? 4 : tries;
+  api("/reports?experience_id=" + encodeURIComponent(expId) +
+      "&limit=1").then(res => {
+    const list = okRes(res) ? res.body.data.reports : [];
+    if (list.length) {
+      const rep = list[0];
+      const box = $("expResult");
+      box.classList.remove("hidden");
+      box.textContent = "Last run: " +
+        (rep.outcome || rep.status || "unknown") +
+        (rep.elapsed_ms != null ? " · " + fmtDur(rep.elapsed_ms) : "") +
+        (rep.warnings ? " · " + rep.warnings + " warning(s)" : "");
+      watchExp = null;
+    } else if (tries > 0) {
+      setTimeout(() => fetchRunResult(expId, tries - 1), 1500);
+    } else {
+      watchExp = null;
+    }
+  });
+}
+
 /* ---------------- render: sequences ---------------- */
+
+function renderSeqList(g, r) {
+  /* Failure state is explicit — never leave "loading…" standing. */
+  if (!okRes(g) && !okRes(r)) {
+    $("seqList").innerHTML =
+      '<div class="dim pad">sequence data unavailable'
+      + httpNote((g && g.status) || (r && r.status))
+      + ' — tap Refresh</div>';
+    return;
+  }
+  renderSequences(okRes(g) ? g.body.data.groups : null,
+                  okRes(r) ? r.body.data.rules : null);
+}
 
 function renderSequences(groups, rules) {
   const el = $("seqList");
@@ -474,6 +602,16 @@ async function seqReset(gid, btn) {
 
 /* ---------------- render: runs ---------------- */
 
+function renderRunList(res) {
+  if (!okRes(res)) {
+    $("runsList").innerHTML =
+      '<div class="dim pad">run history unavailable'
+      + httpNote(res.status) + ' — tap Refresh</div>';
+    return;
+  }
+  renderRuns(res.body.data.reports);
+}
+
 function renderRuns(list) {
   const el = $("runsList");
   if (!list || !list.length) {
@@ -523,20 +661,54 @@ function esc(s) {
     .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+async function confirmApplied(checkFn, label, msgEl) {
+  /* "accepted" means the request was received — this confirms the
+     resulting state actually landed before claiming success. */
+  const el = msgEl || $("actMsg");
+  for (let i = 0; i < 5; i++) {
+    await sleep(700);
+    if (await checkFn()) {
+      setMsg(el, "applied — " + label, "okm");
+      pollFast();
+      return;
+    }
+  }
+  setMsg(el, "accepted — awaiting state confirmation", "warn");
+  pollFast();
+}
+
 async function quickAction(act) {
   if (act === "launch") {
     document.getElementById("expCard").scrollIntoView({behavior: "smooth"});
     return;
   }
   if (act === "awaken") {
-    await cmd("/animation/state", {state: "AWAKENING"});
+    const d = await cmd("/animation/state", {state: "AWAKENING"});
+    if (d) await confirmApplied(async () => {
+      const r = await api("/status");
+      const s = okRes(r) ? r.body.data.state : null;
+      return s === "AWAKENING" || s === "IDLE";
+    }, "mirror awakened");
   } else if (act === "abort") {
     // /experiences/stop covers the sequence engine AND aborts the director
     const d = await cmd("/experiences/stop", {});
-    if (d) setMsg($("actMsg"), "abort accepted", "okm");
+    if (d) await confirmApplied(async () => {
+      const [s, dir] = await Promise.all([
+        api("/status"), api("/experiences/director")]);
+      const seqDone = okRes(s) && !s.body.data.experience_running;
+      const dirDone = okRes(dir) &&
+        (dir.body.data.director || {}).state !== "running";
+      return seqDone && dirDone;
+    }, "all execution stopped");
   } else if (act === "dormant") {
     await cmd("/experiences/stop", {});
-    await cmd("/playback/black", {});
+    const d = await cmd("/playback/black", {});
+    if (d) await confirmApplied(async () => {
+      const r = await api("/status");
+      return okRes(r) && r.body.data.state === "DORMANT";
+    }, "mirror dormant");
   } else if (act === "calibrate") {
     const d = await cmd("/interaction/calibrate", {seconds: 3});
     if (d) {
@@ -544,8 +716,11 @@ async function quickAction(act) {
       pollSlow();
     }
   } else if (act === "calibcancel") {
-    await cmd("/interaction/calibrate/cancel", {});
-    pollSlow();
+    const d = await cmd("/interaction/calibrate/cancel", {});
+    if (d) await confirmApplied(async () => {
+      const r = await api("/interaction/status");
+      return okRes(r) && !r.body.data.interaction.calibrating;
+    }, "calibration cancelled");
   }
   setTimeout(pollFast, 800);
 }

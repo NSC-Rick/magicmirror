@@ -7,7 +7,9 @@ config + calibration lifecycle, uptime semantics, summoning reset and
 unavailable-state honesty.
 """
 
+import re
 import time
+from pathlib import Path
 
 import pytest
 
@@ -409,3 +411,101 @@ def test_reports_listing_contract(runtime_client):
     r = runtime_client.get(f"{API}/reports", headers=AUTH)
     assert r.status_code == 200
     assert "reports" in r.get_json()["data"]
+
+
+# -- console.js <-> runtime contract integration --------------------------------
+#
+# Sprint 1A commissioning defect: a missing renderSpeech() killed every
+# panel rendered after it — the suite passed because nothing exercised
+# the frontend against real routes. These tests bind console.js calls
+# to the live Flask url_map and response envelopes.
+
+_STATIC = Path(__file__).resolve().parent.parent / \
+    "runtime" / "remote" / "static"
+
+
+def _console_calls():
+    """Every literal api()/cmd() path in console.js + its method
+    (cmd is always POST; api defaults to GET)."""
+    src = (_STATIC / "console.js").read_text(encoding="utf-8")
+    calls = [(m.group(1), "GET")
+             for m in re.finditer(r'\bapi\("([^"]+)"', src)]
+    calls += [(m.group(1), "POST")
+              for m in re.finditer(r'\bcmd\("([^"]+)"', src)]
+    return calls
+
+
+def test_console_referenced_routes_exist(runtime_client):
+    """Every path console.js fetches must resolve on the real app —
+    a frontend/backend route drift fails here, not on the iPhone."""
+    adapter = runtime_client.application.url_map.bind("")
+    rules = runtime_client.application.url_map
+    for path, method in _console_calls():
+        path = path.split("?")[0]
+        full = API + path
+        try:
+            adapter.match(full, method=method)
+        except Exception:
+            # dynamic segments (e.g. "/reports/" + id) — accept when a
+            # registered rule extends the literal prefix
+            assert any(r.rule.startswith(full.rstrip("/") + "/")
+                       or r.rule == full for r in
+                       rules.iter_rules()), (method, full)
+
+
+def test_console_renderers_all_defined():
+    """renderX(...) call sites must have a function definition — the
+    missing renderSpeech() defect class."""
+    src = (_STATIC / "console.js").read_text(encoding="utf-8")
+    called = set(re.findall(r'\b(render[A-Z]\w+)\(', src))
+    defined = set(re.findall(r'function\s+(render[A-Z]\w+)\s*\(', src))
+    assert called - defined == set(), \
+        f"called but undefined: {sorted(called - defined)}"
+
+
+def test_console_dom_ids_exist():
+    """Every $("id") console.js touches must exist in index.html."""
+    src = (_STATIC / "console.js").read_text(encoding="utf-8")
+    html = (_STATIC / "index.html").read_text(encoding="utf-8")
+    used = set(re.findall(r'\$\("([A-Za-z0-9_]+)"\)', src))
+    have = set(re.findall(r'id="([^"]+)"', html))
+    assert used - have == set(), \
+        f"missing element ids: {sorted(used - have)}"
+
+
+def test_console_poll_endpoints_all_ok(runtime_client):
+    """The exact GET set the console polls must return ok envelopes
+    against a real runtime — no mocks."""
+    for path in ("/status", "/experiences/director",
+                 "/system/lifecycle", "/diagnostics",
+                 "/interaction/status", "/speech/status",
+                 "/audio/status", "/experiences",
+                 "/speech/groups", "/speech/rules",
+                 "/reports?limit=8", "/network/status", "/characters"):
+        r = runtime_client.get(f"{API}{path}", headers=AUTH)
+        assert r.status_code == 200, path
+        assert r.get_json().get("ok") is True, path
+
+
+# -- sequence-kind launch path (parallel to the director path) --------------------
+
+
+def test_sequence_experience_listed_and_launched(runtime_client):
+    """Studio deploys classic sequence exps via /experiences/deploy and
+    runs them via /experiences/execute — the launcher must reach both."""
+    runtime_client.post(f"{API}/experiences/deploy",
+                        json={"experience": {
+                            "id": "seq1", "name": "Seq Test",
+                            "steps": []}},
+                        headers=AUTH)
+    r = runtime_client.get(f"{API}/experiences", headers=AUTH)
+    exps = {e["id"]: e for e in r.get_json()["data"]["experiences"]}
+    assert exps["seq1"]["kind"] == "sequence"
+    r = runtime_client.post(f"{API}/experiences/execute",
+                            json={"experience_id": "seq1"},
+                            headers=AUTH)
+    assert r.status_code == 202
+    assert r.get_json()["data"]["executing"] == "seq1"
+    r = runtime_client.post(f"{API}/experiences/stop", json={},
+                            headers=AUTH)
+    assert r.status_code == 200

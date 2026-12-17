@@ -57,7 +57,7 @@ missing capabilities were added as minimal adapters (marked **NEW**).
 | Character / asset / experience state | `GET /status` (`active_character_id`, `current_asset`, `experience_running`), `GET /experiences/director` | |
 | Microphone + speech state | `GET /status` (`interaction`, `speech`), `GET /interaction/status` | `speech` is optional — `None` renders "unavailable", never a 500 |
 | List deployed experiences | `GET /experiences` | **NEW** — minimal adapter over `experiences` registry + `director.deployed()` (id, name, version, character, scenes, armed flag) |
-| Launch experience | `POST /experiences/start {experience_id, source:"remote"}` | 409 `busy` on overlap — existing guard. `source` passthrough (**NEW**) tags trigger provenance in the run record |
+| Launch experience | `POST /experiences/start {experience_id, source:"remote"}` (directed) · `POST /experiences/execute {experience_id}` (sequence) | 409 `busy` on overlap — existing guards. `source` passthrough (**NEW**) tags trigger provenance in directed run records; the list's `kind` selects the path |
 | Monitor / abort | `GET /experiences/director`, `POST /experiences/abort` | |
 | Return to dormant | `POST /playback/black` | calls existing `go_dormant()` |
 | Master volume / mute | `GET /audio/status` (master bus), `POST /playback/volume`, `POST /audio/bus` | effective readback: `/status` `volume_effective` + `/audio/status` `media_link.player_pct` |
@@ -250,7 +250,9 @@ No bootstrap defect found; no recognition-algorithm change made.
 
 ## 8. Test results
 
-`tests/test_remote.py` — **30 tests, all passing**:
+`tests/test_remote.py` — **35 tests, all passing**, including
+console↔runtime contract tests added after physical commissioning
+(see "Commissioning fixes" below):
 
 - console routes (`/remote`, assets, 404), security headers,
   token-never-served;
@@ -266,7 +268,26 @@ No bootstrap defect found; no recognition-algorithm change made.
 - uptime semantics (process clock, `/status` vs `/health`);
 - summoning group status + reset (Bearer and session);
 - honest unavailable states (`speech=None` doesn't 500 `/status`);
-- reports listing contract.
+- reports listing contract;
+- **console contract tests**: every literal `api()/cmd()` path in
+  console.js resolves on the real Flask `url_map`; every `renderX()`
+  call site has a definition; every `$("id")` exists in index.html;
+  the full poll set returns ok envelopes; sequence-kind
+  deploy→list→execute→stop works end to end.
+
+### Commissioning fixes (iPhone Safari, Pi 5)
+
+Physical commissioning surfaced a frontend integration defect the
+suite missed: `pollSlow()` invoked `renderSpeech()` — never defined —
+and the `ReferenceError` killed every render after it (audio,
+experiences, sequences, runs, network). Interaction telemetry
+(rendered earlier) and the connection pill still worked, masking the
+failure. Fixed, plus: per-render fault isolation, `api()` never
+rejects + 8 s timeout, explicit unavailable states for every list,
+kind-aware launch (`sequence` → `/experiences/execute`, `directed` →
+`/experiences/start`), sequence-run visibility, post-command state
+confirmation ("applied — …" vs "accepted"), and a populated Version
+field.
 
 Full regression suite: **1,072 tests — all pass** (one timing-flake
 in `test_stabilization.py` on first run passed cleanly in isolation
