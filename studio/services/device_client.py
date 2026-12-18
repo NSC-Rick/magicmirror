@@ -8,6 +8,7 @@ swapped in via adapter.get_adapter() without touching routes.
 import hashlib
 import io
 import os
+import time
 import uuid
 
 import requests
@@ -167,14 +168,26 @@ class RuntimeClient:
                     self._file_off += take
                 else:
                     take = min(len(self._tail) - self._tail_off, want)
-                    if take:
-                        out += self._tail[
-                            self._tail_off:self._tail_off + take]
-                        self._tail_off += take
-                    if self._tail_off >= len(self._tail):
+                    out += self._tail[
+                        self._tail_off:self._tail_off + take]
+                    self._tail_off += take
+                    if not take:        # all segments exhausted
                         break
                 want -= take
                 self._pos += take
+            if want > 0 and self._pos < self._total:
+                # the source ran dry before the declared length — a
+                # silent b"" here would truncate the multipart body
+                # while Content-Length stays exact: the client would
+                # wait on a response the server can never send until
+                # it times out (the production 470s hang).
+                if self._fh is not None:
+                    self._fh.close()
+                    self._fh = None
+                raise OSError(
+                    f"multipart source exhausted at "
+                    f"{self._pos}/{self._total} bytes — "
+                    "file changed mid-upload")
             if self._pos >= self._total and self._fh is not None:
                 self._fh.close()
                 self._fh = None
@@ -191,11 +204,19 @@ class RuntimeClient:
         fsize = os.path.getsize(file_path)
         body, length, ctype = self._multipart_stream(meta, file_path)
         read_t = max(120, int(fsize // self._UPLOAD_READ_FLOOR_BPS))
-        return self._request(
-            "POST", "/assets/upload", data=body,
-            headers={"Content-Type": ctype, "Content-Length": str(length)},
-            timeout=(10, read_t), correlation_id=correlation_id,
-        )
+        t0 = time.monotonic()
+        try:
+            return self._request(
+                "POST", "/assets/upload", data=body,
+                headers={"Content-Type": ctype,
+                         "Content-Length": str(length)},
+                timeout=(10, read_t), correlation_id=correlation_id,
+            )
+        except DeviceError as e:
+            raise DeviceError(
+                f"{e} — emitted {body.tell()}/{length} bytes "
+                f"in {round(time.monotonic() - t0, 1)}s",
+                code=e.code, status=e.status) from e
 
     def play(self, asset_id=None, path=None, loop=False, media_type=None):
         payload = {"loop": bool(loop)}

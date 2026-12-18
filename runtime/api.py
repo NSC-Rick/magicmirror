@@ -15,6 +15,39 @@ from shared import constants as C
 from shared.schemas import ok, err, require_fields, new_correlation_id
 
 
+class _CountingInput:
+    """Wraps environ['wsgi.input'] — counts body bytes actually consumed
+    so a failed/truncated upload reports how far the transfer got."""
+    __slots__ = ("_raw", "n")
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.n = 0
+
+    def read(self, n=-1):
+        b = self._raw.read(n)
+        if b:
+            self.n += len(b)
+        return b
+
+    def readline(self, *a):
+        b = self._raw.readline(*a)
+        if b:
+            self.n += len(b)
+        return b
+
+    def readlines(self, *a):
+        lines = self._raw.readlines(*a)
+        self.n += sum(len(l) for l in lines)
+        return lines
+
+    def __iter__(self):
+        return iter(self._raw)
+
+    def close(self):
+        return self._raw.close()
+
+
 def create_api(runtime):
     """runtime: a RuntimeContext (see runtime/main.py)."""
     bp = Blueprint("api_v1", __name__, url_prefix="/api/v1")
@@ -292,6 +325,13 @@ def create_api(runtime):
         corr = _correlation()
         t0 = time.monotonic()
         stage = "receive"
+        # Wrap wsgi.input so a truncated/stalled body reports exactly
+        # how many bytes the server consumed before failing.
+        counted = None
+        raw_in = request.environ.get("wsgi.input")
+        if raw_in is not None:
+            counted = _CountingInput(raw_in)
+            request.environ["wsgi.input"] = counted
         # Arrival is logged BEFORE the multipart body is touched —
         # headers are already parsed, so a body that stalls or dies
         # mid-transfer still leaves a diagnosable 'start' entry with no
@@ -308,11 +348,18 @@ def create_api(runtime):
             f = request.files.get("file")
             meta = request.form.to_dict()
         except Exception as e:
+            import traceback
             runtime.events.log(
-                "asset_upload_failed", f"upload body parse failed: {e}",
+                "asset_upload_failed",
+                f"upload body parse failed: "
+                f"{type(e).__name__}: {e}",
                 severity="warning", correlation_id=corr,
                 data={"stage": stage,
-                      "elapsed_s": round(time.monotonic() - t0, 3)})
+                      "exception_class": type(e).__name__,
+                      "bytes_consumed": counted.n if counted else None,
+                      "content_length": request.content_length,
+                      "elapsed_s": round(time.monotonic() - t0, 3),
+                      "traceback": traceback.format_exc()[-800:]})
             raise
         if not f or not f.filename:
             return fail(C.ERR_VALIDATION, "no file")
@@ -328,7 +375,8 @@ def create_api(runtime):
             f"upload body received for {asset_id}",
             correlation_id=corr,
             data={"asset_id": asset_id, "filename": f.filename,
-                  "bytes": request.content_length,
+                  "bytes": counted.n if counted else
+                           request.content_length,
                   "receive_s": round(t_received - t0, 3)})
         if not runtime.assets.begin_upload(asset_id):
             return fail(C.ERR_CONFLICT,

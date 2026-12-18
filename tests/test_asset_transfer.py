@@ -215,6 +215,159 @@ def test_live_upload_58mb_file(tmp_path):
         server.shutdown()
 
 
+def test_multipart_stream_short_source_raises(tmp_path):
+    """A file that shrinks below its declared size mid-upload must FAIL
+    LOUDLY — returning b"" early would silently truncate the body while
+    Content-Length stays exact, deadlocking client and server."""
+    from studio.services.device_client import RuntimeClient
+    f = tmp_path / "clip.mp4"
+    f.write_bytes(b"x" * 10000)
+    body, length, _ = RuntimeClient._multipart_stream(
+        {"asset_id": "a10"}, str(f))
+    head = body.read(2000)          # consume framing head
+    assert head
+    with open(f, "wb") as fh:       # shrink mid-transfer
+        fh.write(b"y" * 100)
+    with pytest.raises(OSError, match="exhausted"):
+        body.read(65536)
+    assert body.tell() < length
+
+
+def test_upload_asset_error_reports_emitted_bytes(tmp_path,
+                                                  monkeypatch):
+    """Client-side failures must carry emitted/total bytes + elapsed —
+    the diagnostic the production 470s stall was missing."""
+    from studio.services.device_client import DeviceError, RuntimeClient
+    f = tmp_path / "clip.mp4"
+    f.write_bytes(b"z" * 5000)
+    client = RuntimeClient("http://127.0.0.1:1", "tok")
+
+    emitted = {}
+
+    def dead_wire(method, path, **kw):
+        body = kw.get("data")
+        emitted["n"] = len(body.read(1234))
+        raise DeviceError("connection failed: Read timed out")
+
+    monkeypatch.setattr(client, "_request", dead_wire)
+    with pytest.raises(DeviceError) as ei:
+        client.upload_asset(str(f), {"asset_id": "a11"})
+    msg = str(ei.value)
+    assert f"emitted {emitted['n']}/" in msg
+    assert "Read timed out" in msg
+
+
+# -- real runtime app over the wire: truncation + throttle --------------------
+
+def _live_runtime_server(tmp_path):
+    """The REAL runtime Flask app on a real werkzeug socket — exercises
+    environ wrapping, werkzeug parsing and the event pipeline that the
+    test_client short-circuits."""
+    from runtime.config import Config as RuntimeConfig
+    from runtime.main import create_app as create_runtime_app
+    from werkzeug.serving import make_server
+    cfg = RuntimeConfig({
+        "device_id": "test-mirror",
+        "api_token": "test-token",
+        "media_dir": str(tmp_path / "rt_media"),
+        "log_file": str(tmp_path / "logs" / "rt.log"),
+        "player": "null",
+        "state_timeouts": {},
+    })
+    app = create_runtime_app(cfg)
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}", app
+
+
+def _sock_read_response(s):
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def test_live_truncated_body_reports_disconnected(tmp_path):
+    """Client dies mid-body -> server must log the exact exception class
+    and bytes consumed (the production 54MB/85MB cutoff)."""
+    import socket
+    server, url, app = _live_runtime_server(tmp_path)
+    try:
+        host, port = url.split("//")[1].split(":")
+        declared = 4000
+        s = socket.create_connection((host, int(port)), timeout=10)
+        s.sendall(
+            b"POST /api/v1/assets/upload HTTP/1.1\r\n"
+            b"Host: x\r\n"
+            b"Authorization: Bearer test-token\r\n"
+            b"Content-Type: multipart/form-data; boundary=mmx\r\n"
+            + f"Content-Length: {declared}\r\n\r\n".encode()
+            + b"--mmx\r\npartial-body" + b"B" * 1500)
+        s.shutdown(socket.SHUT_WR)
+        resp = _sock_read_response(s)
+        s.close()
+        assert b" 400" in resp
+        failed = [e for e in app.ctx.events.list(50)
+                  if e["event_type"] == "asset_upload_failed"]
+        assert failed, "no failure event logged for truncated body"
+        d = failed[-1]["data"] or {}
+        assert d["exception_class"] == "ClientDisconnected"
+        assert d["bytes_consumed"] < declared
+        assert d["content_length"] == declared
+        assert d["stage"] == "receive"
+    finally:
+        server.shutdown()
+
+
+def test_live_throttled_upload_succeeds(tmp_path):
+    """A slow-but-progressing body (~100KB/s effective) must complete —
+    the runtime must not prematurely kill a sluggish link."""
+    import socket, time
+    server, url, app = _live_runtime_server(tmp_path)
+    try:
+        host, port = url.split("//")[1].split(":")
+        payload = os.urandom(64 * 1024)
+        chk = hashlib.sha256(payload).hexdigest()
+        bnd = "mmthrottle"
+        body = (
+            f"--{bnd}\r\nContent-Disposition: form-data; "
+            f'name="asset_id"\r\n\r\nthrottle-1\r\n'
+            f"--{bnd}\r\nContent-Disposition: form-data; "
+            f'name="checksum_sha256"\r\n\r\n{chk}\r\n'
+            f"--{bnd}\r\nContent-Disposition: form-data; "
+            f'name="file"; filename="t.mp4"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n"
+        ).encode() + payload + f"\r\n--{bnd}--\r\n".encode()
+        s = socket.create_connection((host, int(port)), timeout=15)
+        s.sendall(
+            b"POST /api/v1/assets/upload HTTP/1.1\r\n"
+            b"Host: x\r\n"
+            b"Authorization: Bearer test-token\r\n"
+            + f"Content-Type: multipart/form-data; "
+              f"boundary={bnd}\r\n".encode()
+            + f"Content-Length: {len(body)}\r\n\r\n".encode())
+        off = 0
+        while off < len(body):                    # ~1KB bursts
+            s.sendall(body[off:off + 1024])
+            off += 1024
+            time.sleep(0.005)
+        resp = _sock_read_response(s)
+        s.close()
+        assert b" 201" in resp
+        kinds = [e["event_type"] for e in app.ctx.events.list(50)]
+        assert "asset_upload_complete" in kinds
+        with app.test_client() as c:
+            idx = c.get("/api/v1/assets", headers=AUTH).get_json()
+        entry = next(a for a in idx["data"]["assets"]
+                     if a["asset_id"] == "throttle-1")
+        assert entry["checksum_sha256"] == chk
+    finally:
+        server.shutdown()
+
+
 # -- Studio api_transfer: reconcile + meta ------------------------------------
 
 def _asset(db, **kw):

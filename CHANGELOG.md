@@ -5,6 +5,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Mid-transfer stall: truncated body + silent stream EOF
+
+Second production failure: 85.4 MB upload streamed ~54 MB, then the
+connection died at 469.6 s — werkzeug raised `ClientDisconnected`
+(400) mid-parse while the client was still draining. Two real defects
+and a diagnostics gap:
+
+- `_MultipartStream.read()` emitted the 42-byte closing boundary but
+  never counted it in `_pos` — `tell()` under-reported and a follow-up
+  read could hit the exhausted-source path.
+- A source file shrinking mid-upload made `read()` return `b""` early:
+  the client would stop sending while Content-Length stayed exact —
+  deadlock until timeout. `read()` now raises `OSError` immediately.
+- Both sides now record what the wire actually did: runtime wraps
+  `wsgi.input` in a byte counter → `asset_upload_failed` events carry
+  `exception_class`, `bytes_consumed`, `content_length`, traceback;
+  `asset_upload_body` reports consumed bytes. Studio `upload_asset`
+  failures carry `emitted X/Y bytes in Ns`.
+
+Live regression tests run the REAL runtime app on a real werkzeug
+socket: raw-socket truncation asserts the `ClientDisconnected` event
+fields, and a ~1 KB/5 ms throttled body verifies slow-but-progressing
+transfers complete.
+
 ### Fixed — Asset upload 400: requests chunked the streaming body
 
 Production commissioning of the transfer-reliability change surfaced an
