@@ -202,6 +202,27 @@ details.settings summary { color: var(--dim); cursor: pointer;
   animation: none; }
 .seq-dot.avail { border-color: var(--gold); }
 
+/* ---------- voice activation rules (read-only, low-light readable) ---------- */
+.vr-item { padding: 12px; border: 1px solid var(--line); border-radius: 10px;
+  margin: 8px 0; background: #101018; }
+.vr-head { display: flex; justify-content: space-between; align-items: center;
+  gap: 8px; }
+.vr-name { font-weight: 700; font-size: .95rem; }
+.vr-phrase { color: var(--gold-hi); font-size: 1.22rem; line-height: 1.4;
+  font-weight: 600; margin: 8px 0 2px; letter-spacing: .01em; }
+.vr-alts { margin-top: 4px; }
+.vr-alts summary { color: var(--dim); font-size: .82rem; cursor: pointer;
+  padding: 6px 0; min-height: 32px; }
+.vr-alt { color: var(--fg); font-size: 1.02rem; line-height: 1.5;
+  padding: 6px 0 6px 12px; border-left: 2px solid var(--line); margin: 4px 0; }
+.vr-meta { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
+.vr-row { display: flex; justify-content: space-between; gap: 10px;
+  font-size: .85rem; padding: 3px 0; }
+.vr-row span { color: var(--dim); }
+.vr-row b { font-weight: 600; text-align: right; }
+.vr-seq { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
+.vr-reset { margin-left: auto; }
+
 /* ---------- runs ---------- */
 .run-item { display: flex; justify-content: space-between; gap: 10px;
   padding: 10px 8px; border-bottom: 1px solid #20202e; }

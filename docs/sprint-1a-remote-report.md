@@ -148,8 +148,12 @@ Panels, top to bottom, minimal navigation:
   end silence, response timeout, echo suppression). POST → display
   **applied** values from the `applied`/`readback` response.
   Calibration start/cancel with progress + terminal outcome.
-- **Sequences** — per-group progress, remaining encounters,
-  cooldown, reset-all with a confirm dialog.
+- **Voice Activation & Summoning** — read-only view of enabled
+  activation rules: name, status, prominent primary phrase,
+  expandable alternates, resolved target-experience name, cooldown,
+  required state. Rules carrying a `group` spec show live sequence
+  progress + a confirmed reset. (Rule management stays in Studio —
+  see "Voice activation model" note in §Commissioning fixes.)
 - **Recent runs** — last N run summaries (id, experience, outcome,
   duration, warnings) + links to Run Report JSON.
 
@@ -274,6 +278,25 @@ console↔runtime contract tests added after physical commissioning
   call site has a definition; every `$("id")` exists in index.html;
   the full poll set returns ok envelopes; sequence-kind
   deploy→list→execute→stop works end to end.
+
+### Voice activation vs summoning — data model note
+
+Summoning sequences are **not a separate entity**: a sequence is a
+`group` spec carried by a voice activation rule
+(`{id, members[], mode, wrap, cooldown_s, unavailable_*}`).
+`/speech/groups` only exposes the live sequencer state (populated
+lazily at first activation); the panel builds the spec view from
+`rule.group` on `/speech/rules`. A rule without a `group` is a plain
+activation rule — the previous sequences-only panel correctly
+reported "none configured" while showing nothing about the rules
+that existed. The panel now lists all enabled rules and inlines
+sequence state for grouped ones.
+
+Related defect fixed in Studio's Interaction Lab: saving a rule
+posted a form-shaped payload, so `group`/`scene_id`/`allow_partial`/
+`priority` were silently normalized away on every save — any Studio
+edit erased a summoning sequence. `saveRule()` now merges over the
+stored rule in edit mode (regression-tested).
 
 ### Commissioning fixes (iPhone Safari, Pi 5)
 

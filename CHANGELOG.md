@@ -48,6 +48,20 @@ instructions, commissioning checklist, limitations and rollback.
   (`ambient_dbfs or -60` + margin). Failed/cancelled calibration
   preserves the previous floor.
 
+### Added — Voice activation rules view in Remote; Studio rule-edit merge fix
+
+- The Remote's sequences panel is now **Voice Activation &
+  Summoning**: every enabled rule shown read-only — name, enabled
+  status, prominent primary phrase, expandable alternative phrases,
+  resolved target-experience name, cooldown, required state — plus
+  inline sequence progress/reset for grouped rules. Optimized for
+  iPhone reference in low light; management stays in Studio.
+- **Defect fix:** Studio's rule Save posted only form fields, so the
+  runtime normalized absent keys to defaults — every save stripped
+  `group` (the summoning spec), `scene_id`, `allow_partial` and
+  `priority`, silently destroying summoning sequences. `saveRule()`
+  now merges over the stored rule in edit mode; regression-tested.
+
 ### Fixed — Remote Console commissioning defects (physical, iPhone Safari)
 
 Found on Pi 5 + iPhone Safari commissioning despite a green suite —

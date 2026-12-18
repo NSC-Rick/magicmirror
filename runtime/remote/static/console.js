@@ -428,6 +428,10 @@ function renderExpList(res) {
       + httpNote(res.status) + ' — tap Refresh</div>';
     return;
   }
+  // id → name map also resolves voice-rule targets
+  window.__expNames = {};
+  for (const e of res.body.data.experiences || [])
+    window.__expNames[e.id] = e.name;
   renderExperiences(res.body.data.experiences);
 }
 
@@ -516,71 +520,101 @@ function fetchRunResult(expId, tries) {
   });
 }
 
-/* ---------------- render: sequences ---------------- */
+/* ---------------- render: voice activation rules + sequences ---------------- */
 
 function renderSeqList(g, r) {
-  /* Failure state is explicit — never leave "loading…" standing. */
+  /* Failure state is explicit — never leave "loading…" standing.
+     Rules carry the data; groups only add live sequence state. */
   if (!okRes(g) && !okRes(r)) {
-    $("seqList").innerHTML =
-      '<div class="dim pad">sequence data unavailable'
+    $("voiceRules").innerHTML =
+      '<div class="dim pad">voice activation data unavailable'
       + httpNote((g && g.status) || (r && r.status))
       + ' — tap Refresh</div>';
     return;
   }
-  renderSequences(okRes(g) ? g.body.data.groups : null,
-                  okRes(r) ? r.body.data.rules : null);
+  renderVoiceRules(okRes(r) ? r.body.data.rules : null,
+                   okRes(g) ? g.body.data.groups : null);
 }
 
-function renderSequences(groups, rules) {
-  const el = $("seqList");
-  if (groups == null && rules == null) {
-    el.innerHTML = '<div class="dim pad">Sequence data unavailable.</div>';
+function renderVoiceRules(rules, groups) {
+  /* Read-only operator view of enabled activation rules — phrases,
+     targets, cooldowns — plus live sequence progress where a rule
+     carries a group spec. Management stays in Studio. */
+  const el = $("voiceRules");
+  if (rules == null) {
+    el.innerHTML = '<div class="dim pad">voice rules unavailable ' +
+      '— tap Refresh</div>';
     return;
   }
-  const specs = {};
-  (rules || []).forEach(r => {
-    if (r.group && r.group.id) specs[r.group.id] = r.group;
-  });
-  const gids = Object.keys(groups || {});
-  for (const g in specs) if (!gids.includes(g)) gids.push(g);
-  if (!gids.length) {
-    el.innerHTML = '<div class="dim pad">No summoning sequences configured.</div>';
+  const enabled = rules.filter(r => r.enabled !== false);
+  if (!enabled.length) {
+    el.innerHTML = '<div class="dim pad">No enabled voice activation ' +
+      'rules — rules are managed in Studio.</div>';
     return;
   }
+  const names = window.__expNames || {};
+  const expName = (id) => names[id] || id || "—";
   el.innerHTML = "";
-  for (const gid of gids) {
-    const g = (groups || {})[gid] || {};
-    const spec = specs[gid] || {};
-    const members = spec.members || [];
-    const hist = g.history || [];
-    const done = new Set(hist);
-    const remaining = members.filter(m => !done.has(m));
-    const cd = g.cooldown_remaining_s || 0;
-    const ucd = g.unavailable_cooldown_remaining_s || 0;
-    const div = document.createElement("div");
-    div.className = "seq-item";
-    let dots = "";
-    for (const m of members) {
-      const cls = done.has(m) ? "done"
-        : (g.pending && g.pending.exp_id === m ? "pend" : "avail");
-      dots += '<span class="seq-dot ' + cls + '" title="' + esc(m) + '"></span>';
+  for (const r of enabled) {
+    const rs = r.required_state;
+    const rsTxt = Array.isArray(rs) && rs.length ? rs.join(" or ")
+      : "any";
+    const alts = (r.phrases || []).filter(Boolean);
+    let seq = "";
+    if (r.group && r.group.id) {
+      const g = (groups || {})[r.group.id] || {};
+      const members = r.group.members || [];
+      const done = new Set(g.history || []);
+      const remaining = members.filter(m => !done.has(m));
+      let dots = "";
+      for (const m of members) {
+        const cls = done.has(m) ? "done"
+          : (g.pending && g.pending.exp_id === m ? "pend" : "avail");
+        dots += '<span class="seq-dot ' + cls + '" title="' +
+          esc(expName(m)) + '"></span>';
+      }
+      const cd = g.cooldown_remaining_s || 0;
+      const ucd = g.unavailable_cooldown_remaining_s || 0;
+      seq =
+        '<div class="vr-seq"><div class="seq-prog">' +
+        (dots || '<span class="dim">—</span>') +
+        '<button class="btn ghost sm vr-reset" data-gid="' +
+        esc(r.group.id) + '">Reset</button></div>' +
+        '<div class="seq-meta">sequence "' + esc(r.group.id) + '" · ' +
+        (g.history || []).length + ' done · ' + remaining.length +
+        ' remaining' +
+        (g.pending ? ' · pending: ' + esc(expName(g.pending.exp_id)) : '') +
+        (cd > 0 ? ' · cooldown ' + Math.ceil(cd) + 's' : '') +
+        (ucd > 0 ? ' · unavailable cd ' + Math.ceil(ucd) + 's' : '') +
+        (r.group.mode ? ' · ' + esc(r.group.mode) : '') +
+        '</div></div>';
     }
+    const div = document.createElement("div");
+    div.className = "vr-item";
     div.innerHTML =
-      '<div class="seq-head"><span class="seq-title">' + esc(gid) + '</span>' +
-      '<button class="btn ghost sm seq-reset" data-gid="' + esc(gid) +
-      '">Reset</button></div>' +
-      '<div class="seq-prog">' + (dots || '<span class="dim">—</span>') +
-      '</div>' +
-      '<div class="seq-meta">' +
-      hist.length + ' done · ' + remaining.length + ' remaining' +
-      (g.pending ? ' · pending: ' + esc(g.pending.exp_id || "?") : "") +
-      (cd > 0 ? ' · cooldown ' + Math.ceil(cd) + 's' : '') +
-      (ucd > 0 ? ' · unavailable cooldown ' + Math.ceil(ucd) + 's' : '') +
-      (spec.mode ? ' · ' + esc(spec.mode) : '') +
-      '</div>';
+      '<div class="vr-head"><span class="vr-name">' +
+      esc(r.name || r.id) + '</span>' +
+      '<span class="pill ok">enabled</span></div>' +
+      '<div class="vr-phrase">&ldquo;' + esc(r.phrase || "—") +
+      '&rdquo;</div>' +
+      (alts.length
+        ? '<details class="vr-alts"><summary>' + alts.length +
+          ' alternative phrase' + (alts.length > 1 ? "s" : "") +
+          '</summary>' +
+          alts.map(p => '<div class="vr-alt">&ldquo;' + esc(p) +
+            '&rdquo;</div>').join('') + '</details>'
+        : '') +
+      '<div class="vr-meta">' +
+      '<div class="vr-row"><span>Experience</span><b>' +
+        esc(expName(r.experience_id)) + '</b></div>' +
+      '<div class="vr-row"><span>Cooldown</span><b>' +
+        (r.cooldown_s || 0) + 's</b></div>' +
+      '<div class="vr-row"><span>Required state</span><b>' +
+        esc(rsTxt) + '</b></div>' +
+      '</div>' + seq;
     el.appendChild(div);
   }
-  el.querySelectorAll(".seq-reset").forEach(b => {
+  el.querySelectorAll(".vr-reset").forEach(b => {
     b.onclick = () => seqReset(b.dataset.gid, b);
   });
 }

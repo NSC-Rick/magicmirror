@@ -639,7 +639,14 @@ function cancelRuleEdit() {
 async function saveRule() {
   $('ruleErr').textContent = '';
   const name = $('rule_name').value.trim();
-  const rule = {
+  /* In edit mode start from the STORED rule so fields the form does
+     not manage (group/sequence spec, scene_id, allow_partial,
+     priority) survive an update — posting the bare form shape would
+     silently normalize them to defaults server-side. */
+  const base = editingRuleId
+    ? (((SP && SP.rules) || []).find(x => x.id === editingRuleId) || {})
+    : {};
+  const rule = Object.assign({}, base, {
     id: $('rule_id').value.trim() || slug(name),
     name: name || 'Voice rule',
     enabled: $('rule_enabled').checked,
@@ -653,7 +660,7 @@ async function saveRule() {
     cooldown_s: +$('rule_cooldown').value || 0,
     required_state: $('rule_state').value || null,
     experience_id: $('rule_exp_free').value.trim() || $('rule_exp').value,
-  };
+  });
   try {
     await post('/interaction/api/speech/rules',
       {device_id: devSel.value, rule});

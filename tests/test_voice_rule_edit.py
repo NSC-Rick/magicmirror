@@ -83,6 +83,36 @@ def test_save_resets_to_add_mode_after_update(client):
     assert save and "cancelRuleEdit()" in save.group(0)
 
 
+def test_edit_update_merges_stored_rule(client):
+    """Commissioning defect guard: saving a rule built only from form
+    fields drops `group` (the summoning sequence spec), `scene_id`,
+    `allow_partial` and `priority` — the runtime validates absent keys
+    to defaults. In edit mode saveRule must merge over the stored
+    rule so unmanaged fields survive."""
+    html = _page(client)
+    save = re.search(r'async function saveRule\(.*?\n}', html, re.S)
+    assert save, "saveRule missing"
+    body = save.group(0)
+    assert "editingRuleId" in body
+    assert "Object.assign" in body, \
+        "edit save must merge the stored rule, not post a bare form"
+
+
+def test_rule_with_group_spec_survives(runtime_client):
+    """The stored contract the merge protects: a rule carrying a group
+    spec round-trips through /speech/rules with the spec intact —
+    the panel's data source."""
+    _post_rule(runtime_client, _mk_rule(
+        group={"id": "summoning", "members": ["exp-1", "exp-2"],
+               "mode": "ordered", "cooldown_s": 120}))
+    r = next(x for x in _get_rules(runtime_client)
+             if x["id"] == "edit-me")
+    assert r["group"]["id"] == "summoning"
+    assert r["group"]["members"] == ["exp-1", "exp-2"]
+    assert r["group"]["mode"] == "ordered"
+    runtime_client.delete("/api/v1/speech/rules/edit-me", headers=AUTH)
+
+
 # -- runtime upsert contract (what the form submits to) --------------------------
 
 
