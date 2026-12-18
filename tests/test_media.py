@@ -1,6 +1,8 @@
 import io
 import hashlib
 
+import pytest
+
 
 def _upload(client, name="clip.mp4", data=b"fake mp4 bytes", extra=None):
     form = {"file": (io.BytesIO(data), name)}
@@ -224,3 +226,131 @@ def test_transfer_carries_revision_identity(client):
          if x["id"] == aid][0]
     assert a["deployed"] is True
     assert a["deployed_stale"] is False    # just transferred current rev
+
+
+# -- metadata-preservation defect coverage ------------------------------------
+#
+# Observed production defect: a file replace appeared to strip the asset's
+# Character and Category. The backend replace endpoint never touches
+# user-managed fields — the loss vector was the frontend (a file-input click
+# bubbling into the dropzone's upload path, plus an edit-form select that
+# cannot represent archived/legacy values). These tests pin the backend
+# contract so any future regression is caught before it ships.
+
+
+def _upload_full(client):
+    """Asset with every user-managed field populated."""
+    return _upload(client, data=b"original content", extra={
+        "category": "greeting", "character_id": "persophany",
+        "name": "Hello Clip", "description": "greeting take 1",
+        "tags": "opx,spoken"})
+
+
+def _replace(client, aid, data=b"revised content", name="clip_v2.mp4"):
+    return client.post(f"/media/api/{aid}/replace", data={
+        "file": (io.BytesIO(data), name)},
+        content_type="multipart/form-data")
+
+
+def test_replace_preserves_all_user_metadata(client, db):
+    """A pure file replacement must not touch any user-managed field."""
+    a = _upload_full(client).get_json()["data"]["asset"]
+    aid = a["id"]
+    _directed_exp(db, aid)
+
+    r = _replace(client, aid)
+    assert r.status_code == 200
+    a2 = r.get_json()["data"]["asset"]
+    assert a2["id"] == aid
+    assert a2["character_id"] == "persophany"
+    assert a2["category"] == "greeting"
+    assert a2["name"] == "Hello Clip"
+    assert a2["description"] == "greeting take 1"
+    assert a2["tags"] == ["opx", "spoken"]
+    assert a2["enabled"] is True
+    assert a2["asset_type"] == "video"
+    # file-derived fields DID refresh
+    assert a2["original_filename"] == "clip_v2.mp4"
+    assert a2["checksum_sha256"] == hashlib.sha256(b"revised content").hexdigest()
+    assert a2["file_size"] == len(b"revised content")
+    # experience reference survives on the same identity
+    assert r.get_json()["data"]["references"]["total"] == 1
+
+
+def test_replace_preserves_archived_character_assignment(client, db):
+    """character_id may reference an archived character — archive does not
+    cascade. Replace must keep the assignment either way."""
+    from studio.models import Character
+    db.session.add(Character(id="old_santa", name="Old Santa",
+                             status="archived"))
+    db.session.commit()
+    r = _upload(client, data=b"v1", extra={"character_id": "old_santa"})
+    aid = r.get_json()["data"]["asset"]["id"]
+    r = _replace(client, aid)
+    assert r.status_code == 200
+    assert r.get_json()["data"]["asset"]["character_id"] == "old_santa"
+
+
+def test_replace_failed_store_restores_original(studio_app, client,
+                                                monkeypatch):
+    """A save_stream failure must leave the original file AND metadata
+    intact — nothing half-swapped."""
+    a = _upload_full(client).get_json()["data"]["asset"]
+    aid = a["id"]
+    from studio.services.storage import LocalStorage
+
+    def boom(self, stream, dest):
+        raise OSError("disk full")
+    monkeypatch.setattr(LocalStorage, "save_stream", boom)
+    with pytest.raises(OSError):
+        _replace(client, aid)
+    # original file is back where storage_path points
+    r = client.get(f"/media/file/{aid}")
+    assert r.status_code == 200 and r.data == b"original content"
+    a2 = client.get(f"/media/api/{aid}").get_json()["data"]["asset"]
+    assert a2["character_id"] == "persophany"
+    assert a2["category"] == "greeting"
+    assert a2["version"] == 1
+    assert a2["checksum_sha256"] == hashlib.sha256(
+        b"original content").hexdigest()
+
+
+def test_replace_post_store_failure_restores_original(client, monkeypatch):
+    """A failure AFTER the file is stored (inspect/checksum) must still
+    restore the archived original — the partial upload is dropped."""
+    a = _upload_full(client).get_json()["data"]["asset"]
+    aid = a["id"]
+    import studio.routes.media as media_routes
+
+    def boom(path):
+        raise OSError("checksum io error")
+    monkeypatch.setattr(media_routes, "sha256_file", boom)
+    with pytest.raises(OSError):
+        _replace(client, aid)
+    r = client.get(f"/media/file/{aid}")
+    assert r.status_code == 200 and r.data == b"original content"
+    a2 = client.get(f"/media/api/{aid}").get_json()["data"]["asset"]
+    assert a2["character_id"] == "persophany"
+    assert a2["category"] == "greeting"
+    assert a2["version"] == 1
+
+
+def test_update_absent_character_field_preserved(client):
+    """A PUT that omits character_id must not clear the assignment —
+    only an explicit null is a deliberate unassign."""
+    a = _upload_full(client).get_json()["data"]["asset"]
+    r = client.put(f"/media/api/{a['id']}", json={"name": "Renamed"})
+    a2 = r.get_json()["data"]["asset"]
+    assert a2["name"] == "Renamed"
+    assert a2["character_id"] == "persophany"
+    assert a2["category"] == "greeting"
+
+
+def test_update_null_character_id_is_explicit_clear(client):
+    """Explicit null remains the deliberate unassign affordance — the
+    defect was the FORM manufacturing null, not the API honoring it."""
+    a = _upload_full(client).get_json()["data"]["asset"]
+    r = client.put(f"/media/api/{a['id']}", json={"character_id": None})
+    assert r.get_json()["data"]["asset"]["character_id"] is None
+    # category untouched by the character clear
+    assert r.get_json()["data"]["asset"]["category"] == "greeting"

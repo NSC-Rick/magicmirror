@@ -5,6 +5,38 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Media Library asset replacement losing Character/Category
+
+Replacing a video clip appeared to strip the asset's Character and
+Category. Two compounding defects, both frontend/root-cause plus one
+backend hardening gap:
+
+- `media.html`: the `replaceFile` input was nested inside the `#dz`
+  dropzone whose `onclick` opens the UPLOAD picker — the synthetic
+  `.click()` that opens the replace picker bubbled into `dz` and opened
+  the upload picker as well. Answering that dialog ran `api_upload`,
+  minting a NEW asset with the blank `up_char`/`up_cat` defaults — the
+  "replaced" clip showed `—` for Character/Category. The input is moved
+  outside `dz` and the dropzone click handler now ignores clicks from
+  nested file inputs.
+- `media.html`: the edit modal's character select only listed
+  `status="active"` characters (and the category select only the enum),
+  but the DB legitimately holds archived ids / legacy values. A select
+  assigned an unrepresentable value reads `''` — the next Save PUT a
+  clearing `null`/`''` over the stored assignment. `editAsset` now
+  injects a synthetic option so the current value round-trips; an
+  explicit "—" selection remains the deliberate clear.
+- `media.py`: a failure after `save_stream` (inspect/checksum/commit)
+  could strand the asset — `storage_path` pointed at the archived
+  revision. Any post-archive failure now restores the archived file and
+  drops the partial upload; a commit failure also rolls back the row.
+- `api_replace` verified to only ever touch file-derived fields
+  (+ optional explicit `name`); `api_update` semantics pinned: absent
+  fields preserve, explicit `null` clears.
+- Six regression tests in `tests/test_media.py` covering full metadata
+  preservation, archived-character preservation, failed-store and
+  post-store failure restoration, and update absent-vs-null semantics.
+
 ### Fixed — Summoning Sequences Studio display flicker
 
 A saved sequence intermittently "disappeared" from Studio with

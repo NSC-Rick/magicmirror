@@ -11,10 +11,13 @@
     <strong>Drag & drop media here</strong> or click to browse<br>
     <span class="dim">MP4/H.264 preferred · MP3/WAV/OGG · PNG/JPG/WebP</span>
     <input type="file" id="fileInput" multiple hidden>
-    <input type="file" id="replaceFile" hidden
-           onchange="onReplaceFile(this)">
     <div class="progress" id="prog"><div class="bar"></div></div>
   </div>
+  <!-- OUTSIDE #dz: a .click() on this input bubbles to dz.onclick, which
+       would open the UPLOAD picker too — routing a 'replace' through
+       /api/upload, minting a new asset with blank character/category -->
+  <input type="file" id="replaceFile" hidden
+         onchange="onReplaceFile(this)">
   <div class="form-row mt">
     <div><label>Assign character</label>
       <select id="up_char"><option value="">—</option>
@@ -105,7 +108,13 @@
 {% block scripts %}
 <script>
 const dz = document.getElementById('dz'), fi = document.getElementById('fileInput');
-dz.onclick = () => fi.click();
+dz.onclick = (e) => {
+  // a click bubbled up from a nested file input must never open another
+  // picker — otherwise a replace picker's .click() would also trigger the
+  // upload path (the char/category-loss defect) or recurse on fi itself
+  if (e.target && e.target.tagName === 'INPUT') return;
+  fi.click();
+};
 dz.ondragover = e => { e.preventDefault(); dz.classList.add('drag'); };
 dz.ondragleave = () => dz.classList.remove('drag');
 dz.ondrop = e => { e.preventDefault(); dz.classList.remove('drag'); upload(e.dataTransfer.files); };
@@ -263,13 +272,34 @@ async function rollbackAsset(id) {
 
 // -- edit asset (metadata only — no file rename or re-upload) ---------------
 let editing = null;
+// e_char only lists active characters and e_cat only the canonical enum,
+// but the DB legitimately holds archived character ids / legacy category
+// values. A select assigned a value it has no option for reads '' — and a
+// subsequent Save would PUT a clearing null/'' over the stored assignment.
+// Inject a one-off option so the current value round-trips faithfully.
+function ensureOption(sel, value, label) {
+  if (!value) return;
+  if (![...sel.options].some(o => o.value === value)) {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = label;
+    opt.dataset.synthetic = '1';
+    sel.appendChild(opt);
+  }
+}
+function clearSynthetic(sel) {
+  sel.querySelectorAll('option[data-synthetic]').forEach(o => o.remove());
+}
 async function editAsset(id) {
   try {
     const d = await api('/media/api/' + id);
     const a = d.asset, r = d.references || {};
     editing = a;
+    clearSynthetic(e_cat); clearSynthetic(e_char);
     e_name.value = a.name || '';
     e_orig.textContent = a.original_filename || '—';
+    ensureOption(e_cat, a.category, a.category + ' (not in list)');
+    ensureOption(e_char, a.character_id, a.character_id + ' (archived)');
     e_cat.value = a.category || '';
     e_char.value = a.character_id || '';
     e_loop.checked = !!a.loop_eligible;

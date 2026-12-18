@@ -461,6 +461,22 @@ def _archive_revision(asset, storage):
     return rev_key
 
 
+def _restore_revision(storage, asset, rev_key, failed_key):
+    """Undo a failed replace: drop the partial upload and move the
+    archived revision back to the asset's persisted storage_path so the
+    original asset and metadata are left fully intact."""
+    try:
+        storage.delete(failed_key)
+    except Exception:
+        pass
+    if rev_key:
+        try:
+            os.replace(storage.path_for(rev_key),
+                       storage.path_for(asset.storage_path))
+        except OSError:
+            pass
+
+
 def _revision_entry(asset, storage_key):
     return {
         "version": asset.version or 1,
@@ -501,17 +517,14 @@ def api_replace(asset_id):
     key = f"{asset.id}{ext or asset.file_ext or ''}"
     try:
         storage.save_stream(f.stream, key)
+        path = storage.path_for(key)
+        checksum = sha256_file(path)
+        size = os.path.getsize(path)
+        meta = media_inspect.inspect(path)
     except Exception:
-        # failed store must not strand the asset without a file — put
-        # the archived revision back
-        if rev_key:
-            os.replace(storage.path_for(rev_key),
-                       storage.path_for(asset.storage_path))
+        # a failed replace must leave the original asset intact
+        _restore_revision(storage, asset, rev_key, key)
         raise
-    path = storage.path_for(key)
-    checksum = sha256_file(path)
-    size = os.path.getsize(path)
-    meta = media_inspect.inspect(path)
 
     history = asset.revisions
     history.append(_revision_entry(asset, rev_key))
@@ -535,7 +548,14 @@ def api_replace(asset_id):
     # content changed — a deployed copy is stale until retransferred
     refs = _references(asset.id)
     asset.sync_state = "pending"
-    db.session.commit()
+    try:
+        db.session.commit()
+    except Exception:
+        # persist failure after the file swap — roll back the row AND
+        # restore the archived file so storage_path still resolves
+        db.session.rollback()
+        _restore_revision(storage, asset, rev_key, key)
+        raise
     log_event("asset_replaced",
               f"asset {asset.name} replaced as rev {asset.version}",
               data={"asset_id": asset.id, "version": asset.version,
