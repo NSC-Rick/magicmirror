@@ -871,9 +871,10 @@ class SimulatedRuntime:
     def assets(self):
         return ok({"assets": list(self._assets.values()), "simulated": True})
 
-    def upload_asset(self, file_path, meta):
+    def upload_asset(self, file_path, meta, correlation_id=None):
         asset_id = meta.get("asset_id") or uuid.uuid4().hex
-        self._assets[asset_id] = dict(meta, asset_id=asset_id, simulated=True)
+        self._assets[asset_id] = dict(meta, asset_id=asset_id,
+                                      simulated=True)
         self._log("asset_transfer", f"simulated upload {asset_id}",
                   data={"asset_id": asset_id})
         return ok({"asset_id": asset_id, "checksum_verified": True})

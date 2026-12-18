@@ -1,5 +1,6 @@
 import json
 import os
+import time as _time
 import uuid
 from datetime import datetime, timezone
 
@@ -210,6 +211,27 @@ SYNC_FIELDS = ("name", "category", "character_id", "enabled",
                "loop_eligible", "asset_type", "audio_bus",
                "default_gain", "is_dialogue")
 AUDIO_EDIT_FIELDS = ("sample_rate", "channels")
+
+
+def _mono():
+    return _time.monotonic()
+
+
+def _reconcile_deployed(adapter, asset):
+    """After a failed transfer, ask the device whether it already holds
+    this asset's CURRENT revision (checksum match). A lost response is
+    not a lost deployment — reconcile before reporting failure."""
+    try:
+        entries = (adapter.assets() or {}).get("data", {}).get("assets", [])
+    except DeviceError:
+        return False
+    for e in entries:
+        if e.get("asset_id") != asset.id:
+            continue
+        on_dev = e.get("checksum_sha256") or (e.get("meta") or {}).get(
+            "checksum_sha256")
+        return bool(on_dev) and on_dev == asset.checksum_sha256
+    return False
 
 
 def _meta_payload(asset):
@@ -641,8 +663,17 @@ def api_transfer(asset_id):
     path = get_storage().path_for(asset.storage_path)
     if not os.path.exists(path):
         return jsonify(err(C.ERR_ASSET_MISSING, "local file missing")), 410
+    adapter = get_adapter(device)
+    corr = uuid.uuid4().hex[:12]
+    t0 = _mono()
+    log_event("asset_transfer", f"transfer started: {asset.name}",
+              device_id=device.id,
+              data={"asset_id": asset.id, "correlation_id": corr,
+                    "bytes": asset.file_size,
+                    "filename": asset.original_filename,
+                    "version": asset.version or 1})
     try:
-        result = get_adapter(device).upload_asset(path, {
+        result = adapter.upload_asset(path, {
             "asset_id": asset.id,
             "name": asset.name,
             "asset_type": asset.asset_type,
@@ -651,17 +682,40 @@ def api_transfer(asset_id):
             "width": asset.width or "",
             "height": asset.height or "",
             "duration_ms": int(asset.duration_sec * 1000) if asset.duration_sec else "",
+            "file_size": asset.file_size or "",
             "checksum_sha256": asset.checksum_sha256,
             "version": asset.version or 1,
-        })
+        }, correlation_id=corr)
     except DeviceError as e:
+        elapsed = round(_mono() - t0, 1)
+        # The runtime may have stored the asset before the response was
+        # lost (client timeout ≠ server failure) — reconcile against the
+        # device index before reporting a definitive failure.
+        rec = _reconcile_deployed(adapter, asset)
         log_event("api_error",
-                  f"transfer to {device.name} failed: {e}",
-                  severity="error", device_id=device.id)
+                  f"transfer to {device.name} failed: {e} "
+                  f"(reconciled={rec})",
+                  severity="error", device_id=device.id,
+                  data={"asset_id": asset.id, "correlation_id": corr,
+                        "elapsed_s": elapsed, "reconciled": rec,
+                        "error": str(e)})
+        if rec:
+            asset.sync_state = "synced"
+            db.session.commit()
+            return jsonify(ok({
+                "transferred": asset.id,
+                "device": {"id": device.id, "name": device.name},
+                "reconciled": True,
+                "detail": "response lost but the runtime already holds "
+                          "the current revision — marked deployed",
+            }))
         return jsonify(err(e.code,
                            f"transfer to {device.name} failed: {e}")), 502
+    elapsed = round(_mono() - t0, 1)
     log_event("checksum_verified", f"asset {asset.id} transferred to {device.name}",
-              device_id=device.id, data={"asset_id": asset.id})
+              device_id=device.id,
+              data={"asset_id": asset.id, "correlation_id": corr,
+                    "elapsed_s": elapsed})
     # the upload ack shipped current metadata with the file — the asset's
     # meta-sync bookkeeping is genuinely fresh now
     asset.sync_state = "synced"

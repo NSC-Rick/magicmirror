@@ -11,6 +11,8 @@ Never log secrets: this module is only called with operational context.
 """
 
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import threading
 import time
 import uuid
@@ -19,15 +21,26 @@ from pathlib import Path
 
 
 class EventManager:
-    def __init__(self, log_file=None, capacity=1000):
+    def __init__(self, log_file=None, capacity=1000,
+                 max_bytes=0, backup_count=0):
         self._events = []
         self._lock = threading.Lock()
         self._capacity = capacity
         self._seq = 0
         self._listeners = []
         self._log_file = Path(log_file) if log_file else None
+        self._handler = None
         if self._log_file:
             self._log_file.parent.mkdir(parents=True, exist_ok=True)
+            if max_bytes and backup_count:
+                # Bounded retention via RotatingFileHandler — the
+                # append-per-event writer below previously let
+                # runtime.log grow without limit (671MB in production).
+                h = RotatingFileHandler(
+                    self._log_file, maxBytes=int(max_bytes),
+                    backupCount=int(backup_count))
+                h.setFormatter(logging.Formatter("%(message)s"))
+                self._handler = h
 
     def add_listener(self, fn):
         """fn(entry) called synchronously per logged event, outside the
@@ -65,7 +78,15 @@ class EventManager:
                 fn(entry)
             except Exception:
                 pass
-        if self._log_file:
+        if self._handler:
+            try:
+                rec = logging.LogRecord(
+                    "mm.events", logging.INFO, "", 0,
+                    json.dumps(entry), None, None)
+                self._handler.emit(rec)
+            except Exception:
+                pass
+        elif self._log_file:
             try:
                 with open(self._log_file, "a") as f:
                     f.write(json.dumps(entry) + "\n")

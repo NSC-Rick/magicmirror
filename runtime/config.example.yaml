@@ -98,6 +98,10 @@ esp32:
 screenshot_enabled: true
 
 log_file: /home/pi/magicmirror/logs/runtime.log
+# Bounded event-log retention: rotate at log_max_mb, keep log_backups
+# archives. 0 disables rotation (unbounded — not recommended).
+log_max_mb: 10
+log_backups: 5
 max_upload_mb: 512
 
 # Optional auto-transitions (seconds idle before moving to target state)

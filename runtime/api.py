@@ -289,20 +289,82 @@ def create_api(runtime):
 
     @bp.route("/assets/upload", methods=["POST"])
     def asset_upload():
-        f = request.files.get("file")
+        corr = _correlation()
+        t0 = time.monotonic()
+        stage = "receive"
+        # Arrival is logged BEFORE the multipart body is touched —
+        # headers are already parsed, so a body that stalls or dies
+        # mid-transfer still leaves a diagnosable 'start' entry with no
+        # matching 'complete' (the 13:49 read-timeout incident was
+        # invisible precisely because nothing logged request arrival).
+        runtime.events.log(
+            "asset_upload_start", "asset upload request received",
+            correlation_id=corr,
+            data={"content_length": request.content_length,
+                  "remote": request.remote_addr})
+        try:
+            # request.files/request.form lazy-parse the whole body —
+            # the receive window ends when this returns.
+            f = request.files.get("file")
+            meta = request.form.to_dict()
+        except Exception as e:
+            runtime.events.log(
+                "asset_upload_failed", f"upload body parse failed: {e}",
+                severity="warning", correlation_id=corr,
+                data={"stage": stage,
+                      "elapsed_s": round(time.monotonic() - t0, 3)})
+            raise
         if not f or not f.filename:
             return fail(C.ERR_VALIDATION, "no file")
-        meta = request.form.to_dict()
+        t_received = time.monotonic()
         asset_id = meta.get("asset_id") or new_correlation_id()
         checksum = meta.pop("checksum_sha256", None)
         try:
+            expected_size = int(meta.pop("file_size", "") or "") or None
+        except (TypeError, ValueError):
+            expected_size = None
+        runtime.events.log(
+            "asset_upload_body",
+            f"upload body received for {asset_id}",
+            correlation_id=corr,
+            data={"asset_id": asset_id, "filename": f.filename,
+                  "bytes": request.content_length,
+                  "receive_s": round(t_received - t0, 3)})
+        if not runtime.assets.begin_upload(asset_id):
+            return fail(C.ERR_CONFLICT,
+                        f"upload already in progress for {asset_id}",
+                        409)
+        try:
+            stage = "validate"
             path, digest, size = runtime.assets.store(
-                f.stream, asset_id, f.filename, meta=meta, checksum=checksum)
+                f.stream, asset_id, f.filename, meta=meta,
+                checksum=checksum, expected_size=expected_size)
         except ValueError as e:
+            runtime.events.log(
+                "asset_upload_failed", f"upload validation failed: {e}",
+                severity="warning", correlation_id=corr,
+                data={"asset_id": asset_id, "stage": stage,
+                      "elapsed_s": round(time.monotonic() - t0, 3)})
             return fail(C.ERR_CHECKSUM_MISMATCH, str(e), 422)
-        runtime.events.log("checksum_verified",
-                           f"asset {asset_id} stored ({size} bytes)",
-                           correlation_id=_correlation())
+        except OSError as e:
+            runtime.events.log(
+                "asset_upload_failed", f"upload store failed: {e}",
+                severity="error", correlation_id=corr,
+                data={"asset_id": asset_id, "stage": "store",
+                      "elapsed_s": round(time.monotonic() - t0, 3)})
+            return fail(C.ERR_INTERNAL, f"store failed: {e}", 500)
+        finally:
+            runtime.assets.end_upload(asset_id)
+        t_done = time.monotonic()
+        runtime.events.log(
+            "asset_upload_complete",
+            f"asset {asset_id} stored ({size} bytes, checksum verified)",
+            correlation_id=corr,
+            data={"asset_id": asset_id, "filename": f.filename,
+                  "bytes": size, "checksum_verified": True,
+                  "receive_s": round(t_received - t0, 3),
+                  "validate_s": round(t_done - t_received, 3),
+                  "total_s": round(t_done - t0, 3)})
         # bake-mode deployments warm this asset's canvas at deploy time
         # rather than mid-scene on first play — a no-op otherwise.
         runtime.media.prebake_canvases(

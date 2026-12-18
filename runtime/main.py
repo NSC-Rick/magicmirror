@@ -45,7 +45,11 @@ class RuntimeContext:
         self.config = config
         self._boot_mono = time.monotonic()
         self._boot_wall = time.time()
-        self.events = EventManager(config.log_file)
+        self.events = EventManager(
+            config.log_file,
+            max_bytes=int(getattr(config, "log_max_mb", 0) or 0)
+            * 1024 * 1024,
+            backup_count=int(getattr(config, "log_backups", 0) or 0))
         # Operational resilience (v0.9): lifecycle journal first — it
         # records this boot against the previous run's termination, then
         # the PID lock guarantees one Runtime owns the mirror.
@@ -1097,6 +1101,10 @@ def main():
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    # Routine 200/304 access lines drown operational signal in the
+    # journal — Studio + Remote poll /status and /health on cadence.
+    # Errors (4xx/5xx + tracebacks) still surface.
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
     # `kill -USR1 <pid>` dumps every thread's Python stack to stderr
     # (journald) — zero-dependency deadlock forensics for the Pi.
     try:

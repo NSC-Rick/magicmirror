@@ -82,12 +82,58 @@ class RuntimeClient:
     def assets(self):
         return self._request("GET", "/assets")
 
-    def upload_asset(self, file_path, meta):
-        with open(file_path, "rb") as f:
-            files = {"file": (os.path.basename(file_path), f)}
-            return self._request(
-                "POST", "/assets/upload", files=files, data=meta, timeout=120
-            )
+    # Floor for the post-send response budget: even on pathological
+    # storage the runtime's store+checksum+index work is bounded, but
+    # larger payloads deserve headroom. 256 KiB/s is an extreme-
+    # degradation floor — 58MB→~4min, 250MB→~17min worst-case read wait.
+    _UPLOAD_READ_FLOOR_BPS = 256 * 1024
+
+    @staticmethod
+    def _multipart_stream(fields, file_path):
+        """multipart/form-data body as a generator + exact Content-Length —
+        requests would otherwise buffer the whole file in memory."""
+        boundary = "mm" + uuid.uuid4().hex
+        bnd = boundary.encode()
+        crlf = b"\r\n"
+        parts = []
+        for k, v in (fields or {}).items():
+            k = str(k).replace('"', "").replace("\r", "").replace("\n", "")
+            parts.append(
+                b"--" + bnd + crlf
+                + f'Content-Disposition: form-data; name="{k}"'.encode()
+                + crlf + crlf + str(v).encode("utf-8") + crlf)
+        fname = os.path.basename(file_path).replace('"', "")
+        head = (b"--" + bnd + crlf
+                + f'Content-Disposition: form-data; name="file"; '
+                  f'filename="{fname}"'.encode()
+                + crlf + b"Content-Type: application/octet-stream"
+                + crlf + crlf)
+        tail = crlf + b"--" + bnd + b"--" + crlf
+        fsize = os.path.getsize(file_path)
+        total = sum(len(p) for p in parts) + len(head) + fsize + len(tail)
+
+        def gen():
+            for p in parts:
+                yield p
+            yield head
+            with open(file_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(512 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+            yield tail
+        return gen(), total, f"multipart/form-data; boundary={boundary}"
+
+    def upload_asset(self, file_path, meta, correlation_id=None):
+        fsize = os.path.getsize(file_path)
+        body, length, ctype = self._multipart_stream(meta, file_path)
+        read_t = max(120, int(fsize // self._UPLOAD_READ_FLOOR_BPS))
+        return self._request(
+            "POST", "/assets/upload", data=body,
+            headers={"Content-Type": ctype, "Content-Length": str(length)},
+            timeout=(10, read_t), correlation_id=correlation_id,
+        )
 
     def play(self, asset_id=None, path=None, loop=False, media_type=None):
         payload = {"loop": bool(loop)}

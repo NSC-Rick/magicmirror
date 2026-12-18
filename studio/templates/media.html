@@ -185,7 +185,9 @@ async function load() {
       <td><div class="btn-row">
         <button class="btn sm" title="Edit" onclick="editAsset('${a.id}')">✎</button>
         <button class="btn sm" onclick='preview(${JSON.stringify(a.id)},${JSON.stringify(a.asset_type)},${JSON.stringify(a.name)})'>▶</button>
-        <button class="btn sm" onclick="transfer('${a.id}')">⇪ Pi</button>
+        <button class="btn sm" data-tx="${a.id}"
+                ${TX_IN_FLIGHT.has(a.id) ? 'disabled' : ''}
+                onclick="transfer('${a.id}')">${TX_IN_FLIGHT.has(a.id) ? '…' : '⇪ Pi'}</button>
         <button class="btn sm cyan" onclick="play('${a.id}')">Play</button>
         <button class="btn sm" title="Replace file (new revision, same asset id)"
                 onclick="replaceAsset('${a.id}')">⇄</button>
@@ -215,14 +217,39 @@ function preview(id, type, name) {
   prevModal.classList.add('open');
 }
 
+// In-flight transfer guard — one deployment per asset at a time; the
+// ⇪ Pi button disables and shows elapsed time while active.
+const TX_IN_FLIGHT = new Map();
 async function transfer(id) {
+  if (TX_IN_FLIGHT.has(id)) return;
   const dev = document.getElementById('f_device').value;
   const devName = document.getElementById('f_device')
     .selectedOptions[0]?.textContent || 'runtime';
-  try { const r = await post('/media/api/' + id + '/transfer',
-      {device_id: dev || undefined});
-    toast('Transferred to ' + ((r.device && r.device.name) || devName)); }
-  catch (e) { toast('Transfer failed: ' + e.message, 'err'); }
+  const btn = document.querySelector('[data-tx="' + id + '"]');
+  const t0 = Date.now();
+  TX_IN_FLIGHT.set(id, t0);
+  if (btn) { btn.disabled = true; btn.textContent = '0s'; }
+  const tick = setInterval(() => {
+    if (btn) btn.textContent = Math.round((Date.now() - t0) / 1000) + 's';
+  }, 1000);
+  try {
+    const r = await post('/media/api/' + id + '/transfer',
+        {device_id: dev || undefined});
+    const el = Math.round((Date.now() - t0) / 1000) + 's';
+    if (r.reconciled)
+      toast('Deployment verified on ' +
+            ((r.device && r.device.name) || devName) +
+            ' — response was lost but the Pi already had this revision');
+    else
+      toast('Transferred to ' +
+            ((r.device && r.device.name) || devName) + ' in ' + el);
+  } catch (e) {
+    toast('Transfer failed: ' + e.message, 'err');
+  } finally {
+    clearInterval(tick);
+    TX_IN_FLIGHT.delete(id);
+    load();   // refresh deployed/stale/sync badges
+  }
 }
 async function play(id) {
   const dev = document.getElementById('f_device').value;

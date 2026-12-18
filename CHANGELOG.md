@@ -5,6 +5,47 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Asset transfer reliability + unbounded runtime.log
+
+Intermittent 120 s read timeouts deploying a 58 MB clip to the Pi:
+the runtime never logged the POST, so the stall was invisible. Root
+cause could not be proven from evidence (Wi-Fi stall mid-body is most
+consistent with the device-disconnect event + silent journal), but the
+path had five confirmed defects, all corrected:
+
+- **No arrival diagnostics** — the upload body is parsed lazily; a
+  request that dies mid-transfer produced zero log lines. The handler
+  now logs `asset_upload_start` on arrival (before touching the body),
+  `asset_upload_body` after receive (bytes + receive_s), and
+  `asset_upload_complete`/`asset_upload_failed` with staged timings —
+  all carrying the Studio-issued X-Correlation-ID end to end.
+- **`.part` leakage + no truncation check** — a mid-read failure or
+  crash left scratch files; a short body was only caught by checksum.
+  `store()` now removes `.part` on ANY failure, verifies received size
+  against Studio's declared `file_size`, and boot sweeps stale `.part`.
+- **No in-flight dedup** — concurrent uploads of the same asset shared
+  one `.part` → corruption. Per-asset upload slots return 409.
+- **Whole-file memory buffering** — `requests` `files=` encoded the
+  entire 58 MB body in memory. `upload_asset` now streams a hand-rolled
+  multipart generator with an exact Content-Length, and uses a bounded
+  connect (10 s) + size-scaled read budget (≥120 s, floor 256 KiB/s).
+- **Blind timeout failure** — a response lost after the runtime stored
+  the asset reported failure while the device was actually deployed.
+  `api_transfer` now reconciles the runtime index (checksum match)
+  before reporting: reconciled → synced + `reconciled` flag in the
+  response; not-deployed → 502 with the original error.
+
+Studio UI: the ⇪ Pi button disables per-asset while a transfer runs,
+ticks elapsed seconds, reports success/reconciled/failure, and the
+list auto-refreshes deployed/stale badges on completion.
+
+Logging: `EventManager` now rotates runtime.log via
+RotatingFileHandler (config `log_max_mb` 10 / `log_backups` 5 —
+previously unbounded, reached ~671 MB). Werkzeug access logging is
+silenced to WARNING so routine 200 polling stops drowning the journal.
+
+`tests/test_asset_transfer.py` — 13 regression tests.
+
 ### Fixed — Media Library asset replacement losing Character/Category
 
 Replacing a video clip appeared to strip the asset's Character and

@@ -33,6 +33,11 @@ DEFAULTS = {
     "fullscreen": True,
     "display_env": {},           # extra env vars for the player process (X11/Wayland)
     "log_file": str(BASE_DIR / "logs" / "runtime.log"),
+    # Bounded event-log retention — runtime.log rotates at log_max_mb
+    # with log_backups archives (10MB + 5 x 10MB worst case). Set
+    # log_max_mb: 0 to restore unbounded append (not recommended).
+    "log_max_mb": 10,
+    "log_backups": 5,
     "state_timeouts": {          # optional auto-transitions, seconds
         "IDLE": {"seconds": 300, "to": "DEPARTING"},
     },
