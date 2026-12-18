@@ -197,6 +197,12 @@ class SpeechEngine:
         # legacy groups, keyed by sequence id
         self._sequences, self._seq_errors = validate_sequences(
             sequences or [])
+        # last-computed merged view for /speech/sequences — served when
+        # the engine lock is momentarily held by an activation (the
+        # director start path can block on subsystem calls); writes
+        # rebuild it while they already hold the lock
+        self._sequences_cache = []
+        self._refresh_sequences_cache()
         self._stop = threading.Event()
         self._ticker = None
         if auto_tick:
@@ -587,56 +593,75 @@ class SpeechEngine:
             return self._sequencer.status()
 
     # -- summoning sequences (standalone entities) ------------------------------
+    def _sequences_view(self):
+        """Specs merged with live progression state — caller holds the
+        lock (or is in __init__)."""
+        stat = self._sequencer.status()
+        refs = {}
+        for r in self._rules:
+            sid = r.get("sequence_id")
+            if sid:
+                refs.setdefault(sid, []).append(r["id"])
+        out = []
+        for spec in self._sequences.values():
+            members = sequence_effective_members(spec)
+            st = stat.get(spec["id"]) or {}
+            history = st.get("history") or []
+            done = [m for m in members if m in set(history)]
+            nxt = next((m for m in members
+                        if m not in set(history)), None)
+            pending = st.get("pending")
+            eos = st.get("eos_remaining_s") or 0
+            cd = st.get("cooldown_remaining_s") or 0
+            if pending:
+                phase = "running"
+            elif not spec.get("enabled"):
+                phase = "disabled"
+            elif eos > 0:
+                phase = "end_of_sequence_cooldown"
+            elif cd > 0:
+                phase = "cooldown"
+            elif nxt is None:
+                phase = "exhausted"   # only reachable for legacy
+                                      # specs — sequences reset
+                                      # after eos expiry
+            else:
+                phase = "ready"
+            out.append({**spec,
+                        "referenced_by": refs.get(spec["id"], []),
+                        "state": {
+                            "position": len(done),
+                            "length": len(members),
+                            "last_completed": history[-1]
+                                if history else None,
+                            "next": nxt,
+                            "pending": pending,
+                            "cooldown_remaining_s": cd,
+                            "eos_remaining_s": eos,
+                            "completed": nxt is None,
+                            "status": phase,
+                            "state_revision": st.get("revision")}})
+        return out
+
+    def _refresh_sequences_cache(self):
+        self._sequences_cache = self._sequences_view()
+
     def sequences(self):
-        """Sequence specs merged with live progression state — the
-        Studio/Remote management view."""
-        with self._lock:
-            stat = self._sequencer.status()
-            refs = {}
-            for r in self._rules:
-                sid = r.get("sequence_id")
-                if sid:
-                    refs.setdefault(sid, []).append(r["id"])
-            out = []
-            for spec in self._sequences.values():
-                members = sequence_effective_members(spec)
-                st = stat.get(spec["id"]) or {}
-                history = st.get("history") or []
-                done = [m for m in members if m in set(history)]
-                nxt = next((m for m in members
-                            if m not in set(history)), None)
-                pending = st.get("pending")
-                eos = st.get("eos_remaining_s") or 0
-                cd = st.get("cooldown_remaining_s") or 0
-                if pending:
-                    phase = "running"
-                elif not spec.get("enabled"):
-                    phase = "disabled"
-                elif eos > 0:
-                    phase = "end_of_sequence_cooldown"
-                elif cd > 0:
-                    phase = "cooldown"
-                elif nxt is None:
-                    phase = "exhausted"   # only reachable for legacy
-                                          # specs — sequences reset
-                                          # after eos expiry
-                else:
-                    phase = "ready"
-                out.append({**spec,
-                            "referenced_by": refs.get(spec["id"], []),
-                            "state": {
-                                "position": len(done),
-                                "length": len(members),
-                                "last_completed": history[-1]
-                                    if history else None,
-                                "next": nxt,
-                                "pending": pending,
-                                "cooldown_remaining_s": cd,
-                                "eos_remaining_s": eos,
-                                "completed": nxt is None,
-                                "status": phase,
-                                "state_revision": st.get("revision")}})
-            return out
+        """Sequence specs + live progression for Studio/Remote.
+
+        The engine lock is held across activation evaluation — and
+        request_activation runs the director start path, which can
+        block on subsystem calls for bounded periods. A management
+        read must never stall that long: bound the wait and serve the
+        last computed view (writes keep it current) instead of timing
+        out the Studio proxy."""
+        if not self._lock.acquire(timeout=0.75):
+            return self._sequences_cache
+        try:
+            self._refresh_sequences_cache()
+            return self._sequences_cache
+        finally:
+            self._lock.release()
 
     def set_sequences(self, seqs):
         clean, errors = validate_sequences(seqs)
@@ -654,6 +679,7 @@ class SpeechEngine:
                     "and cannot be removed" for sid in
                     sorted(dropped)]}
             self._sequences = clean
+            self._refresh_sequences_cache()
             self._persist()
             return {"sequences": list(clean.values()),
                     "count": len(clean)}
@@ -675,6 +701,7 @@ class SpeechEngine:
                 c["revision"] = (old.get("revision") or 0) + 1 \
                     if sig != old_sig else old.get("revision")
             self._sequences[c["id"]] = c
+            self._refresh_sequences_cache()
             self._persist()
             return {"sequence": c, "revision": c["revision"]}
 
@@ -690,6 +717,7 @@ class SpeechEngine:
                 return {"deleted": False, "reason": "referenced",
                         "rules": refs}
             del self._sequences[sid]
+            self._refresh_sequences_cache()
             self._persist()
             return {"deleted": True, "id": sid}
 
@@ -944,7 +972,8 @@ class SpeechEngine:
             self._rule_cooldowns = {
                 k: v for k, v in self._rule_cooldowns.items()
                 if k in {r["id"] for r in clean}}
-            self._push_grammar()
+            self._refresh_sequences_cache()   # referenced_by derives
+            self._push_grammar()              # from rules
             self._persist()
         return {"rules": self.rules(), "count": len(clean)}
 

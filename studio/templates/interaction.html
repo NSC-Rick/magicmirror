@@ -809,18 +809,59 @@ async function delRule(id) {
 }
 
 // -- Summoning sequences --------------------------------------------------
-let SEQS = [];                 // [{spec..., referenced_by, state}]
+let SEQS = null;               // last SUCCESSFULLY retrieved list —
+                               // never wiped by a failed fetch
+let seqStale = false;          // showing last-good data post-failure
+let seqLastOk = null;          // Date of last successful refresh
+let seqLastErr = null;         // last failure detail (diagnostics)
+let seqFails = 0;              // consecutive failures
+let seqReqGen = 0;             // response ordering guard
+let seqReqActive = false;      // overlap guard — one fetch at a time
 let seqMembers = [];           // members being edited (ordered ids)
 let editingSeqId = null;
 
 async function refreshSequences() {
-  try {
+  /* The 2 s refreshSpeech poll calls this — a slow device must not
+     stack overlapping fetches, and an older response must never
+     overwrite a newer one. */
+  if (seqReqActive) return;
+  seqReqActive = true;
+  const gen = ++seqReqGen;
+  const ctrl = new AbortController();   // bound the wait — a wedged
+  const timer = setTimeout(() => ctrl.abort(), 8000);  // device must
+  try {                                 // not pin seqReqActive forever
     const r = await api('/interaction/api/speech/sequences?device_id=' +
-      devSel.value);
+      devSel.value, {signal: ctrl.signal});
+    if (gen !== seqReqGen) return;      // superseded by a newer request
     SEQS = r.sequences || (r.data && r.data.sequences) || [];
-  } catch (e) { SEQS = null; }
-  renderSeqList();
+    seqStale = false;
+    seqFails = 0;
+    seqLastErr = null;
+    seqLastOk = new Date();
+    renderSeqList();
+    rebuildRuleSeqOptions();
+  } catch (e) {
+    if (gen !== seqReqGen) return;
+    /* transient failure — the sequence still exists on the device;
+       keep the last good list and mark it stale instead of blanking
+       the panel (the flicker defect). */
+    seqFails++;
+    seqStale = true;
+    seqLastErr = String((e && e.message) || e);
+    console.warn('[interaction] sequences refresh failed ' +
+      `(${seqFails}x):`, seqLastErr,
+      '| last success:', seqLastOk || 'never');
+    renderSeqList();
+  } finally {
+    clearTimeout(timer);
+    seqReqActive = false;
+  }
+}
+
+function rebuildRuleSeqOptions() {
   const sel = $('rule_seq');
+  if (document.activeElement === sel) return;  // don't rebuild under
+                                               // the operator's cursor
   const cur = sel.value;
   sel.innerHTML = '<option value="">— choose —</option>' +
     (SEQS || []).map(s =>
@@ -841,17 +882,27 @@ function seqStatusPill(s) {
 
 function renderSeqList() {
   const el = $('seqList');
+  const staleBanner = (seqStale && SEQS) ?
+    `<div class="badge warn" style="display:block;margin:4px 0;` +
+    `padding:6px 8px" title="${esc(seqLastErr || '')}">` +
+    `showing last known data — refresh failed at ` +
+    `${new Date().toLocaleTimeString()}` +
+    (seqLastOk ? ` (last good ${seqLastOk.toLocaleTimeString()})` : '') +
+    `</div>` : '';
   if (SEQS === null) {
-    el.innerHTML = '<div class="dim">sequence data unavailable — ' +
-      'the device may be offline</div>';
+    el.innerHTML = seqLastErr ?
+      '<div class="dim">sequence data unavailable — ' +
+      esc(seqLastErr) + '</div>' :
+      '<div class="dim">loading…</div>';
     return;
   }
   if (!SEQS.length) {
-    el.innerHTML = '<div class="dim">no summoning sequences configured' +
+    el.innerHTML = staleBanner +
+      '<div class="dim">no summoning sequences configured' +
       ' — create one, then target it from a voice rule above</div>';
     return;
   }
-  el.innerHTML = SEQS.map(s => {
+  el.innerHTML = staleBanner + SEQS.map(s => {
     const st = s.state || {};
     const members = sequence_members_list(s);
     const invalid = members.filter(m => expName(m) === m);

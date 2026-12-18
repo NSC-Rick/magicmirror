@@ -5,6 +5,32 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Summoning Sequences Studio display flicker
+
+A saved sequence intermittently "disappeared" from Studio with
+"sequence data unavailable — the device may be offline". Root cause:
+`refreshSequences()` nulled the list on ANY failed fetch — every
+transient proxy error/timeout blanked the panel until the next 2 s
+poll succeeded. Two real aggravators: the fetch had no timeout
+(overlapping polls could stack + resolve out of order), and
+`/speech/sequences` waited on the engine lock the activation path
+holds across `director.start` (subsystem calls can block past the
+5 s proxy timeout).
+
+- Studio: last-good list preserved on failure with a stale-data
+  badge (last successful refresh time + error detail); request
+  generation guard drops superseded responses; an in-flight guard
+  prevents overlapping fetches; an 8 s `AbortController` bounds the
+  wait; empty-list vs unavailable vs loading are distinct states;
+  the rule-target dropdown isn't rebuilt under focus; unsaved form
+  edits are untouched by refresh.
+- Runtime: `SpeechEngine.sequences()` now bounds the lock wait
+  (0.75 s) and serves a write-maintained cache — a management read
+  can never stall behind an activation's director start.
+- Studio logs proxy failures (`speech proxy call failed …`) instead
+  of silently surfacing 502s.
+- `tests/test_sequence_refresh_resilience.py` — 11 regression tests.
+
 ### Added — Summoning Sequences (Christmas MVP)
 
 First-class summoning sequence entities: a voice activation rule can

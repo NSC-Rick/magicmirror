@@ -6,6 +6,8 @@ detection tuning and simulation controls. Simulated provider output is
 always labelled simulated.
 """
 
+import logging
+
 from flask import Blueprint, jsonify, render_template, request
 
 from ..extensions import db
@@ -16,6 +18,7 @@ from shared import constants as C
 from shared.schemas import err, ok
 
 bp = Blueprint("interaction", __name__)
+log = logging.getLogger(__name__)
 
 
 def _semver(v):
@@ -183,6 +186,10 @@ def _speech_call(p, fn):
     try:
         return fn(ad), None
     except (DeviceError, AttributeError) as ex:
+        # surfaced to the page AND the Studio log — silent proxy
+        # failures made a transient timeout look like deleted data
+        log.warning("speech proxy call failed (%s): %s",
+                    getattr(fn, "__name__", "?"), ex)
         return None, (jsonify(err("device_error", str(ex))), 502)
 
 
