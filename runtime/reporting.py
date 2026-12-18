@@ -654,6 +654,13 @@ class ExecutionRecorder:
         ex["trigger"] = {
             "kind": (opener.get("trigger") or {}).get("kind", "unknown"),
             "source": (opener.get("trigger") or {}).get("source")}
+        trig = opener.get("trigger") or {}
+        if trig.get("sequence"):
+            # summoning-sequence invocation — arc position/revision
+            # rides the trigger block; absent on ordinary activations
+            ex["trigger"]["sequence"] = trig["sequence"]
+        if trig.get("theatrical"):
+            ex["trigger"]["theatrical"] = True
         if opener.get("experience"):
             ex["experience"] = opener["experience"]
         ex["definition_hash"] = opener.get("definition_hash")

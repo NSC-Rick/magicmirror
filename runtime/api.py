@@ -973,10 +973,68 @@ def create_api(runtime):
             return e
         p = request.get_json(force=True, silent=True) or {}
         res = runtime.speech.reset_group_history(p.get("group_id"))
+        if not res.get("reset") and res.get("reason") == "run_active":
+            return fail("run_active",
+                        "a sequence experience is in flight — abort it "
+                        "before resetting progression", 409)
         runtime.events.log("speech_groups_reset",
                            "encounter history reset",
                            correlation_id=_correlation(),
                            data={"group_id": p.get("group_id")})
+        return respond(res)
+
+    @bp.route("/speech/sequences", methods=["GET", "PUT", "POST"])
+    def speech_sequences():
+        """Standalone summoning sequences — specs + live progression."""
+        e = _speech()
+        if e:
+            return e
+        if request.method == "GET":
+            return respond({"sequences": runtime.speech.sequences()})
+        p = request.get_json(force=True, silent=True) or {}
+        if request.method == "PUT":
+            res = runtime.speech.set_sequences(
+                p.get("sequences") or [])
+        else:
+            res = runtime.speech.upsert_sequence(
+                p.get("sequence") or p)
+        if res.get("errors"):
+            return fail(C.ERR_VALIDATION, "; ".join(res["errors"]))
+        runtime.events.log("speech_sequences",
+                           "summoning sequences updated",
+                           correlation_id=_correlation())
+        return respond(res)
+
+    @bp.route("/speech/sequences/<sid>", methods=["DELETE"])
+    def speech_sequence_delete(sid):
+        e = _speech()
+        if e:
+            return e
+        res = runtime.speech.delete_sequence(sid)
+        if not res.get("deleted"):
+            if res.get("reason") == "referenced":
+                return fail("referenced",
+                            f"sequence '{sid}' is referenced by voice "
+                            f"rules {res.get('rules')} — retarget or "
+                            "delete those rules first", 409)
+            return fail(C.ERR_NOT_FOUND,
+                        f"sequence '{sid}' not found", 404)
+        return respond(res)
+
+    @bp.route("/speech/sequences/reset", methods=["POST"])
+    def speech_sequence_reset():
+        """Reset one sequence's progression + cooldowns — same engine
+        path as /speech/groups/reset; refuses while a run is active."""
+        e = _speech()
+        if e:
+            return e
+        p = request.get_json(force=True, silent=True) or {}
+        res = runtime.speech.reset_group_history(
+            p.get("sequence_id") or p.get("id"))
+        if not res.get("reset") and res.get("reason") == "run_active":
+            return fail("run_active",
+                        "a sequence experience is in flight — abort it "
+                        "before resetting progression", 409)
         return respond(res)
 
     @bp.route("/experiences/log", methods=["GET"])

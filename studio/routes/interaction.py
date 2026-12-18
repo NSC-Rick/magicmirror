@@ -318,3 +318,45 @@ def api_speech_groups_reset():
     if e:
         return e
     return jsonify(r)
+
+
+@bp.route("/api/speech/sequences", methods=["GET", "PUT", "POST"])
+def api_speech_sequences():
+    """Summoning sequences — specs + live progression state."""
+    if request.method == "GET":
+        r, e = _speech_call(request.args, lambda ad: ad.speech_sequences())
+        if e:
+            return e
+        return jsonify(r)
+    p = request.get_json(force=True, silent=True) or {}
+    if request.method == "PUT":
+        r, e = _speech_call(
+            p, lambda ad: ad.speech_set_sequences(
+                p.get("sequences") or []))
+    else:
+        r, e = _speech_call(
+            p, lambda ad: ad.speech_upsert_sequence(
+                p.get("sequence") or p))
+    if e:
+        return e
+    return jsonify(r)
+
+
+@bp.route("/api/speech/sequences/<sid>", methods=["DELETE"])
+def api_speech_sequence_delete(sid):
+    p = request.get_json(force=True, silent=True) or request.args
+    r, e = _speech_call(p, lambda ad: ad.speech_delete_sequence(sid))
+    if e:
+        return e
+    return jsonify(r)
+
+
+@bp.route("/api/speech/sequences/reset", methods=["POST"])
+def api_speech_sequence_reset():
+    """Reset one sequence's progression + cooldowns (confirmed UI op)."""
+    p = request.get_json(force=True, silent=True) or {}
+    r, e = _speech_call(
+        p, lambda ad: ad.speech_sequence_reset(p.get("sequence_id")))
+    if e:
+        return e
+    return jsonify(r)

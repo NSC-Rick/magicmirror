@@ -481,6 +481,7 @@ def test_console_poll_endpoints_all_ok(runtime_client):
                  "/interaction/status", "/speech/status",
                  "/audio/status", "/experiences",
                  "/speech/groups", "/speech/rules",
+                 "/speech/sequences",
                  "/reports?limit=8", "/network/status", "/characters"):
         r = runtime_client.get(f"{API}{path}", headers=AUTH)
         assert r.status_code == 200, path

@@ -198,12 +198,14 @@ async function pollFast() {
 }
 
 async function pollSlow() {
-  const [life, diag, itx, sp, au, exps, groups, rules, runs, net, chars] =
+  const [life, diag, itx, sp, au, exps, seqs, groups, rules, runs, net,
+         chars] =
     await Promise.all([
       api("/system/lifecycle"), api("/diagnostics"),
       api("/interaction/status"), api("/speech/status"),
       api("/audio/status"), api("/experiences"),
-      api("/speech/groups"), api("/speech/rules"),
+      api("/speech/sequences"), api("/speech/groups"),
+      api("/speech/rules"),
       api("/reports?limit=8"), api("/network/status"),
       api("/characters")]);
   const okc = okRes(life) || okRes(diag);
@@ -215,7 +217,7 @@ async function pollSlow() {
   tryRender(renderSpeech, okRes(sp) ? sp.body.data.speech : null);
   tryRender(renderAudio, okRes(au) ? au.body.data.audio : null);
   renderExpList(exps);
-  renderSeqList(groups, rules);
+  renderSeqList(seqs, groups, rules);
   renderRunList(runs);
   tryRender(renderNet, okRes(net) ? net.body.data.network : null);
   if (okRes(chars))
@@ -520,75 +522,178 @@ function fetchRunResult(expId, tries) {
   });
 }
 
-/* ---------------- render: voice activation rules + sequences ---------------- */
+/* ---------------- render: summoning sequences + voice rules ------------- */
 
-function renderSeqList(g, r) {
-  /* Failure state is explicit — never leave "loading…" standing.
-     Rules carry the data; groups only add live sequence state. */
-  if (!okRes(g) && !okRes(r)) {
+const expName = (id) =>
+  (window.__expNames || {})[id] || id || "—";
+
+function renderSeqList(s, g, r) {
+  /* Two read-only sections: standalone summoning sequences (specs +
+     live progression + reset) and voice activation rules (phrase
+     reference). Legacy inline group rules render alongside sequences.
+     Failure states are explicit — never leave "loading…" standing. */
+  const seqs = okRes(s) ? s.body.data.sequences : null;
+  const rules = okRes(r) ? r.body.data.rules : null;
+  const groups = okRes(g) ? g.body.data.groups : null;
+  if (seqs == null && rules == null) {
+    $("seqList").innerHTML =
+      '<div class="dim pad">summoning data unavailable' +
+      httpNote((s && s.status) || (r && r.status)) +
+      ' — tap Refresh</div>';
     $("voiceRules").innerHTML =
-      '<div class="dim pad">voice activation data unavailable'
-      + httpNote((g && g.status) || (r && r.status))
-      + ' — tap Refresh</div>';
+      '<div class="dim pad">voice rules unavailable — tap Refresh</div>';
     return;
   }
-  renderVoiceRules(okRes(r) ? r.body.data.rules : null,
-                   okRes(g) ? g.body.data.groups : null);
+  renderSequences(seqs || [], rules || [], groups || {});
+  renderVoiceRules(rules, groups);
+}
+
+function seqPhrasesHtml(ruleRefs) {
+  /* The exact phrases to speak — primary prominent, alternates
+     expandable. Phrases live on the rules that target the sequence. */
+  const enabled = ruleRefs.filter(r => r.enabled !== false);
+  if (!enabled.length)
+    return '<div class="dim">no enabled voice rule targets this ' +
+      'sequence</div>';
+  return enabled.map(r => {
+    const alts = (r.phrases || []).filter(Boolean);
+    return '<div class="vr-phrase">&ldquo;' + esc(r.phrase || "—") +
+      '&rdquo;</div>' +
+      (alts.length
+        ? '<details class="vr-alts"><summary>' + alts.length +
+          ' alternative phrase' + (alts.length > 1 ? "s" : "") +
+          '</summary>' +
+          alts.map(p => '<div class="vr-alt">&ldquo;' + esc(p) +
+            '&rdquo;</div>').join('') + '</details>'
+        : '');
+  }).join('');
+}
+
+function renderSequences(seqs, rules, groups) {
+  const el = $("seqList");
+  // legacy inline group rules render as sequences too — same state shape
+  const legacy = rules.filter(r => r.group && r.group.id &&
+                                   r.enabled !== false);
+  if (!seqs.length && !legacy.length) {
+    el.innerHTML = '<div class="dim pad">No summoning sequences ' +
+      'configured — sequences are managed in Studio.</div>';
+    return;
+  }
+  el.innerHTML = "";
+  for (const s of seqs) {
+    const st = s.state || {};
+    const members = (s.members || [])
+      .concat(s.terminal_experience_id ? [s.terminal_experience_id] : []);
+    const done = new Set();
+    let hist = st.position || 0;
+    for (let i = 0; i < hist && i < members.length; i++)
+      done.add(members[i]);
+    let dots = "";
+    for (const m of members) {
+      const cls = done.has(m) ? "done"
+        : (st.pending && st.pending.exp_id === m ? "pend" : "avail");
+      dots += '<span class="seq-dot ' + cls + '" title="' +
+        esc(expName(m)) + '"></span>';
+    }
+    const ruleRefs = rules.filter(r => r.sequence_id === s.id);
+    const status = st.status || "ready";
+    const statusTxt = {
+      ready: "Ready", running: "Running",
+      cooldown: "Inter-summon cooldown",
+      end_of_sequence_cooldown: "End-of-sequence cooldown",
+      exhausted: "Complete", disabled: "Disabled"}[status] || status;
+    const div = document.createElement("div");
+    div.className = "vr-item";
+    div.innerHTML =
+      '<div class="vr-head"><span class="vr-name">' +
+      esc(s.name || s.id) + '</span>' +
+      '<span class="pill ' + (s.enabled !== false ? "ok" : "") + '">' +
+      (s.enabled !== false ? "enabled" : "disabled") + '</span></div>' +
+      (s.description ? '<div class="vr-desc dim">' +
+        esc(s.description) + '</div>' : '') +
+      seqPhrasesHtml(ruleRefs) +
+      '<div class="vr-meta">' +
+      '<div class="vr-row"><span>Progress</span><b>' +
+        (st.position || 0) + ' of ' + (st.length || members.length) +
+        ' completed</b></div>' +
+      (st.last_completed
+        ? '<div class="vr-row"><span>Last</span><b>' +
+          esc(expName(st.last_completed)) + '</b></div>' : '') +
+      (st.next
+        ? '<div class="vr-row"><span>Next</span><b>' +
+          esc(expName(st.next)) + '</b></div>' : '') +
+      '<div class="vr-row"><span>Status</span><b>' +
+        esc(statusTxt) +
+        (st.cooldown_remaining_s > 0 ? ' · ' +
+          Math.ceil(st.cooldown_remaining_s) + 's' : '') +
+        (st.eos_remaining_s > 0 ? ' · ' +
+          Math.ceil(st.eos_remaining_s) + 's' : '') +
+        '</b></div>' +
+      '</div>' +
+      '<div class="vr-seq"><div class="seq-prog">' +
+      (dots || '<span class="dim">—</span>') +
+      '<button class="btn ghost sm vr-reset" data-sid="' +
+      esc(s.id) + '" data-kind="seq">Reset</button></div></div>';
+    el.appendChild(div);
+  }
+  for (const r of legacy) {
+    // legacy inline group spec — same dots/progress from /speech/groups
+    const g = groups[r.group.id] || {};
+    const members = r.group.members || [];
+    const hist = new Set(g.history || []);
+    let dots = "";
+    for (const m of members) {
+      const cls = hist.has(m) ? "done"
+        : (g.pending && g.pending.exp_id === m ? "pend" : "avail");
+      dots += '<span class="seq-dot ' + cls + '" title="' +
+        esc(expName(m)) + '"></span>';
+    }
+    const div = document.createElement("div");
+    div.className = "vr-item";
+    div.innerHTML =
+      '<div class="vr-head"><span class="vr-name">' +
+      esc(r.name || r.id) + '</span>' +
+      '<span class="pill">inline</span></div>' +
+      seqPhrasesHtml([r]) +
+      '<div class="vr-meta">' +
+      '<div class="vr-row"><span>Progress</span><b>' +
+        hist.size + ' of ' + members.length + ' completed</b></div>' +
+      (g.cooldown_remaining_s > 0
+        ? '<div class="vr-row"><span>Cooldown</span><b>' +
+          Math.ceil(g.cooldown_remaining_s) + 's</b></div>' : '') +
+      '</div>' +
+      '<div class="vr-seq"><div class="seq-prog">' + dots +
+      '<button class="btn ghost sm vr-reset" data-sid="' +
+      esc(r.group.id) + '" data-kind="group">Reset</button></div></div>';
+    el.appendChild(div);
+  }
+  el.querySelectorAll(".vr-reset").forEach(b => {
+    b.onclick = () => seqReset(b.dataset.sid, b.dataset.kind, b);
+  });
 }
 
 function renderVoiceRules(rules, groups) {
-  /* Read-only operator view of enabled activation rules — phrases,
-     targets, cooldowns — plus live sequence progress where a rule
-     carries a group spec. Management stays in Studio. */
+  /* Standalone experience-targeted rules — the operator's phrase
+     reference. Sequence-targeted rules appear in the section above. */
   const el = $("voiceRules");
   if (rules == null) {
     el.innerHTML = '<div class="dim pad">voice rules unavailable ' +
       '— tap Refresh</div>';
     return;
   }
-  const enabled = rules.filter(r => r.enabled !== false);
-  if (!enabled.length) {
-    el.innerHTML = '<div class="dim pad">No enabled voice activation ' +
-      'rules — rules are managed in Studio.</div>';
+  const standalone = rules.filter(r => r.enabled !== false &&
+    !r.sequence_id && !(r.group && r.group.id));
+  if (!standalone.length) {
+    el.innerHTML = '<div class="dim pad">No standalone voice ' +
+      'activation rules enabled.</div>';
     return;
   }
-  const names = window.__expNames || {};
-  const expName = (id) => names[id] || id || "—";
   el.innerHTML = "";
-  for (const r of enabled) {
+  for (const r of standalone) {
     const rs = r.required_state;
     const rsTxt = Array.isArray(rs) && rs.length ? rs.join(" or ")
       : "any";
     const alts = (r.phrases || []).filter(Boolean);
-    let seq = "";
-    if (r.group && r.group.id) {
-      const g = (groups || {})[r.group.id] || {};
-      const members = r.group.members || [];
-      const done = new Set(g.history || []);
-      const remaining = members.filter(m => !done.has(m));
-      let dots = "";
-      for (const m of members) {
-        const cls = done.has(m) ? "done"
-          : (g.pending && g.pending.exp_id === m ? "pend" : "avail");
-        dots += '<span class="seq-dot ' + cls + '" title="' +
-          esc(expName(m)) + '"></span>';
-      }
-      const cd = g.cooldown_remaining_s || 0;
-      const ucd = g.unavailable_cooldown_remaining_s || 0;
-      seq =
-        '<div class="vr-seq"><div class="seq-prog">' +
-        (dots || '<span class="dim">—</span>') +
-        '<button class="btn ghost sm vr-reset" data-gid="' +
-        esc(r.group.id) + '">Reset</button></div>' +
-        '<div class="seq-meta">sequence "' + esc(r.group.id) + '" · ' +
-        (g.history || []).length + ' done · ' + remaining.length +
-        ' remaining' +
-        (g.pending ? ' · pending: ' + esc(expName(g.pending.exp_id)) : '') +
-        (cd > 0 ? ' · cooldown ' + Math.ceil(cd) + 's' : '') +
-        (ucd > 0 ? ' · unavailable cd ' + Math.ceil(ucd) + 's' : '') +
-        (r.group.mode ? ' · ' + esc(r.group.mode) : '') +
-        '</div></div>';
-    }
     const div = document.createElement("div");
     div.className = "vr-item";
     div.innerHTML =
@@ -611,16 +716,14 @@ function renderVoiceRules(rules, groups) {
         (r.cooldown_s || 0) + 's</b></div>' +
       '<div class="vr-row"><span>Required state</span><b>' +
         esc(rsTxt) + '</b></div>' +
-      '</div>' + seq;
+      '</div>';
     el.appendChild(div);
   }
-  el.querySelectorAll(".vr-reset").forEach(b => {
-    b.onclick = () => seqReset(b.dataset.gid, b);
-  });
 }
 
-async function seqReset(gid, btn) {
-  // two-tap confirmation — resetting sequence history is deliberate
+async function seqReset(sid, kind, btn) {
+  // two-tap confirmation — resetting progression is deliberate;
+  // refused server-side (409) while a sequence run is in flight
   if (btn.dataset.arm !== "1") {
     btn.dataset.arm = "1";
     btn.textContent = "Tap again to confirm";
@@ -629,8 +732,10 @@ async function seqReset(gid, btn) {
     return;
   }
   btn.dataset.arm = "0"; btn.textContent = "Reset";
-  const d = await cmd("/speech/groups/reset", {group_id: gid});
-  if (d) setMsg($("actMsg"), "sequence '" + gid + "' reset", "okm");
+  const d = kind === "seq"
+    ? await cmd("/speech/sequences/reset", {sequence_id: sid})
+    : await cmd("/speech/groups/reset", {group_id: sid});
+  if (d) setMsg($("actMsg"), "sequence '" + sid + "' reset", "okm");
   pollSlow();
 }
 

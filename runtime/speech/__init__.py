@@ -29,7 +29,8 @@ def create_speech_engine(cfg=None, rules=None, pcm_source=None,
                          events_log=None, on_director_event=None,
                          playback_active=None, experience_active=None,
                          runtime_state=None, request_activation=None,
-                         persist_cb=None, groups_state=None):
+                         persist_cb=None, groups_state=None,
+                         sequences=None):
     """Runtime wiring entry point."""
     return SpeechEngine(cfg=cfg or {}, rules=rules,
                         pcm_source=pcm_source, events_log=events_log,
@@ -39,4 +40,5 @@ def create_speech_engine(cfg=None, rules=None, pcm_source=None,
                         runtime_state=runtime_state,
                         request_activation=request_activation,
                         persist_cb=persist_cb,
-                        groups_state=groups_state)
+                        groups_state=groups_state,
+                        sequences=sequences)

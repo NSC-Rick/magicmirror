@@ -43,6 +43,10 @@ RULE_DEFAULTS = {
     "group": None,                 # optional experience-sequence spec —
                                    # {id, members[], mode, wrap,
                                    #  cooldown_s, unavailable_*}
+    "target_type": "experience",   # experience | sequence
+    "sequence_id": None,           # standalone summoning sequence ref —
+                                   # resolves through the sequence
+                                   # store at activation time
 }
 
 _RULE_BOUNDS = {
@@ -140,8 +144,18 @@ def validate_rule(rule):
         errors.append(f"rule '{rid}': required_state must be a state "
                       f"name, list, 'any' or null")
         clean["required_state"] = None
+    seq_id = rule.get("sequence_id")
+    seq_id = str(seq_id).strip() if seq_id else None
+    clean["sequence_id"] = seq_id or None
+    # target type is derived, not freeform — a sequence ref makes the
+    # rule sequence-targeted; everything else stays an experience rule
+    # (a legacy inline `group` spec still overrides at activation time)
+    clean["target_type"] = "sequence" if seq_id else "experience"
     exp = rule.get("experience_id") or rule.get("target")
-    if not exp:
+    if not exp and not seq_id:
+        # sequence-targeted rules resolve their member at activation;
+        # every other target shape still needs an experience id —
+        # same requirement the pre-sequence rules enforced
         errors.append(f"rule '{rid}' needs an experience_id target")
     clean["experience_id"] = str(exp or "")
     sc = rule.get("scene_id")

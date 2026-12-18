@@ -592,6 +592,40 @@ class SimulatedRuntime:
         return ok({**self.speech.reset_group_history(group_id),
                    "simulated": True})
 
+    def speech_sequences(self):
+        return ok({"sequences": self.speech.sequences(),
+                   "simulated": True})
+
+    def speech_set_sequences(self, sequences):
+        res = self.speech.set_sequences(sequences)
+        if res.get("errors"):
+            return err("validation_error", "; ".join(res["errors"]))
+        return ok({**res, "simulated": True})
+
+    def speech_upsert_sequence(self, sequence):
+        res = self.speech.upsert_sequence(sequence)
+        if res.get("errors"):
+            return err("validation_error", "; ".join(res["errors"]))
+        return ok({**res, "simulated": True})
+
+    def speech_delete_sequence(self, sid):
+        res = self.speech.delete_sequence(sid)
+        if not res.get("deleted"):
+            if res.get("reason") == "referenced":
+                return err("referenced",
+                           f"sequence '{sid}' is referenced by voice "
+                           f"rules {res.get('rules')}")
+            return err("not_found", f"sequence '{sid}' not found")
+        return ok({**res, "simulated": True})
+
+    def speech_sequence_reset(self, sid):
+        res = self.speech.reset_group_history(sid)
+        if not res.get("reset") and res.get("reason") == "run_active":
+            return err("run_active",
+                       "a sequence experience is in flight — abort it "
+                       "before resetting progression")
+        return ok({**res, "simulated": True})
+
     def speech_test(self, text):
         return ok({**self.speech.test_match(text), "simulated": True})
 

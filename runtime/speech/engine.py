@@ -32,7 +32,8 @@ from shared import constants as C
 from .providers import make_speech_provider
 from .rules import (default_rules, grammar_phrases, match_transcript,
                     normalize_text, validate_rule, validate_rules)
-from .sequencer import ExperienceSequencer
+from .sequencer import (ExperienceSequencer, sequence_to_group,
+                        sequence_effective_members, validate_sequences)
 
 log = logging.getLogger("runtime.speech")
 
@@ -131,7 +132,7 @@ class SpeechEngine:
                  experience_active=None, runtime_state=None,
                  request_activation=None, on_director_event=None,
                  now=None, auto_tick=True, persist_cb=None,
-                 groups_state=None, rng=None):
+                 groups_state=None, rng=None, sequences=None):
         self._lock = threading.RLock()
         self._events = events_log
         self._director_event = on_director_event
@@ -190,6 +191,12 @@ class SpeechEngine:
         self._sequencer = ExperienceSequencer(now=self._now, rng=rng)
         if groups_state:
             self._sequencer.restore(groups_state)
+        # standalone summoning sequences (summoning MVP) — first-class
+        # entities referenced by rules via sequence_id; runtime state
+        # (history/cooldowns) lives in the same sequencer snapshot as
+        # legacy groups, keyed by sequence id
+        self._sequences, self._seq_errors = validate_sequences(
+            sequences or [])
         self._stop = threading.Event()
         self._ticker = None
         if auto_tick:
@@ -380,40 +387,47 @@ class SpeechEngine:
                     "reason": "partial", **base}
         reason = self._eligibility(rule, confidence)
         if reason:
-            self._last_match = {"matched": True, "reason": reason,
-                                **base}
-            if not dry_run:
-                self._counters["rejections"] += 1
-                self._emit("speech.activation.rejected",
-                           {**base, "reason": reason})
-                self._record_journal(
-                    "rejected", {**base, "reason": reason})
-            return {"matched": True, "activated": False,
-                    "reason": reason, **base}
-        # experience sequencing (P1b) — a group-bearing rule resolves
-        # WHICH encounter launches here: next-in-sequence / random
-        # pick, or the theatrical 'unavailable' experience during
-        # cooldown/exhaustion. Selection evidence rides the events so
-        # Run Reports show candidates, reason, history and cooldown.
+            return self._reject_activation(base, reason, dry_run)
+        # experience sequencing — a rule resolves WHICH encounter
+        # launches here. Two shapes share the sequencer: a legacy
+        # inline `group` spec, or a standalone sequence referenced by
+        # sequence_id. Selection evidence rides the events so Run
+        # Reports show candidates, reason, history and cooldown.
         sel = None
-        target = rule["experience_id"]
-        if rule.get("group"):
-            sel = self._sequencer.select(rule["group"])
+        seq = None
+        group = rule.get("group")
+        if rule.get("sequence_id"):
+            spec = self._sequences.get(rule["sequence_id"])
+            if spec is None:
+                return self._reject_activation(
+                    base, "sequence_missing", dry_run)
+            if not spec.get("enabled"):
+                return self._reject_activation(
+                    base, "sequence_disabled", dry_run)
+            group = sequence_to_group(spec)
+            seq = {"id": spec["id"], "name": spec["name"],
+                   "revision": spec["revision"],
+                   "length": len(sequence_effective_members(spec)),
+                   "terminal_experience_id":
+                       spec.get("terminal_experience_id")}
+        if group:
+            sel = self._sequencer.select(group)
             base["group"] = sel
+            if seq is not None:
+                seq["position"] = len(sel.get("history") or [])
+                seq["terminal"] = bool(
+                    seq.get("terminal_experience_id") and
+                    sel["selected"] == seq["terminal_experience_id"])
+                base["sequence"] = seq
             if sel["selected"] is None:
-                reason = f"group_{sel['reason']}"
-                self._last_match = {"matched": True, "reason": reason,
-                                    **base}
-                if not dry_run:
-                    self._counters["rejections"] += 1
-                    self._emit("speech.activation.rejected",
-                               {**base, "reason": reason})
-                    self._record_journal(
-                        "rejected", {**base, "reason": reason})
-                return {"matched": True, "activated": False,
-                        "reason": reason, **base}
+                return self._reject_activation(
+                    base, f"sequence_{sel['reason']}"
+                    if seq is not None else f"group_{sel['reason']}",
+                    dry_run)
             target = sel["selected"]
             base["experience_id"] = target
+        else:
+            target = rule["experience_id"]
         if dry_run:
             return {"matched": True, "activated": False,
                     "would_activate": True, **base}
@@ -425,7 +439,8 @@ class SpeechEngine:
              "normalized": normalized, "confidence": confidence,
              "score": m["score"],
              "group_id": (sel or {}).get("group_id"),
-             "theatrical": bool((sel or {}).get("theatrical"))})
+             "theatrical": bool((sel or {}).get("theatrical")),
+             "sequence": seq})
         result = result or {}
         if result.get("outcome") == "activated":
             now = self._now()
@@ -447,7 +462,7 @@ class SpeechEngine:
                 if sel.get("theatrical"):
                     self._sequencer.mark_unavailable_shown(
                         sel["group_id"],
-                        rule["group"].get(
+                        (group or {}).get(
                             "unavailable_cooldown_s", 120))
                 self._persist()
             self._counters["activations"] += 1
@@ -457,6 +472,7 @@ class SpeechEngine:
             return {"matched": True, "activated": True,
                     "exec_id": result.get("exec_id"), **base}
         reason = result.get("reason") or "director_rejected"
+        self._last_match = {"matched": True, "reason": reason, **base}
         self._counters["rejections"] += 1
         self._emit("speech.activation.rejected",
                    {**base, "reason": reason,
@@ -464,6 +480,19 @@ class SpeechEngine:
         self._record_journal("rejected", {**base, "reason": reason})
         return {"matched": True, "activated": False, "reason": reason,
                 **base}
+
+    def _reject_activation(self, base, reason, dry_run=False):
+        """Shared rejection path — last-match bookkeeping, bounded
+        journal/event records (these spawn voice_activation report
+        records without creating experience runs)."""
+        self._last_match = {"matched": True, "reason": reason, **base}
+        if not dry_run:
+            self._counters["rejections"] += 1
+            self._emit("speech.activation.rejected",
+                       {**base, "reason": reason})
+            self._record_journal("rejected", {**base, "reason": reason})
+        return {"matched": True, "activated": False,
+                "reason": reason, **base}
 
     def _eligibility(self, rule, confidence):
         """Everything between 'phrase matched' and 'director.start' —
@@ -507,7 +536,10 @@ class SpeechEngine:
             res = self._sequencer.note_terminal(eid, outcome)
             if not res:
                 return
-            if res["recorded"] == "completed":
+            if res["recorded"] == "completed" and not res.get("eos"):
+                # inter-summon cooldown — skipped when the completed
+                # member closed the sequence (the eos window governs
+                # instead, so the two never stack)
                 grp = self._group_cfg(res["gid"])
                 self._sequencer.mark_completed(
                     res["gid"], (grp or {}).get("cooldown_s", 0))
@@ -515,17 +547,35 @@ class SpeechEngine:
                 "group_id": res["gid"],
                 "experience_id": res["exp_id"],
                 "exec_id": eid, "outcome": outcome,
-                "recorded": res["recorded"]})
+                "recorded": res["recorded"],
+                "end_of_sequence": bool(res.get("eos"))})
             self._persist()
 
     def _group_cfg(self, gid):
-        return next((r["group"] for r in self._rules
-                     if (r.get("group") or {}).get("id") == gid), None)
+        # inline rule groups first, then standalone sequences (a
+        # sequence id IS a group id inside the sequencer)
+        grp = next((r["group"] for r in self._rules
+                    if (r.get("group") or {}).get("id") == gid), None)
+        if grp is not None:
+            return grp
+        spec = self._sequences.get(gid)
+        return sequence_to_group(spec) if spec else None
 
     def reset_group_history(self, group_id=None):
-        """Operator reset — Studio clears encounter history (all groups
-        or one). Persists so restart preserves the reset."""
+        """Operator reset — clears encounter history AND cooldowns (all
+        groups/sequences or one). Refused while a sequence run is in
+        flight: the pending exec's terminal event would resolve against
+        a wiped state. Persists so restart preserves the reset."""
         with self._lock:
+            stat = self._sequencer.status()
+            pending = (stat.get(group_id) or {}).get("pending") \
+                if group_id is not None else next(
+                    (s["pending"] for s in stat.values()
+                     if s.get("pending")), None)
+            if pending:
+                return {"reset": False, "group_id": group_id,
+                        "reason": "run_active",
+                        "pending": pending}
             self._sequencer.reset(group_id)
             self._emit("speech.sequence_reset",
                        {"group_id": group_id})
@@ -535,6 +585,113 @@ class SpeechEngine:
     def group_status(self):
         with self._lock:
             return self._sequencer.status()
+
+    # -- summoning sequences (standalone entities) ------------------------------
+    def sequences(self):
+        """Sequence specs merged with live progression state — the
+        Studio/Remote management view."""
+        with self._lock:
+            stat = self._sequencer.status()
+            refs = {}
+            for r in self._rules:
+                sid = r.get("sequence_id")
+                if sid:
+                    refs.setdefault(sid, []).append(r["id"])
+            out = []
+            for spec in self._sequences.values():
+                members = sequence_effective_members(spec)
+                st = stat.get(spec["id"]) or {}
+                history = st.get("history") or []
+                done = [m for m in members if m in set(history)]
+                nxt = next((m for m in members
+                            if m not in set(history)), None)
+                pending = st.get("pending")
+                eos = st.get("eos_remaining_s") or 0
+                cd = st.get("cooldown_remaining_s") or 0
+                if pending:
+                    phase = "running"
+                elif not spec.get("enabled"):
+                    phase = "disabled"
+                elif eos > 0:
+                    phase = "end_of_sequence_cooldown"
+                elif cd > 0:
+                    phase = "cooldown"
+                elif nxt is None:
+                    phase = "exhausted"   # only reachable for legacy
+                                          # specs — sequences reset
+                                          # after eos expiry
+                else:
+                    phase = "ready"
+                out.append({**spec,
+                            "referenced_by": refs.get(spec["id"], []),
+                            "state": {
+                                "position": len(done),
+                                "length": len(members),
+                                "last_completed": history[-1]
+                                    if history else None,
+                                "next": nxt,
+                                "pending": pending,
+                                "cooldown_remaining_s": cd,
+                                "eos_remaining_s": eos,
+                                "completed": nxt is None,
+                                "status": phase,
+                                "state_revision": st.get("revision")}})
+            return out
+
+    def set_sequences(self, seqs):
+        clean, errors = validate_sequences(seqs)
+        if errors:
+            return {"errors": errors}
+        with self._lock:
+            # a bulk replace that would drop a referenced sequence gets
+            # the same protection as delete — no orphaned rules
+            refs = {r["sequence_id"] for r in self._rules
+                    if r.get("sequence_id")}
+            dropped = refs - set(clean)
+            if dropped:
+                return {"errors": [
+                    f"sequence '{sid}' is referenced by a voice rule "
+                    "and cannot be removed" for sid in
+                    sorted(dropped)]}
+            self._sequences = clean
+            self._persist()
+            return {"sequences": list(clean.values()),
+                    "count": len(clean)}
+
+    def upsert_sequence(self, spec):
+        from .sequencer import validate_sequence
+        c, errs = validate_sequence(spec)
+        if errs:
+            return {"errors": errs}
+        with self._lock:
+            old = self._sequences.get(c["id"])
+            # revision auto-bump: any spec change (excluding the
+            # revision field itself) increments it — deterministic for
+            # run reports and remote display
+            if old is not None:
+                sig = {k: v for k, v in c.items() if k != "revision"}
+                old_sig = {k: v for k, v in old.items()
+                           if k != "revision"}
+                c["revision"] = (old.get("revision") or 0) + 1 \
+                    if sig != old_sig else old.get("revision")
+            self._sequences[c["id"]] = c
+            self._persist()
+            return {"sequence": c, "revision": c["revision"]}
+
+    def delete_sequence(self, sid):
+        with self._lock:
+            if sid not in self._sequences:
+                return {"deleted": False, "reason": "not_found"}
+            refs = [r["id"] for r in self._rules
+                    if r.get("sequence_id") == sid]
+            if refs:
+                # referenced by active rules — refusing is cheaper than
+                # an orphan that rejects every summon
+                return {"deleted": False, "reason": "referenced",
+                        "rules": refs}
+            del self._sequences[sid]
+            self._persist()
+            return {"deleted": True, "id": sid}
 
     # -- interaction sessions (reserved 'interaction' mode) -------------------------
     def begin_interaction(self, spec=None, session=None, exec_id=None,
@@ -765,6 +922,8 @@ class SpeechEngine:
                 self._persist_cb({"config": dict(self._cfg),
                                   "mode": self.mode,
                                   "rules": list(self._rules),
+                                  "sequences":
+                                      list(self._sequences.values()),
                                   # encounter history/cooldowns survive
                                   # restart — reset is an operator act
                                   "groups":
@@ -864,6 +1023,7 @@ class SpeechEngine:
                 "cooldown_until": self._cooldown_until,
                 "config_errors": self._cfg_errors,
                 "rule_errors": self._rule_errors,
+                "sequence_errors": self._seq_errors,
                 "config": dict(self._cfg),
                 "last_event": self._last_event}
 

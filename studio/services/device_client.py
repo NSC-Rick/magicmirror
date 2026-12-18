@@ -349,6 +349,26 @@ class RuntimeClient:
         return self._request("POST", "/speech/groups/reset",
                              json={"group_id": group_id})
 
+    def speech_sequences(self):
+        return self._request("GET", "/speech/sequences")
+
+    def speech_set_sequences(self, sequences):
+        return self._request("PUT", "/speech/sequences",
+                             json={"sequences": sequences})
+
+    def speech_upsert_sequence(self, sequence):
+        return self._request("POST", "/speech/sequences",
+                             json={"sequence": sequence})
+
+    def speech_delete_sequence(self, sid):
+        from urllib.parse import quote
+        return self._request(
+            "DELETE", f"/speech/sequences/{quote(sid)}")
+
+    def speech_sequence_reset(self, sid):
+        return self._request("POST", "/speech/sequences/reset",
+                             json={"sequence_id": sid})
+
     def speech_mode(self, mode):
         return self._request("POST", "/speech/mode",
                              json={"mode": mode})

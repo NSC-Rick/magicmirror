@@ -258,6 +258,7 @@ class RuntimeContext:
             saved_rules = saved_speech.get("rules")
         # encounter sequencing survives restart — reset is deliberate
         saved_groups = (saved_speech or {}).get("groups")
+        saved_sequences = (saved_speech or {}).get("sequences")
         self.speech = self._init_optional(
             "speech_engine",
             lambda: create_speech_engine(
@@ -272,6 +273,7 @@ class RuntimeContext:
                 runtime_state=lambda: self.sm.state,
                 request_activation=self._speech_activation,
                 groups_state=saved_groups,
+                sequences=saved_sequences,
                 persist_cb=lambda s: self._save_json(
                     self._speech_file, s)),
             fallback=lambda: None,
@@ -625,12 +627,18 @@ class RuntimeContext:
         for the activation journal."""
         from .experience_director import DirectorError
         ctx = context or {}
+        trigger = {"kind": "voice_activation",
+                   "source": ctx.get("rule_id") or ctx.get("rule")}
+        if ctx.get("sequence"):
+            # summoning-sequence invocation — the Run Report records
+            # which encounter this was in the arc
+            trigger["sequence"] = ctx["sequence"]
+        if ctx.get("theatrical"):
+            trigger["theatrical"] = True
         try:
             res = self.director.start(
                 experience_id, scene_id=ctx.get("scene_id"),
-                trigger={"kind": "voice_activation",
-                         "source": ctx.get("rule_id") or
-                                   ctx.get("rule")})
+                trigger=trigger)
             return {"outcome": "activated", **(res or {})}
         except DirectorError as e:
             return {"outcome": "rejected", "reason": e.code,

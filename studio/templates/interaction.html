@@ -177,13 +177,24 @@
           <option value="">any</option>
           {% for s in runtime_states %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
         </select></div>
-      <div><label>Target experience</label>
+      <div><label>Target type</label>
+        <select id="rule_target_type"
+                onchange="ruleTargetTypeChanged()">
+          <option value="experience">Experience</option>
+          <option value="sequence">Summoning Sequence</option>
+        </select></div>
+      <div id="ruleExpTarget"><label>Target experience</label>
         <select id="rule_exp">
           <option value="">— choose —</option>
           {% for e in experiences %}<option value="{{ e.id }}">{{ e.name }}</option>{% endfor %}
         </select>
         <input id="rule_exp_free" placeholder="or experience id"
                style="margin-top:4px"></div>
+      <div id="ruleSeqTarget" style="display:none">
+        <label>Target sequence</label>
+        <select id="rule_seq"><option value="">— choose —</option></select>
+        <div class="dim" style="font-size:11px;margin-top:2px">
+          sequences are managed in the card below</div></div>
       <div><label><input type="checkbox" id="rule_enabled" checked>
         Enabled</label></div>
     </div>
@@ -215,6 +226,73 @@
     <div class="btn-row" style="margin-top:8px" id="simSpeechRow">
       <button class="btn" onclick="speechSim('text')">Feed as speech (sim)</button>
       <button class="btn danger" onclick="speechSim('failure')">Inject failure (sim)</button>
+    </div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <h3>Summoning sequences</h3>
+  <div class="dim" style="margin-bottom:8px">A voice rule targeted at a
+    sequence launches the next experience on each successful summon —
+    no automatic chaining; every progression needs a new summon.
+    Sequences persist on the device and survive restarts.</div>
+  <div class="grid cols-2">
+    <div>
+      <div id="seqList"><div class="dim">loading…</div></div>
+    </div>
+    <div>
+      <h4 id="seqFormTitle">Add Sequence</h4>
+      <div class="form-row">
+        <div><label>Name</label>
+          <input id="seq_name" placeholder="Operation North Pole"></div>
+        <div><label>Sequence ID</label>
+          <input id="seq_id" placeholder="auto from name"></div>
+      </div>
+      <div class="form-row">
+        <div style="flex:1"><label>Description</label>
+          <input id="seq_desc" style="width:100%"
+                 placeholder="Santa appears in a different scene on each summon"></div>
+      </div>
+      <div class="form-row">
+        <div style="flex:1"><label>Experiences (in summon order)</label>
+          <div id="seqMembers"></div>
+          <div style="display:flex;gap:6px;margin-top:4px">
+            <select id="seq_member_add" style="flex:1">
+              <option value="">— add experience —</option>
+              {% for e in experiences %}<option value="{{ e.id }}">{{ e.name }}</option>{% endfor %}
+            </select>
+            <input id="seq_member_free" placeholder="or id"
+                   style="width:110px">
+            <button class="btn" onclick="seqAddMember()">Add</button>
+          </div>
+        </div>
+      </div>
+      <div class="form-row">
+        <div><label>Terminal experience (optional)</label>
+          <select id="seq_terminal">
+            <option value="">— none —</option>
+            {% for e in experiences %}<option value="{{ e.id }}">{{ e.name }}</option>{% endfor %}
+          </select>
+          <input id="seq_terminal_free" placeholder="or id"
+                 style="margin-top:4px"></div>
+        <div><label>Cooldown between summons (s)</label>
+          <input id="seq_inter_cd" type="number" min="0" value="20"></div>
+        <div><label>End-of-sequence cooldown (s)</label>
+          <input id="seq_eos_cd" type="number" min="0" value="1800"></div>
+        <div><label><input type="checkbox" id="seq_enabled" checked>
+          Enabled</label></div>
+      </div>
+      <div class="dim" style="font-size:11px;margin:4px 0">
+        When the last experience completes, the end-of-sequence cooldown
+        runs; the next summon after it expires starts from the
+        beginning. Zero disables either cooldown.</div>
+      <div class="btn-row">
+        <button class="btn ok" id="seqSaveBtn"
+                onclick="saveSeq()">Save sequence</button>
+        <button class="btn" id="seqCancelBtn" style="display:none"
+                onclick="cancelSeqEdit()">Cancel</button>
+      </div>
+      <div id="seqErr" class="err"></div>
     </div>
   </div>
 </div>
@@ -454,6 +532,7 @@ async function refreshSpeech() {
     SP = (r.speech || r.data && r.data.speech || null);
   } catch (e) { SP = null; }
   renderSpeech();
+  refreshSequences();
 }
 
 function renderSpeech() {
@@ -530,9 +609,37 @@ function renderRules() {
       (r.confidence_min != null ? ` · conf ≥${r.confidence_min}` : '') +
       ` · cd ${r.cooldown_s}s` +
       (r.required_state ? ` · needs ${r.required_state.join('|')}` : '') +
-      ` → <b>${esc(r.experience_id)}</b></div>
+      ` → ${targetLabel(r)}</div>
     </div>`).join('')
     : '<div class="dim">no activation rules configured</div>';
+}
+
+/* Experience id -> friendly name from the library dropdown options. */
+function expName(id) {
+  if (!id) return '—';
+  const o = Array.from($('rule_exp').options).find(o => o.value === id);
+  return o ? o.text : id;
+}
+
+function seqName(id) {
+  const s = (SEQS || []).find(x => x.id === id);
+  return s ? s.name : (id || '—');
+}
+
+function targetLabel(r) {
+  if (r.sequence_id)
+    return `⇒ sequence <b>${esc(seqName(r.sequence_id))}</b>`;
+  if (r.group && r.group.id)
+    return `⇒ inline sequence <b>${esc(r.group.id)}</b>`;
+  return `<b>${esc(expName(r.experience_id) !== r.experience_id ?
+    expName(r.experience_id) + ' (' + r.experience_id + ')' :
+    r.experience_id)}</b>`;
+}
+
+function ruleTargetTypeChanged() {
+  const seq = $('rule_target_type').value === 'sequence';
+  $('ruleExpTarget').style.display = seq ? 'none' : '';
+  $('ruleSeqTarget').style.display = seq ? '' : 'none';
 }
 
 async function speechMode(mode) {
@@ -606,11 +713,14 @@ function editRule(id) {
   const rs = r.required_state;
   $('rule_state').value =
     Array.isArray(rs) ? (rs[0] || '') : (rs || '');
+  $('rule_target_type').value = r.sequence_id ? 'sequence' : 'experience';
+  ruleTargetTypeChanged();
   const sel = $('rule_exp');
   const inList = Array.from(sel.options)
     .some(o => o.value === r.experience_id);
   sel.value = inList ? r.experience_id : '';
   $('rule_exp_free').value = inList ? '' : (r.experience_id || '');
+  $('rule_seq').value = r.sequence_id || '';
   $('rule_enabled').checked = r.enabled !== false;
   $('ruleFormTitle').textContent = 'Edit Voice Activation Rule';
   $('ruleSaveBtn').textContent = 'Update Rule';
@@ -629,6 +739,9 @@ function cancelRuleEdit() {
   $('rule_cooldown').value = 20;
   $('rule_state').value = '';
   $('rule_exp').value = '';
+  $('rule_target_type').value = 'experience';
+  ruleTargetTypeChanged();
+  $('rule_seq').value = '';
   $('rule_enabled').checked = true;
   $('ruleFormTitle').textContent = 'Add Voice Activation Rule';
   $('ruleSaveBtn').textContent = 'Save rule';
@@ -659,7 +772,10 @@ async function saveRule() {
                   : +$('rule_conf').value,
     cooldown_s: +$('rule_cooldown').value || 0,
     required_state: $('rule_state').value || null,
-    experience_id: $('rule_exp_free').value.trim() || $('rule_exp').value,
+    experience_id: $('rule_target_type').value === 'sequence' ? null
+      : ($('rule_exp_free').value.trim() || $('rule_exp').value),
+    sequence_id: $('rule_target_type').value === 'sequence'
+      ? ($('rule_seq').value || null) : null,
   });
   try {
     await post('/interaction/api/speech/rules',
@@ -692,6 +808,240 @@ async function delRule(id) {
   } catch (e) { toast(e.message, 'err'); }
 }
 
+// -- Summoning sequences --------------------------------------------------
+let SEQS = [];                 // [{spec..., referenced_by, state}]
+let seqMembers = [];           // members being edited (ordered ids)
+let editingSeqId = null;
+
+async function refreshSequences() {
+  try {
+    const r = await api('/interaction/api/speech/sequences?device_id=' +
+      devSel.value);
+    SEQS = r.sequences || (r.data && r.data.sequences) || [];
+  } catch (e) { SEQS = null; }
+  renderSeqList();
+  const sel = $('rule_seq');
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">— choose —</option>' +
+    (SEQS || []).map(s =>
+      `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
+  if (cur) sel.value = cur;
+}
+
+function seqStatusPill(s) {
+  const st = s.state || {};
+  const map = {ready: ['ok', 'ready'], running: ['cyan', 'running'],
+               cooldown: ['warn', 'cooldown'],
+               end_of_sequence_cooldown: ['warn', 'end-of-seq cooldown'],
+               exhausted: ['warn', 'exhausted'],
+               disabled: ['', 'disabled']};
+  const [cls, txt] = map[st.status] || ['', st.status || '?'];
+  return `<span class="badge ${cls}">${txt}</span>`;
+}
+
+function renderSeqList() {
+  const el = $('seqList');
+  if (SEQS === null) {
+    el.innerHTML = '<div class="dim">sequence data unavailable — ' +
+      'the device may be offline</div>';
+    return;
+  }
+  if (!SEQS.length) {
+    el.innerHTML = '<div class="dim">no summoning sequences configured' +
+      ' — create one, then target it from a voice rule above</div>';
+    return;
+  }
+  el.innerHTML = SEQS.map(s => {
+    const st = s.state || {};
+    const members = sequence_members_list(s);
+    const invalid = members.filter(m => expName(m) === m);
+    return `<div style="border:1px solid #2a3350;border-radius:6px;` +
+      `padding:8px;margin:6px 0">` +
+      `<div class="flex-between"><b>${esc(s.name)}</b><span>` +
+      `<span class="badge ${s.enabled ? 'ok' : ''}">` +
+      `${s.enabled ? 'on' : 'off'}</span> ${seqStatusPill(s)} ` +
+      `<button class="btn" style="padding:1px 8px" ` +
+      `onclick="editSeq('${esc(s.id)}')">Edit</button> ` +
+      `<button class="btn" style="padding:1px 8px" ` +
+      `onclick="toggleSeq('${esc(s.id)}', ${!s.enabled})">` +
+      `${s.enabled ? 'Disable' : 'Enable'}</button> ` +
+      `<button class="btn" style="padding:1px 8px" ` +
+      `onclick="resetSeq('${esc(s.id)}')">Reset</button> ` +
+      `<button class="btn danger" style="padding:1px 8px" ` +
+      `onclick="delSeq('${esc(s.id)}')">✕</button></span></div>` +
+      (s.description ?
+        `<div class="dim" style="font-size:12px">${esc(s.description)}</div>` : '') +
+      `<div class="dim" style="font-size:12px;margin-top:4px">` +
+      members.map((m, i) => `${i + 1}. ${esc(expName(m))}` +
+        (m === s.terminal_experience_id ? ' <span class="badge cyan">terminal</span>' : '')).join(' → ') +
+      ` · rev ${s.revision}` +
+      ` · inter ${s.inter_summon_cooldown_s}s · eos ${s.end_of_sequence_cooldown_s}s` +
+      `</div>` +
+      (invalid.length ?
+        `<div class="err" style="font-size:12px">unpublished/unknown ` +
+        `experience ids: ${esc(invalid.join(', '))}</div>` : '') +
+      `<div class="dim" style="font-size:12px">` +
+      `progression ${st.position ?? 0} of ${st.length ?? members.length}` +
+      (st.last_completed ? ` · last <b>${esc(expName(st.last_completed))}</b>` : '') +
+      (st.next ? ` · next <b>${esc(expName(st.next))}</b>` : '') +
+      (st.pending ? ` · in flight <b>${esc(expName(st.pending.exp_id))}</b>` : '') +
+      (st.cooldown_remaining_s > 0 ?
+        ` · inter-summon ${Math.ceil(st.cooldown_remaining_s)}s` : '') +
+      (st.eos_remaining_s > 0 ?
+        ` · end-of-sequence ${Math.ceil(st.eos_remaining_s)}s` : '') +
+      (s.referenced_by && s.referenced_by.length ?
+        ` · rules: ${esc(s.referenced_by.join(', '))}` :
+        ' · <span class="warn">no voice rule targets this sequence</span>') +
+      `</div></div>`;
+  }).join('');
+}
+
+function sequence_members_list(s) {
+  /* ordered display list — members + terminal marker */
+  const out = [...(s.members || [])];
+  if (s.terminal_experience_id) out.push(s.terminal_experience_id);
+  return out;
+}
+
+function renderSeqMembers() {
+  $('seqMembers').innerHTML = seqMembers.map((m, i) =>
+    `<div class="flex-between" style="border:1px solid #2a3350;` +
+    `border-radius:5px;padding:3px 8px;margin:3px 0;font-size:12px">` +
+    `<span>${i + 1}. ${esc(expName(m))}${expName(m) === m ?
+      ' <span class="err">(unpublished)</span>' : ''}</span>` +
+    `<span><button class="btn" style="padding:0 6px" ` +
+    `onclick="seqMove(${i}, -1)" ${i === 0 ? 'disabled' : ''}>↑</button>` +
+    `<button class="btn" style="padding:0 6px" ` +
+    `onclick="seqMove(${i}, 1)" ` +
+    `${i === seqMembers.length - 1 ? 'disabled' : ''}>↓</button>` +
+    `<button class="btn danger" style="padding:0 6px" ` +
+    `onclick="seqDelMember(${i})">✕</button></span></div>`).join('')
+    || '<div class="dim" style="font-size:12px">no experiences yet</div>';
+}
+
+function seqAddMember() {
+  const id = $('seq_member_free').value.trim() ||
+    $('seq_member_add').value;
+  if (!id) return;
+  seqMembers.push(id);
+  $('seq_member_add').value = '';
+  $('seq_member_free').value = '';
+  renderSeqMembers();
+}
+
+function seqMove(i, d) {
+  const j = i + d;
+  if (j < 0 || j >= seqMembers.length) return;
+  [seqMembers[i], seqMembers[j]] = [seqMembers[j], seqMembers[i]];
+  renderSeqMembers();
+}
+
+function seqDelMember(i) {
+  seqMembers.splice(i, 1);
+  renderSeqMembers();
+}
+
+function editSeq(id) {
+  const s = (SEQS || []).find(x => x.id === id);
+  if (!s) return;
+  editingSeqId = id;
+  $('seq_name').value = s.name || '';
+  $('seq_id').value = s.id;
+  $('seq_id').readOnly = true;
+  $('seq_desc').value = s.description || '';
+  seqMembers = [...(s.members || [])];
+  renderSeqMembers();
+  const t = s.terminal_experience_id || '';
+  const inList = Array.from($('seq_terminal').options)
+    .some(o => o.value === t);
+  $('seq_terminal').value = inList ? t : '';
+  $('seq_terminal_free').value = inList || !t ? '' : t;
+  $('seq_inter_cd').value = s.inter_summon_cooldown_s ?? 20;
+  $('seq_eos_cd').value = s.end_of_sequence_cooldown_s ?? 1800;
+  $('seq_enabled').checked = s.enabled !== false;
+  $('seqFormTitle').textContent = 'Edit Sequence';
+  $('seqSaveBtn').textContent = 'Update Sequence';
+  $('seqCancelBtn').style.display = '';
+  $('seqErr').textContent = '';
+  $('seq_name').focus();
+}
+
+function cancelSeqEdit() {
+  editingSeqId = null;
+  ['seq_name', 'seq_id', 'seq_desc', 'seq_member_free',
+   'seq_terminal_free'].forEach(i => $(i).value = '');
+  $('seq_id').readOnly = false;
+  seqMembers = [];
+  renderSeqMembers();
+  $('seq_terminal').value = '';
+  $('seq_inter_cd').value = 20;
+  $('seq_eos_cd').value = 1800;
+  $('seq_enabled').checked = true;
+  $('seqFormTitle').textContent = 'Add Sequence';
+  $('seqSaveBtn').textContent = 'Save sequence';
+  $('seqCancelBtn').style.display = 'none';
+  $('seqErr').textContent = '';
+}
+
+async function saveSeq() {
+  $('seqErr').textContent = '';
+  const name = $('seq_name').value.trim();
+  const seq = {
+    id: $('seq_id').value.trim() || slug(name),
+    name: name || 'Sequence',
+    description: $('seq_desc').value.trim(),
+    enabled: $('seq_enabled').checked,
+    members: seqMembers,
+    terminal_experience_id:
+      $('seq_terminal_free').value.trim() || $('seq_terminal').value || null,
+    inter_summon_cooldown_s: +$('seq_inter_cd').value || 0,
+    end_of_sequence_cooldown_s: +$('seq_eos_cd').value || 0,
+  };
+  try {
+    await post('/interaction/api/speech/sequences',
+      {device_id: devSel.value, sequence: seq});
+    toast(editingSeqId ? 'sequence updated' : 'sequence saved');
+    cancelSeqEdit();
+    refreshSequences();
+  } catch (e) {
+    $('seqErr').textContent = e.message;
+    toast(e.message, 'err');
+  }
+}
+
+async function toggleSeq(id, enabled) {
+  const s = (SEQS || []).find(x => x.id === id);
+  if (!s) return;
+  const seq = {...s, enabled};
+  delete seq.state; delete seq.referenced_by;
+  try {
+    await post('/interaction/api/speech/sequences',
+      {device_id: devSel.value, sequence: seq});
+    refreshSequences();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function delSeq(id) {
+  if (!confirm(`Delete sequence '${id}'? Progression state is kept ` +
+               `but the sequence can no longer be targeted.`)) return;
+  try {
+    await api('/interaction/api/speech/sequences/' +
+      encodeURIComponent(id) + '?device_id=' + devSel.value,
+      {method: 'DELETE'});
+    toast('sequence deleted'); refreshSequences();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function resetSeq(id) {
+  if (!confirm(`Reset sequence '${id}'? Progression and cooldowns ` +
+               `return to the start — no playback begins.`)) return;
+  try {
+    await post('/interaction/api/speech/sequences/reset',
+      {device_id: devSel.value, sequence_id: id});
+    toast('sequence reset'); refreshSequences();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
 async function speechJournal() {
   try {
     const r = await api('/interaction/api/speech/journal?device_id=' +
@@ -711,6 +1061,7 @@ async function speechJournal() {
 
 devSel.addEventListener('change', () => { refresh(); refreshSpeech();
   speechJournal(); });
+renderSeqMembers();
 refresh(); journal(); refreshSpeech(); speechJournal();
 setInterval(refresh, 2000);
 setInterval(journal, 3000);

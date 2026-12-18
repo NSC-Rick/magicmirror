@@ -222,6 +222,10 @@ details.settings summary { color: var(--dim); cursor: pointer;
 .vr-row b { font-weight: 600; text-align: right; }
 .vr-seq { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
 .vr-reset { margin-left: auto; }
+.vr-desc { font-size: .8rem; margin-top: 4px; }
+.subhead { margin-top: 18px; padding-top: 10px;
+           border-top: 1px solid var(--line); }
+.pad-sm { padding: 2px 4px 6px; font-size: .78rem; }
 
 /* ---------- runs ---------- */
 .run-item { display: flex; justify-content: space-between; gap: 10px;

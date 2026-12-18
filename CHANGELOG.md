@@ -5,6 +5,54 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Summoning Sequences (Christmas MVP)
+
+First-class summoning sequence entities: a voice activation rule can
+now target an ordered arc of experiences — each successful summon
+launches the next encounter through the Experience Director, exactly
+one experience per summon, nothing auto-chaining. Persisted on-device
+inside `.speech.json`; fully functional offline. See
+`docs/summoning-sequences.md` for the audit, data model, API,
+compatibility, deployment and commissioning details.
+
+- `runtime/speech/sequencer.py` — `validate_sequence(s)` +
+  `sequence_to_group` (sequences reuse the ExperienceSequencer's
+  selection/history/cooldown machinery); new end-of-sequence cooldown
+  (`eos_until`) that replaces inter-summon cooldown on the final
+  member and deterministically resets progression on expiry;
+  corruption-tolerant `restore()`.
+- `runtime/speech/rules.py` — `target_type` + `sequence_id` on rules;
+  `experience_id` required unless a sequence is targeted. Legacy
+  inline `group` rules unchanged.
+- `runtime/speech/engine.py` — sequence store, CRUD with auto
+  revision bump and referenced-delete guard, sequence resolution in
+  `_evaluate` (`sequence_missing`/`sequence_disabled` rejections),
+  sequence metadata in activation ctx + events, in-flight reset
+  guard, `sequences` key in the persisted blob.
+- `runtime/api.py` — `GET/PUT/POST /speech/sequences`,
+  `DELETE /speech/sequences/<sid>` (409 when rule-referenced),
+  `POST /speech/sequences/reset` (409 while a run is in flight);
+  `/speech/groups/reset` gains the same in-flight guard.
+- `runtime/main.py`, `runtime/reporting.py` — sequence specs restored
+  at boot; `trigger.sequence`/`trigger.theatrical` ride
+  `experience_started` into Run Report records
+  (`trigger.kind=voice_activation`).
+- Studio Interaction page — Summoning Sequences management card
+  (create/edit/enable/delete/reorder/terminal/dual cooldowns, live
+  progression, confirmed reset, unpublished-reference warnings) and a
+  Target Type selector on the voice-rule form.
+- Remote console — Summoning Sequences section (name, enabled status,
+  spoken phrases, progression, last/next, cooldowns, confirmed reset)
+  plus a clearly distinguished standalone Voice Activation Rules
+  phrase reference. `/speech/sequences` added to the contract tests.
+- `tests/test_summoning_sequences.py` — 58 tests: validation,
+  progression, completion-only advancement, abort/fault/failed-start
+  retention, in-flight/duplicate/late-event protection, sequence
+  independence, both cooldowns (no stacking), terminal flag, EOS
+  auto-reset, manual reset, restart persistence, interrupted-run
+  recovery, corrupted-snapshot tolerance, revision/reorder semantics,
+  API contract + auth, report metadata, legacy compat.
+
 ### Added — Magic Mirror Remote (Sprint 1A, mobile operator console)
 
 A mobile-first operator console hosted by the runtime's existing
