@@ -6,6 +6,7 @@ swapped in via adapter.get_adapter() without touching routes.
 """
 
 import hashlib
+import io
 import os
 import uuid
 
@@ -88,42 +89,103 @@ class RuntimeClient:
     # degradation floor — 58MB→~4min, 250MB→~17min worst-case read wait.
     _UPLOAD_READ_FLOOR_BPS = 256 * 1024
 
-    @staticmethod
-    def _multipart_stream(fields, file_path):
-        """multipart/form-data body as a generator + exact Content-Length —
-        requests would otherwise buffer the whole file in memory."""
-        boundary = "mm" + uuid.uuid4().hex
-        bnd = boundary.encode()
-        crlf = b"\r\n"
-        parts = []
-        for k, v in (fields or {}).items():
-            k = str(k).replace('"', "").replace("\r", "").replace("\n", "")
-            parts.append(
+    class _MultipartStream(io.RawIOBase):
+        """File-like multipart/form-data body.
+
+        requests chunks ANY body it cannot len() — even when the caller
+        supplies Content-Length — producing Transfer-Encoding: chunked,
+        which the runtime's werkzeug server rejects (400). Exposing
+        __len__ makes requests send a proper Content-Length while still
+        streaming the file from disk in bounded chunks."""
+
+        def __init__(self, fields, file_path):
+            boundary = "mm" + uuid.uuid4().hex
+            bnd = boundary.encode()
+            crlf = b"\r\n"
+            self._head = []
+            for k, v in (fields or {}).items():
+                k = (str(k).replace('"', "")
+                          .replace("\r", "").replace("\n", ""))
+                self._head.append(
+                    b"--" + bnd + crlf
+                    + f'Content-Disposition: form-data; name="{k}"'
+                      .encode()
+                    + crlf + crlf + str(v).encode("utf-8") + crlf)
+            fname = os.path.basename(file_path).replace('"', "")
+            self._head.append(
                 b"--" + bnd + crlf
-                + f'Content-Disposition: form-data; name="{k}"'.encode()
-                + crlf + crlf + str(v).encode("utf-8") + crlf)
-        fname = os.path.basename(file_path).replace('"', "")
-        head = (b"--" + bnd + crlf
-                + f'Content-Disposition: form-data; name="file"; '
-                  f'filename="{fname}"'.encode()
+                + b'Content-Disposition: form-data; name="file"; '
+                + f'filename="{fname}"'.encode()
                 + crlf + b"Content-Type: application/octet-stream"
                 + crlf + crlf)
-        tail = crlf + b"--" + bnd + b"--" + crlf
-        fsize = os.path.getsize(file_path)
-        total = sum(len(p) for p in parts) + len(head) + fsize + len(tail)
+            self._tail = crlf + b"--" + bnd + b"--" + crlf
+            self._fpath = file_path
+            self._fsize = os.path.getsize(file_path)
+            self._total = (sum(len(p) for p in self._head)
+                           + self._fsize + len(self._tail))
+            self.content_type = \
+                f"multipart/form-data; boundary={boundary}"
+            self._pos = 0
+            self._seg = 0
+            self._seg_off = 0
+            self._file_off = 0
+            self._tail_off = 0
+            self._fh = None
 
-        def gen():
-            for p in parts:
-                yield p
-            yield head
-            with open(file_path, "rb") as fh:
-                while True:
-                    chunk = fh.read(512 * 1024)
-                    if not chunk:
+        def __len__(self):
+            return self._total
+
+        def readable(self):
+            return True
+
+        def tell(self):
+            return self._pos
+
+        def read(self, n=-1):
+            if self._pos >= self._total:
+                return b""
+            want = self._total - self._pos if n is None or n < 0 \
+                else min(n, self._total - self._pos)
+            out = bytearray()
+            while want > 0:
+                if self._seg < len(self._head):
+                    part = self._head[self._seg]
+                    take = min(len(part) - self._seg_off, want)
+                    out += part[self._seg_off:self._seg_off + take]
+                    self._seg_off += take
+                    if self._seg_off >= len(part):
+                        self._seg += 1
+                        self._seg_off = 0
+                elif self._file_off < self._fsize:
+                    if self._fh is None:
+                        self._fh = open(self._fpath, "rb")
+                    chunk = self._fh.read(min(want, 512 * 1024))
+                    take = len(chunk)
+                    if not take:
                         break
-                    yield chunk
-            yield tail
-        return gen(), total, f"multipart/form-data; boundary={boundary}"
+                    out += chunk
+                    self._file_off += take
+                else:
+                    take = min(len(self._tail) - self._tail_off, want)
+                    if take:
+                        out += self._tail[
+                            self._tail_off:self._tail_off + take]
+                        self._tail_off += take
+                    if self._tail_off >= len(self._tail):
+                        break
+                want -= take
+                self._pos += take
+            if self._pos >= self._total and self._fh is not None:
+                self._fh.close()
+                self._fh = None
+            return bytes(out)
+
+    @staticmethod
+    def _multipart_stream(fields, file_path):
+        """Streaming multipart body — exact length known, no chunked
+        encoding, no whole-file memory buffer."""
+        stream = RuntimeClient._MultipartStream(fields, file_path)
+        return stream, len(stream), stream.content_type
 
     def upload_asset(self, file_path, meta, correlation_id=None):
         fsize = os.path.getsize(file_path)

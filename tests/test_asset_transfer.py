@@ -3,6 +3,8 @@ flight guards, truncation/corruption cleanup, Studio reconcile-after-
 timeout, streaming multipart, and event-log rotation."""
 import hashlib
 import io
+import os
+import threading
 import uuid
 
 import pytest
@@ -125,11 +127,92 @@ def test_multipart_stream_structure(tmp_path):
     body, length, ctype = RuntimeClient._multipart_stream(
         {"asset_id": "a9", "name": "Clip"}, str(f))
     assert "boundary=" in ctype
-    raw = b"".join(body)
+    raw = body.read()                  # file-like, drains to EOF
+    assert body.read() == b""
     assert len(raw) == length          # declared Content-Length exact
     assert payload in raw              # file bytes streamed verbatim
     assert raw.endswith(b"--\r\n")     # closing boundary
     assert b'name="asset_id"' in raw and b'a9' in raw
+    # incremental reads across segment boundaries deliver exactly the
+    # declared length and the verbatim payload
+    body2, length2, _ = RuntimeClient._multipart_stream(
+        {"asset_id": "a9"}, str(f))
+    chunks, pos = [], 0
+    while True:
+        c = body2.read(8192)
+        if not c:
+            break
+        chunks.append(c)
+        pos += len(c)
+    joined = b"".join(chunks)
+    assert pos == length2 and payload in joined
+    assert joined.endswith(b"--\r\n")
+
+
+# -- live werkzeug transport (the production-400 regression) -------------------
+
+def _live_upload_server():
+    """A REAL werkzeug HTTP server — the test_client path never exercised
+    the wire framing that produced the chunked-encoding 400 in prod."""
+    from flask import Flask, jsonify, request
+    from werkzeug.serving import make_server
+    app = Flask("livetest")
+    seen = {}
+
+    @app.route("/api/v1/assets/upload", methods=["POST"])
+    def up():
+        seen["content_length"] = request.content_length
+        seen["te"] = request.headers.get("Transfer-Encoding")
+        seen["auth"] = request.headers.get("Authorization")
+        f = request.files.get("file")
+        meta = request.form.to_dict()
+        seen["meta"] = meta
+        seen["bytes"] = len(f.read()) if f else -1
+        return jsonify(ok := {"ok": True, "data": {
+            "asset_id": meta.get("asset_id"), "size": seen["bytes"],
+            "checksum_verified": True}})
+
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}", seen
+
+
+def test_live_upload_small_file(tmp_path):
+    server, url, seen = _live_upload_server()
+    try:
+        from studio.services.device_client import RuntimeClient
+        f = tmp_path / "small.mp4"
+        f.write_bytes(b"tiny clip")
+        r = RuntimeClient(url, "test-token").upload_asset(
+            str(f), {"asset_id": "s1", "name": "s"})
+        assert r["data"]["size"] == len(b"tiny clip")
+        assert seen["te"] is None                 # never chunked
+        assert seen["content_length"] is not None
+        assert seen["auth"] == "Bearer test-token"
+        assert seen["meta"]["asset_id"] == "s1"
+    finally:
+        server.shutdown()
+
+
+def test_live_upload_58mb_file(tmp_path):
+    """Representative production-size clip through the real wire path."""
+    server, url, seen = _live_upload_server()
+    try:
+        from studio.services.device_client import RuntimeClient
+        f = tmp_path / "big.mp4"
+        block = os.urandom(1024 * 1024)
+        with open(f, "wb") as fh:
+            for _ in range(58):
+                fh.write(block)
+        r = RuntimeClient(url, "test-token").upload_asset(
+            str(f), {"asset_id": "b1"})
+        assert r["data"]["size"] == 58 * 1024 * 1024
+        assert seen["te"] is None
+        # Content-Length covers framing + payload — bounded overhead
+        overhead = seen["content_length"] - seen["bytes"]
+        assert 0 < overhead < 8192
+    finally:
+        server.shutdown()
 
 
 # -- Studio api_transfer: reconcile + meta ------------------------------------

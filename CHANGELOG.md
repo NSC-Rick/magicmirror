@@ -5,6 +5,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Asset upload 400: requests chunked the streaming body
+
+Production commissioning of the transfer-reliability change surfaced an
+immediate upload failure: `asset_upload_start` with
+`content_length: null`, then `asset_upload_failed` — werkzeug's
+`400 Bad Request` 2 ms in. Root cause: `requests.prepare_body` applies
+`Transfer-Encoding: chunked` to ANY body it cannot `len()` — even when
+the caller supplied Content-Length — so the generator-based stream
+shipped chunked framing the runtime's werkzeug server cannot parse.
+Studio's timer appeared "stuck" because urllib3 drains the whole body
+before reading the response (no client-side Expect/100-continue), so
+the client kept pushing 58 MB into a request that had already failed.
+
+Correction: `_MultipartStream` (io.RawIOBase) exposes `__len__`,
+`read(n)` and `tell()` — `super_len` succeeds, requests sends a real
+Content-Length, no chunked encoding, still zero whole-file buffering.
+Regression tests reproduce against a live local werkzeug server
+(small file + representative 58 MB): Content-Length present, no TE
+header, multipart parses, bytes verbatim.
+
 ### Fixed — Asset transfer reliability + unbounded runtime.log
 
 Intermittent 120 s read timeouts deploying a 58 MB clip to the Pi:
