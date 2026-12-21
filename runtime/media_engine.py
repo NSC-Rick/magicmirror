@@ -494,6 +494,12 @@ class LibVlcBackend(PlayerBackend):
         # lets predecoded audio catch up (armed by AvLink on 'playing').
         self._comp_holding = False
         self._comp_timer = None
+        # end-hold CLOCK arm — position events are coarse and can lag
+        # decode (POSITION_EVENT_SLACK_MS); the 450ms position window
+        # misses whenever no TimeChanged tick lands inside it (R0351
+        # intermittent black flashes). The timer backstops the event
+        # path with file-truth duration + a wall-clock anchor.
+        self._end_hold_timer = None
         if display_cfg.get("hide_cursor", True):
             args.append("--mouse-hide-timeout=500")
         self._inst = vlc.Instance(*args)
@@ -1050,6 +1056,7 @@ class LibVlcBackend(PlayerBackend):
             if t.played_at is None:
                 t.played_at = self._item_played_at
             self._schedule_geometry()
+            self._schedule_end_hold()
         elif name == "vout":
             t.vout_mapped = True   # first frame actually mapped —
                                    # the on-screen truth bit
@@ -1148,6 +1155,7 @@ class LibVlcBackend(PlayerBackend):
                     return
                 if dur is not None:
                     t.duration_ms = dur
+                    self._schedule_end_hold()
             elif name == "time":
                 pos = int(value)
                 if name not in seen:
@@ -1195,6 +1203,44 @@ class LibVlcBackend(PlayerBackend):
         except Exception:
             pass
 
+    def _arm_hold(self, serial, note):
+        """The shared end-hold pause — EXECUTOR-side only, serial-owned:
+        a hold queued under a superseded generation must never pause
+        the new item nor emit its end events. Both arming paths
+        (position tick, clock timer) funnel here."""
+        if getattr(self, "_play_serial", 0) != serial:
+            self._holding = False
+            log.info("end-hold dropped — item superseded "
+                     "before pause landed")
+            return
+        t = self._tracker
+        p = self._mp
+        if p is None or t.status != C.PB_ACTIVE:
+            self._holding = False
+            return
+        try:
+            p.set_pause(1)
+        except Exception:
+            self._holding = False
+            return
+        t.status = C.PB_COMPLETED
+        self._finish()
+        log.info("holding final frame %dms before end "
+                 "(seamless transition window, %s)",
+                 (t.duration_ms or 0) - (t.position_ms or 0), note)
+        # 'ended' goes back through the event queue as a pre-verified
+        # apply — the tracker already reads COMPLETED, so downstream
+        # semantics (cue completion, playback_completed, deferred
+        # black) are identical to a natural end. The serial tag makes
+        # it item-owned: if it drains after a play superseded this
+        # item, the drain drops it instead of killing the fresh
+        # attach.
+        try:
+            self._evt_q.put_nowait(
+                ("apply", "ended", None, serial, self._item_pos))
+        except Exception:
+            pass
+
     def _maybe_hold(self):
         """End-of-clip frame hold — queues a pause just before EOF so the
         vout keeps the final frame on screen. The director/engine then
@@ -1214,38 +1260,106 @@ class LibVlcBackend(PlayerBackend):
             return
         serial = self._play_serial    # captured at submit — a queued
         self._holding = True          # hold that executes under a NEW
-        def _do():                    # generation must not pause the
-            if getattr(self, "_play_serial", 0) != serial:   # new item
-                self._holding = False  # nor emit its end events
-                log.info("end-hold dropped — item superseded "
-                         "before pause landed")
-                return
-            p = self._mp
-            if p is None:
-                self._holding = False
-                return
+        self._exec.submit(
+            "hold", lambda: self._arm_hold(
+                serial, "position window"))
+
+    def _schedule_end_hold(self):
+        """Clock-armed end-hold — the position-event window alone misses
+        clips whose TimeChanged ticks never land in the last
+        MEDIA_END_HOLD_EARLY_MS (the R0351 intermittent black flashes:
+        natural end → vout destroyed → underlay exposed ~600ms).
+
+        Anchors: container duration (probe hint / libvlc length — file
+        truth, not event truth) + the item's own played_at. The timer
+        re-enters through the executor's _timed_hold probe, which
+        defers to fresh position evidence when it contradicts the clock
+        (a pause the wall clock cannot see). Serial-tagged: a stale
+        timer can never arm a hold on a superseded item."""
+        self._cancel_end_hold_timer()
+        t = self._tracker
+        dur = t.duration_ms or getattr(self, "_dur_hint_ms", None)
+        if (not dur or not self._item_played_at
+                or t.loop or t.internal or not self._seamless()
+                or self._item_pos < len(self._mrls) - 1):
+            return
+        serial = getattr(self, "_play_serial", 0)
+        at = (self._item_played_at
+              + (dur - (self._item_start_ms or 0)
+                 - C.MEDIA_END_HOLD_EARLY_MS) / 1000.0)
+        delay = at - time.monotonic()
+        if delay <= 0:
+            # the window is already open (late duration land, resumed
+            # item) — probe NOW through the same gated path rather than
+            # hoping a position tick lands first
+            self._exec.submit(
+                "hold_tick", lambda: self._timed_hold(serial))
+            return
+        tm = threading.Timer(
+            delay, lambda: self._exec.submit(
+                "hold_tick", lambda: self._timed_hold(serial)))
+        tm.daemon = True
+        self._end_hold_timer = tm
+        tm.start()
+
+    def _cancel_end_hold_timer(self):
+        tm = getattr(self, "_end_hold_timer", None)
+        self._end_hold_timer = None
+        if tm is not None:
             try:
-                p.set_pause(1)
-            except Exception:
-                self._holding = False
-                return
-            t.status = C.PB_COMPLETED
-            self._finish()
-            log.info("holding final frame %dms before end "
-                     "(seamless transition window)", remaining)
-            # 'ended' goes back through the event queue as a pre-verified
-            # apply — the tracker already reads COMPLETED, so downstream
-            # semantics (cue completion, playback_completed, deferred
-            # black) are identical to a natural end. The serial tag makes
-            # it item-owned: if it drains after a play superseded this
-            # item, the drain drops it instead of killing the fresh
-            # attach.
-            try:
-                self._evt_q.put_nowait(
-                    ("apply", "ended", None, serial, self._item_pos))
+                tm.cancel()
             except Exception:
                 pass
-        self._exec.submit("hold", _do)
+
+    def _timed_hold(self, serial, retries=2):
+        """Executor-side scheduled hold probe (clock-armed backstop).
+
+        Defers to position truth: a FRESH position still reporting a
+        comfortable margin means playback is behind the wall clock
+        (pauses the clock can't see — comp-hold, operator) → re-arm
+        bounded rather than freeze early. With positions absent or
+        already in-window, delegate to the shared arm path."""
+        if serial != getattr(self, "_play_serial", 0):
+            return                  # superseded — never touch new item
+        t = self._tracker
+        if (self._holding or self._comp_holding or t.internal or t.loop
+                or t.status != C.PB_ACTIVE or not t.duration_ms):
+            return
+        pos = t.position_ms
+        if pos is not None:
+            margin = t.duration_ms - pos
+            if margin > C.MEDIA_END_HOLD_EARLY_MS:
+                # clock ran ahead OR is early (pause drift the wall
+                # clock can't see) — the MARGIN is the truth: re-probe
+                # when it closes. Bounded by retries — a stale position
+                # yields to the position-event path rather than
+                # resubmitting forever.
+                if retries > 0:
+                    tm = threading.Timer(
+                        max(0.05,
+                            (margin - C.MEDIA_END_HOLD_EARLY_MS)
+                            / 1000.0),
+                        lambda: self._exec.submit(
+                            "hold_tick", lambda: self._timed_hold(
+                                serial, retries - 1)))
+                    tm.daemon = True
+                    self._end_hold_timer = tm
+                    tm.start()
+                return
+        # In-window by clock (or positions absent): the shared path
+        # re-checks the position window, then arms.
+        had_positions = pos is not None
+        self._maybe_hold()
+        if self._holding or had_positions:
+            return
+        # No position evidence at all (tick-less stream) — arm on the
+        # clock estimate alone; the duration is file truth. Already on
+        # the executor: _arm_hold directly (its serial check owns the
+        # supersede gate).
+        log.info("end-hold clock-armed — no position tick "
+                 "in the %dms window", C.MEDIA_END_HOLD_EARLY_MS)
+        self._holding = True
+        self._arm_hold(serial, "clock armed")
 
     # -- boot player warm-up --------------------------------------------------
     #
@@ -1883,6 +1997,7 @@ class LibVlcBackend(PlayerBackend):
         self.ensure_underlay()
         self._kill_bake_proc()
         self._cancel_comp_hold()
+        self._cancel_end_hold_timer()
         self._warming = False          # real media owns the events now
         # _holding is NOT cleared here — it is the incoming play's
         # responsibility (cleared in _exec_play once the advance or
@@ -1970,6 +2085,7 @@ class LibVlcBackend(PlayerBackend):
         self.ensure_underlay()
         self._kill_bake_proc()
         self._cancel_comp_hold()
+        self._cancel_end_hold_timer()
         self._warming = False
         self._last_filter = None
         self._offsets_skipped = None
@@ -2037,6 +2153,7 @@ class LibVlcBackend(PlayerBackend):
         'stopped' verifies (mlp is genuinely Stopped) and absorbs into
         the already-written terminal status."""
         self._play_serial = getattr(self, "_play_serial", 0) + 1
+        self._cancel_end_hold_timer()
         try:
             if self._mp is not None:
                 self._mp.set_pause(0)
@@ -2066,6 +2183,7 @@ class LibVlcBackend(PlayerBackend):
     def stop(self):
         self._kill_bake_proc()
         self._cancel_comp_hold()
+        self._cancel_end_hold_timer()
         self._holding = False
         self._warming = False
         self._exec.submit("stop", self._stop_current,
@@ -2079,6 +2197,7 @@ class LibVlcBackend(PlayerBackend):
         The underlay must go too or maintenance would still show black."""
         self._kill_bake_proc()
         self._cancel_comp_hold()
+        self._cancel_end_hold_timer()
         self._holding = False
         self._warming = False
         self._underlay_wanted = False

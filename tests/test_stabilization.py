@@ -1771,6 +1771,140 @@ def test_end_hold_skipped_for_loop_and_short_clip(monkeypatch, tmp_path):
     assert backend._holding is False
 
 
+# -- R0351: clock-armed end-hold (position ticks are coarse; the 450ms
+# event window missed on hardware → natural end → vout teardown →
+# black flash). Container duration + played_at backstop the window.
+
+def test_clock_armed_hold_fires_without_position_tick(
+        monkeypatch, tmp_path):
+    """No TimeChanged in the last 450ms → the clock timer still pauses
+    before EOF: container duration (file truth) + played_at (clock
+    anchor) carry the arm the event path missed."""
+    backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
+    clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
+    delivered = []
+    backend._on_event = lambda n, s: delivered.append(n)
+    _play(backend, clip, media_type="video")
+    tracker.status = "active"
+    tracker.duration_ms = 2000
+    tracker.position_ms = None              # tick-less stream
+    backend._item_played_at = time.monotonic() - 1.8
+    backend._schedule_end_hold()
+    deadline = time.monotonic() + 4
+    while not backend._holding and time.monotonic() < deadline:
+        backend._exec.wait_idle()
+        time.sleep(0.05)
+    backend._exec.wait_idle()
+    assert backend._holding is True
+    assert backend._player.paused == 1
+    assert tracker.status == "completed"
+    for _ in range(60):
+        if "ended" in delivered:
+            break
+        time.sleep(0.02)
+    assert "ended" in delivered
+
+
+def test_timed_hold_defers_to_fresh_position_margin(
+        monkeypatch, tmp_path):
+    """A fresh position well outside the window means the clock ran
+    ahead (pause drift the wall clock can't see) — re-arm, never
+    freeze early."""
+    backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
+    clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
+    _play(backend, clip, media_type="video")
+    tracker.status = "active"
+    tracker.duration_ms = 20000
+    tracker.position_ms = 5000              # margin 15s — far outside
+    backend._item_played_at = time.monotonic() - 20
+    serial = backend._play_serial
+    backend._exec.submit("t", lambda:
+                         backend._timed_hold(serial))
+    backend._exec.wait_idle()
+    assert backend._player.paused is None
+    assert backend._holding is False
+    assert backend._end_hold_timer is not None   # re-armed for later
+    backend._end_hold_timer.cancel()
+
+
+def test_timed_hold_reschedules_inside_slack_band(
+        monkeypatch, tmp_path):
+    """Margin inside (EARLY, EARLY+SLACK] — position is ahead of the
+    arm window but the clock is early: re-probe once the margin closes
+    instead of freezing ~slack ms early."""
+    backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
+    clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
+    _play(backend, clip, media_type="video")
+    tracker.status = "active"
+    tracker.duration_ms = 10000
+    tracker.position_ms = 10000 - (C.MEDIA_END_HOLD_EARLY_MS + 500)
+    backend._item_played_at = time.monotonic() - 20
+    serial = backend._play_serial
+    backend._exec.submit("t", lambda:
+                         backend._timed_hold(serial))
+    backend._exec.wait_idle()
+    assert backend._player.paused is None
+    assert backend._holding is False
+    tm = backend._end_hold_timer
+    assert tm is not None                   # bounded re-probe queued
+    tm.cancel()
+
+
+def test_timed_hold_stale_serial_never_pauses(monkeypatch, tmp_path):
+    """A hold timer from a superseded generation must be inert — the
+    new item's playback is not its pause target."""
+    backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
+    clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
+    _play(backend, clip, media_type="video")
+    tracker.status = "active"
+    tracker.duration_ms = 2000
+    backend._exec.submit("t", lambda:
+                         backend._timed_hold(backend._play_serial + 9))
+    backend._exec.wait_idle()
+    assert backend._player.paused is None
+    assert backend._holding is False
+
+
+def test_schedule_end_hold_skips_loop_internal_early(
+        monkeypatch, tmp_path):
+    """The clock arm inherits the position path's exclusions: loops
+    (no EOF) and internal frames (system surfaces) never schedule."""
+    backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
+    clip = tmp_path / "a.mp4"; clip.write_bytes(b"\x00")
+    _play(backend, clip, loop=True, media_type="video")
+    tracker.status = "active"
+    tracker.loop = True
+    tracker.duration_ms = 2000
+    backend._item_played_at = time.monotonic() - 1.8
+    backend._schedule_end_hold()
+    assert backend._end_hold_timer is None
+    tracker.loop = False
+    tracker.internal = True
+    backend._schedule_end_hold()
+    assert backend._end_hold_timer is None
+
+
+def test_play_and_stop_cancel_end_hold_timer(monkeypatch, tmp_path):
+    backend, tracker = _libvlc_backend(monkeypatch, display_cfg=SEAM_CFG)
+    a, b = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    a.write_bytes(b"\x00"); b.write_bytes(b"\x00")
+    _play(backend, a, media_type="video")
+    tracker.status = "active"
+    tracker.duration_ms = 20000
+    backend._item_played_at = time.monotonic()
+    backend._schedule_end_hold()
+    assert backend._end_hold_timer is not None
+    _play(backend, b, media_type="video")   # supersede — timer dies
+    assert backend._end_hold_timer is None
+    tracker.duration_ms = 20000
+    backend._item_played_at = time.monotonic()
+    backend._schedule_end_hold()
+    assert backend._end_hold_timer is not None
+    backend.stop()
+    backend._exec.wait_idle()
+    assert backend._end_hold_timer is None
+
+
 def test_paused_event_doesnt_clobber_completed_during_hold(
         monkeypatch, tmp_path):
     """Our own hold-pause fires a 'paused' event — it must not flip the

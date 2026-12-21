@@ -5,6 +5,34 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Intermittent black flashes between scenes (R0351)
+
+`playback_completed`-driven scene transitions could expose the
+persistent black underlay for ~0.6–1.3 s. Root cause: the end-hold
+(the mechanism that pauses 450 ms before EOF so the final frame
+stays mapped while the next scene's clip arms) armed ONLY when a
+`MediaPlayerTimeChanged` event landed inside the last 450 ms —
+libvlc 3.0 position events are coarse and can trail decode
+(`POSITION_EVENT_SLACK_MS`), so on a large fraction of clip ends no
+qualifying tick arrived → natural end → libvlc destroyed the video
+window → black underlay for the full incoming-item startup.
+
+The end-hold is now also armed by **wall clock**: container duration
+(probe hint / libvlc length — file truth) + the item's `played_at`
+anchor schedule a bounded executor probe that reuses the existing
+serial-verified pause path. Fresh position evidence still wins —
+when it contradicts the clock (pause drift the wall clock can't
+see), the probe re-arms at the real margin (bounded retries) rather
+than freezing early. Position ticks keep refining the arm exactly
+as before; loops and internal frames remain excluded by design.
+The held-frame release (`end-hold released — advancing over held
+final frame`) is unchanged — the advance-over-hold seam was already
+the commissioned path; this makes it reliable instead of lucky.
+
+Log signature distinguishes arming source: `holding final frame …
+(position window)` vs `… (clock armed)` vs `end-hold clock-armed —
+no position tick`.
+
 ### Fixed — Cold-boot audio on same-named USB devices (commissioning)
 
 The commissioned speaker and the USB microphone BOTH present the
