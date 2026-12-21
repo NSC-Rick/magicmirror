@@ -510,3 +510,190 @@ def test_sequence_experience_listed_and_launched(runtime_client):
     r = runtime_client.post(f"{API}/experiences/stop", json={},
                             headers=AUTH)
     assert r.status_code == 200
+
+
+# -- remember-this-device persistent credential -------------------------------
+
+
+def _mk_remote_client(tmp_path, token="test-token", subdir="m"):
+    """A FRESH runtime app sharing media_dir with siblings — restart
+    persistence is exercised by building a second instance over the
+    same credential store."""
+    from runtime.config import Config as RuntimeConfig
+    from runtime.main import create_app as create_runtime_app
+    cfg = RuntimeConfig({
+        "device_id": "test-mirror",
+        "api_token": token,
+        "media_dir": str(tmp_path / "media"),
+        "log_file": str(tmp_path / "logs" / f"rt-{subdir}.log"),
+        "player": "null",
+        "state_timeouts": {},
+    })
+    return create_runtime_app(cfg).test_client()
+
+
+def _remember_value(resp):
+    for sc in resp.headers.getlist("Set-Cookie"):
+        m = re.search(r"mm_remember=([^;]*)", sc)
+        if m:
+            return m.group(1), sc
+    return None, ""
+
+
+def _give_remember(client, val):
+    """Hand the client jar the credential cookie — scoped Path=/remote
+    exactly as the browser received it."""
+    client.set_cookie("mm_remember", val, domain="localhost",
+                      path="/remote")
+
+
+def _drop_session(client):
+    """Simulate the session cookie expiring / Safari restart — the
+    remember probe must stand alone without a live session."""
+    client.delete_cookie("session", domain="localhost")
+
+
+def _store_path(tmp_path):
+    return tmp_path / "media" / "remote_credentials.json"
+
+
+def test_remember_login_issues_cookie_and_store(tmp_path):
+    c = _mk_remote_client(tmp_path)
+    r = c.post("/remote/login",
+               json={"token": "test-token", "remember": True})
+    assert r.status_code == 200
+    val, sc = _remember_value(r)
+    assert val and "." in val
+    assert "HttpOnly" in sc and "SameSite=Lax" in sc
+    assert "Path=/remote" in sc and "Max-Age=" in sc
+    # plain-HTTP deployment — no Secure flag (documented limitation)
+    assert "Secure" not in sc
+    # store file holds only hashes — neither the cookie secret nor the
+    # API token may be persisted in plaintext
+    blob = _store_path(tmp_path).read_text()
+    assert "test-token" not in blob
+    assert val.split(".")[1] not in blob
+
+
+def test_login_without_remember_no_cookie(tmp_path):
+    c = _mk_remote_client(tmp_path)
+    r = c.post("/remote/login", json={"token": "test-token"})
+    assert r.status_code == 200
+    val, _ = _remember_value(r)
+    assert val is None
+    assert not _store_path(tmp_path).exists()
+
+
+def test_remembered_session_resumes_after_restart(tmp_path):
+    """Reboot survival: a SECOND app instance over the same media_dir
+    must accept the credential and mint a fresh session+CSRF."""
+    c1 = _mk_remote_client(tmp_path, subdir="a")
+    r = c1.post("/remote/login",
+                json={"token": "test-token", "remember": True})
+    val, _ = _remember_value(r)
+    c2 = _mk_remote_client(tmp_path, subdir="b")   # simulated reboot
+    _give_remember(c2, val)
+    r = c2.get("/remote/session")
+    d = r.get_json()["data"]
+    assert d["authenticated"] is True
+    assert d["csrf"] and len(d["csrf"]) >= 20
+    # the re-minted session now authorizes the API on its own
+    r = c2.get(f"{API}/status")
+    assert r.status_code == 200
+
+
+def test_remembered_session_csrf_still_required(tmp_path):
+    """A remembered session must not relax mutating-verb protection."""
+    c = _mk_remote_client(tmp_path)
+    r = c.post("/remote/login",
+               json={"token": "test-token", "remember": True})
+    csrf = r.get_json()["data"]["csrf"]
+    r = c.post(f"{API}/playback/stop", json={})
+    assert r.status_code == 401
+    r = c.post(f"{API}/playback/stop", json={},
+               headers={"X-Remote-CSRF": csrf})
+    assert r.status_code == 200
+
+
+def test_remember_expired_denied(tmp_path):
+    c = _mk_remote_client(tmp_path)
+    import hashlib as hl
+    from runtime.remote import _RememberStore
+    store = _RememberStore(_store_path(tmp_path))
+    fp = hl.sha256(
+        b"mm-remember-fp|test-token").hexdigest()
+    rid, secret = store.issue(fp, days=-1)   # expired at issue
+    _give_remember(c, f"{rid}.{secret}")
+    r = c.get("/remote/session")
+    assert r.get_json()["data"]["authenticated"] is False
+    # stale credential cookie is retired on the response
+    _, sc = _remember_value(r)
+    assert "Max-Age=0" in sc
+
+
+def test_remember_forged_secret_denied(tmp_path):
+    c = _mk_remote_client(tmp_path)
+    r = c.post("/remote/login",
+               json={"token": "test-token", "remember": True})
+    val, _ = _remember_value(r)
+    rid = val.split(".")[0]
+    _drop_session(c)
+    _give_remember(c, f"{rid}.forged")
+    r = c.get("/remote/session")
+    assert r.get_json()["data"]["authenticated"] is False
+
+
+def test_logout_revokes_remembered_credential(tmp_path):
+    c = _mk_remote_client(tmp_path)
+    r = c.post("/remote/login",
+               json={"token": "test-token", "remember": True})
+    val, _ = _remember_value(r)
+    _give_remember(c, val)
+    r = c.post("/remote/logout")
+    assert r.status_code == 200
+    # server-side entry deleted — the same cookie no longer resumes
+    _drop_session(c)
+    _give_remember(c, val)
+    r = c.get("/remote/session")
+    assert r.get_json()["data"]["authenticated"] is False
+
+
+def test_unchecked_login_revokes_prior_remember(tmp_path):
+    c = _mk_remote_client(tmp_path)
+    r = c.post("/remote/login",
+               json={"token": "test-token", "remember": True})
+    val, _ = _remember_value(r)
+    _give_remember(c, val)
+    c.post("/remote/login", json={"token": "test-token"})
+    _drop_session(c)
+    _give_remember(c, val)
+    r = c.get("/remote/session")
+    assert r.get_json()["data"]["authenticated"] is False
+
+
+def test_token_rotation_invalidates_remember(tmp_path):
+    c1 = _mk_remote_client(tmp_path, token="old-token", subdir="a")
+    r = c1.post("/remote/login",
+                json={"token": "old-token", "remember": True})
+    val, _ = _remember_value(r)
+    c2 = _mk_remote_client(tmp_path, token="new-token", subdir="b")
+    _give_remember(c2, val)
+    r = c2.get("/remote/session")
+    assert r.get_json()["data"]["authenticated"] is False
+
+
+def test_session_cookie_survives_restart_when_token_stable(tmp_path):
+    """Baseline guarantee: with a configured api_token the signing key
+    is stable, so even non-remembered sessions survive restarts."""
+    c1 = _mk_remote_client(tmp_path, subdir="a")
+    r = c1.post("/remote/login", json={"token": "test-token"})
+    sess = None
+    for sc in r.headers.getlist("Set-Cookie"):
+        m = re.search(r"session=([^;]*)", sc)
+        if m:
+            sess = m.group(1)
+    assert sess
+    c2 = _mk_remote_client(tmp_path, subdir="b")
+    c2.set_cookie("session", sess, domain="localhost")
+    r = c2.get("/remote/session")
+    assert r.get_json()["data"]["authenticated"] is True

@@ -5,6 +5,35 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Remote "Remember this device" persistent login
+
+The Mobile Remote required the device API token on every reopen:
+the session cookie's lifetime is `remote.session_hours` (12 h), and
+no persistent credential existed — so daily re-entry was inherent.
+
+The login page now offers an opt-in **"Remember this device for 30
+days"** checkbox (default unchecked — unchecked login is unchanged).
+Checked logins issue a revocable `mm_remember` credential cookie
+(HttpOnly, SameSite=Lax, Path=/remote, Secure when served over HTTPS)
+alongside the normal session. The runtime persists only a SHA-256
+hash of the credential plus an api_token fingerprint in
+`media_dir/remote_credentials.json` — the raw token is never stored
+or logged, credential rotation invalidates remembered devices, and
+logout revokes the entry server-side (not just the browser cookie).
+
+A reopening browser with a valid credential re-mints a fresh session
++ CSRF transparently via `/remote/session`; console.js also probes
+that path once on a mid-use 401 and retries before showing login.
+Session signing still derives from `api_token`, so sessions and
+remembered credentials survive restarts/reboots whenever the token
+is configured — a runtime on an ephemeral (unconfigured) api_token
+invalidates everything each boot by design. Note: cookies are not
+Secure-flagged on the plain-HTTP LAN deployment; SameSite=Lax +
+HttpOnly still apply.
+
+Config: `remote.remember_days` (default 30), `remote.session_hours`
+(default 12).
+
 ### Fixed — Mid-transfer stall: truncated body + silent stream EOF
 
 Second production failure: 85.4 MB upload streamed ~54 MB, then the

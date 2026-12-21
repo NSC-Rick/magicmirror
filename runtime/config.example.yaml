@@ -97,6 +97,12 @@ esp32:
 
 screenshot_enabled: true
 
+# Mobile Remote console (/remote)
+remote:
+  enabled: true
+  session_hours: 12      # normal session cookie lifetime (hours)
+  remember_days: 30      # "Remember this device" credential lifetime
+
 log_file: /home/pi/magicmirror/logs/runtime.log
 # Bounded event-log retention: rotate at log_max_mb, keep log_backups
 # archives. 0 disables rotation (unbounded — not recommended).

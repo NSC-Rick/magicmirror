@@ -42,7 +42,23 @@ async function api(path, opts) {
       credentials: "same-origin",
       signal: ctl ? ctl.signal : undefined,
     });
-    if (r.status === 401) { showLogin("session expired — sign in again"); }
+    if (r.status === 401) {
+      // a remembered-device credential can re-mint the session at
+      // /remote/session — probe once and retry before forcing re-login
+      if (!opts._reprobed) {
+        opts._reprobed = true;
+        try {
+          const s = await fetch("/remote/session",
+            {credentials: "same-origin"});
+          const sb = await s.json().catch(() => null);
+          if (sb && sb.ok && sb.data.authenticated) {
+            CSRF = sb.data.csrf;
+            return api(path, opts);
+          }
+        } catch (e) { /* fall through to login */ }
+      }
+      showLogin("session expired — sign in again");
+    }
     let body = null;
     try { body = await r.json(); } catch (e) { /* non-json */ }
     return {status: r.status, body: body};
@@ -118,7 +134,8 @@ async function doLogin() {
     const r = await fetch("/remote/login", {
       method: "POST", credentials: "same-origin",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({token: $("loginToken").value}),
+      body: JSON.stringify({token: $("loginToken").value,
+        remember: !!$("loginRemember").checked}),
     });
     const b = await r.json().catch(() => null);
     if (!r.ok || !b || !b.ok) {
