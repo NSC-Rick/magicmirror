@@ -5,6 +5,48 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Cold-boot audio on same-named USB devices (commissioning)
+
+The commissioned speaker and the USB microphone BOTH present the
+generic card name "USB Audio Device" → ALSA assigns `Device` /
+`Device_1` in enumeration ORDER, which is not stable across cold
+boots. A name-commissioned output (`plughw:CARD=Device_1`) could land
+on the microphone after shutdown+power-on; the runtime then
+substituted `'default'` (wrong hardware) and the mixer burned ~70
+reopens against it.
+
+New `usb:` commissioned spec — `usb:VID:PID[@devpath][:serial]` —
+resolved through the sysfs card inventory (`/sys/class/sound/cardN/
+device → idVendor/idProduct/serial/devpath`), independent of ALSA
+numbering AND card-name suffixes. `playback_devices()` /
+`capture_devices()` now annotate each device with its USB identity
+plus a ready-to-commission `usb:` spec (visible in
+`environment_snapshot`).
+
+Behavior corrections:
+
+- Absent commissioned hardware is NEVER silently substituted with
+  `'default'`: the mixer holds the commissioned intent, `out` stays
+  closed, and health/readiness report `degraded` / `unresolved`.
+- Every supervisor reopen RE-RESOLVES the spec against the current
+  enumeration (`CARD=` finds the card's new name; `usb:` follows the
+  hardware across renumbering); the existing `AudioHealthProvider`
+  hot-plug path emits `device_disconnected` / `device_recovered`.
+- Reopen backoff is bounded exponential (5s ×1.5 → 60s cap) and log
+  output is throttled (attempts 1–3, then every 10th) — no more
+  70-line identical error stream; a successful open logs RECOVERED.
+- Mixer volume/mute/bus state is untouched by re-resolution (only
+  the `aplay -D` argument changes).
+- Diagnostics distinguish missing (`not enumerated`), wrong-
+  capability (`present but has no matching endpoint`), ambiguity
+  (`pin serial or @devpath`), init failure (open exception), and
+  recovery. `audio_output_resolved` event records spec, resolved id,
+  USB identity, and probe result at boot.
+
+`resolve_output_device` no longer claims a `'default'` substitution;
+`config.example.yaml` documents all spec forms. Legacy `CARD=` and
+verbatim specs resolve unchanged.
+
 ### Added — Remote graceful shutdown (Device Power)
 
 The Mobile Remote console gains a **Device Power** section with a

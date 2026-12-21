@@ -225,7 +225,8 @@ class MixerAudioBackend(AudioBackend):
     simulated = False
     _aout = "alsa"                       # snapshot compat key
 
-    def __init__(self, output_device=None, output_factory=None):
+    def __init__(self, output_device=None, output_factory=None,
+                 device_resolver=None, commissioned=False):
         from . import audio_mixer
         self._am = audio_mixer
         missing = self.deps_missing()
@@ -234,8 +235,11 @@ class MixerAudioBackend(AudioBackend):
                 "unified mixer dependencies missing: "
                 + ", ".join(missing))
         self.mixer = audio_mixer.Mixer(
-            device=output_device, output_factory=output_factory)
+            device=output_device, output_factory=output_factory,
+            device_resolver=device_resolver,
+            commissioned=commissioned)
         self._device = output_device
+        self._commissioned = bool(commissioned)
         # Open the output at init: the mixer owns the stream for the
         # process lifetime, and a dead device surfaces at readiness
         # time — not at first play.
@@ -261,7 +265,10 @@ class MixerAudioBackend(AudioBackend):
         return out is not None and out.alive()
 
     def output_devices(self):
-        return [self._device or "default"]
+        dev = getattr(self.mixer, "device", self._device)
+        if dev:
+            return [dev]
+        return ["unresolved" if self._commissioned else "default"]
 
     def pcm_holders(self):
         """PIDs holding /dev/snd/pcm* — expected {aplay child}: the
@@ -1039,9 +1046,18 @@ def resolve_output_device(acfg):
     rid, info = wait_for_device(spec, kind="playback",
                                 timeout_s=wait_s)
     if rid:
-        if rid != spec:
-            log.info("audio: output %r → %r (%s)",
-                     spec, rid, info.get("reason"))
+        usb = info.get("usb") or {}
+        ident = ""
+        if usb:
+            ident = (" [usb %s:%s%s%s]"
+                     % (usb.get("vid"), usb.get("pid"),
+                        (" sn:" + str(usb["serial"]))
+                        if usb.get("serial") else "",
+                        (" @" + str(usb["devpath"]))
+                        if usb.get("devpath") else ""))
+        if rid != spec or ident:
+            log.info("audio: output %r%s → %r (%s)",
+                     spec, ident, rid, info.get("reason"))
         info["device"] = rid
         # Bounded silent probe on the EXACT endpoint the mixer will
         # own — a bad spec is reported at resolution time, not as
@@ -1052,8 +1068,13 @@ def resolve_output_device(acfg):
             log.warning("audio: output %r probe failed (%s)",
                         rid, note)
         return {"spec": spec, "resolved": rid, "info": info}
-    log.warning("audio: commissioned output %r absent (%s) — using "
-                "'default'", spec, info.get("reason"))
+    # Absent commissioned hardware: resolved=None + the spec's
+    # re-resolver reaches the mixer, which waits with bounded backoff
+    # instead of substituting 'default' (the cold-boot defect: 70
+    # reopens against the wrong device).
+    log.warning("audio: commissioned output %r absent (%s) — mixer "
+                "will keep retrying; 'default' is NOT substituted",
+                spec, info.get("reason"))
     return {"spec": spec, "resolved": None, "info": info}
 
 
@@ -1099,9 +1120,24 @@ def create_audio_engine(config, events, now=None, auto_thread=True,
         output_resolution = resolve_output_device(acfg)
         resolved = output_resolution["resolved"]
     if kind in ("auto", "mixer"):
+        # Commissioned specs get a re-resolver so the mixer's reopen
+        # supervisor tracks enumeration changes (usb: VID:PID specs
+        # survive ALSA card-name renumbering; CARD= specs re-resolve
+        # when the card returns). resolved=None + commissioned → the
+        # mixer waits for the hardware — 'default' is NEVER
+        # substituted for absent commissioned hardware.
+        device_resolver = None
+        _spec = (output_resolution or {}).get("spec")
+        if _spec:
+            from .hw_ids import resolve_playback
+
+            def device_resolver():
+                return resolve_playback(_spec)
         try:
-            backend = MixerAudioBackend(resolved,
-                                        output_factory=output_factory)
+            backend = MixerAudioBackend(
+                resolved, output_factory=output_factory,
+                device_resolver=device_resolver,
+                commissioned=bool(_spec))
             backend.output_resolution = output_resolution
         except Exception as e:
             if kind == "mixer":

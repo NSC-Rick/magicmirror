@@ -52,9 +52,19 @@ display:
 # ignored-with-warning leftovers, not live options.
 audio:
   backend: auto            # auto | mixer | simulated
-  # output_device: "plughw:CARD=Device,DEV=0"   # stable card-name id —
+  # output_device forms (most stable first):
+  #   usb:5a47:5858              — USB VID:PID identity; survives ALSA
+  #                                card-name renumbering when two same-
+  #                                named USB audio devices enumerate
+  #                                in a different order at boot.
+  #   usb:5a47:5858@1-1.4        — + physical port pin; also
+  #                                usb:5a47:5858:SERIAL (serial pin).
+  #   plughw:CARD=Device,DEV=0   # stable card-name id —
                            # never bare hw:N (card numbers reorder
                            # when USB enumerates differently at boot)
+  # output_device: "usb:5a47:5858"   # e.g. commissioned speaker —
+                           # VID:PID from `aplay -l` enrichment or
+                           # lsusb; see docs for serial/@port pinning.
   # av_sync_ms: PER-HARDWARE lip-sync compensation — after the player
   # reports Playing, video holds this long while predecoded audio
   # catches up to the presentation point. Calibrate on the target
@@ -66,7 +76,9 @@ audio:
 # Guest interaction / mic capture (v0.9)
 interaction:
   provider: auto           # auto | arecord | simulated
-  # device: "plughw:CARD=mic,DEV=0"
+  # device: "plughw:CARD=mic,DEV=0"   # or "usb:VID:PID" — verified
+                           # against arecord -l USB identity before
+                           # commissioning (same-name devices reorder)
 
 # Operational resilience (v0.9)
 lifecycle:

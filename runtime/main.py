@@ -100,12 +100,31 @@ class RuntimeContext:
         acfg["resolved_output_device"] = res["resolved"]
         config.audio = acfg
         self.audio_output_resolution = res
+        usb = (res.get("info") or {}).get("usb") or {}
+        ident = (f"usb {usb.get('vid')}:{usb.get('pid')}"
+                 + (f"@{usb.get('devpath')}" if usb.get("devpath")
+                    else "") if usb else res["spec"])
         self.readiness.record(
             "audio_output", critical=False,
             status=("ok" if (res["resolved"] or not res["spec"])
                     else "degraded"),
-            detail=(f"requested {res['spec'] or 'auto'} → "
-                    f"{res['resolved'] or 'default'}"))
+            detail=(f"requested {ident or 'auto'} → "
+                    f"{res['resolved'] or ('waiting — commissioned '
+                                           'absent' if res['spec']
+                                           else 'default')}"))
+        try:
+            self.events.log(
+                "audio_output_resolved",
+                {"spec": res["spec"], "resolved": res["resolved"],
+                 "usb": usb or None,
+                 "reason": (res.get("info") or {}).get("reason"),
+                 "probe": (res.get("info") or {}).get(
+                     "endpoint_probe"),
+                 "commissioned_absent": bool(res["spec"]) and
+                 not res["resolved"]},
+                source="audio")
+        except Exception:
+            pass
         # Recovery policy BEFORE MediaEngine init — a prior warm_*
         # stall must gate THIS boot's warm-up decision; waiting until
         # after init let the cycle queue anyway (rc.9 defect #003).

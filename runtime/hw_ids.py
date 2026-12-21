@@ -29,8 +29,71 @@ import re
 import shutil
 import subprocess
 import time
+from pathlib import Path
 
 _ALSA_TIMEOUT = 10.0
+
+
+def _usb_card_inventory():
+    """Map each /sys/class/sound/cardN to its USB identity.
+
+    USB audio drivers assign the GENERIC names 'Device', 'Device_1',
+    'Device_2'… in enumeration order — the name alone is NOT a stable
+    identity when two USB audio devices coexist (the cold-boot defect:
+    the speaker booted as Device while the mic claimed Device_1).
+    The real identity is USB VID:PID (+ serial + physical topology
+    port), read from sysfs — independent of ALSA numbering AND of the
+    driver's name suffix.
+
+    /sys/class/sound/cardN/device resolves to the card's device node
+    (…/usbH/H-P/H-P:1.0/sound/cardN); the USB interface's parent dir
+    carries idVendor/idProduct/serial/devpath. Hosts without sysfs
+    (dev/CI) return [] — never raises.
+    """
+    out = []
+    snd = Path("/sys/class/sound")
+    try:
+        cards = sorted(p for p in snd.iterdir() if p.name.startswith("card"))
+    except OSError:
+        return out
+    for c in cards:
+        card_name = None
+        try:
+            card_name = (c / "id").read_text().strip()
+        except OSError:
+            pass
+        try:
+            card_num = int(c.name[4:])
+        except ValueError:
+            card_num = None
+        vid = pid = serial = devpath = None
+        try:
+            node = (c / "device").resolve()
+            # walk ancestors until the USB device dir (has idVendor)
+            for anc in (node, *node.parents):
+                if (anc / "idVendor").exists():
+                    vid = (anc / "idVendor").read_text().strip().lower()
+                    pid = (anc / "idProduct").read_text().strip().lower()
+                    try:
+                        serial = (anc / "serial").read_text().strip()
+                    except OSError:
+                        serial = None
+                    devpath = anc.name          # e.g. "1-1.3" topology
+                    break
+        except OSError:
+            pass
+        out.append({"card": card_num, "card_name": card_name,
+                    "vid": vid, "pid": pid, "serial": serial,
+                    "devpath": devpath})
+    return out
+
+
+def usb_inventory():
+    """Public accessor — cached per call site, never raises."""
+    try:
+        return _usb_card_inventory()
+    except Exception:
+        return []
 
 
 def _parse_aplay_l(text):
@@ -62,6 +125,21 @@ def _parse_aplay_l(text):
     return devs
 
 
+def _enrich_usb(devs):
+    """Annotate each device dict with its USB identity (vid/pid/
+    serial/devpath) from the sysfs card inventory — the information an
+    operator needs to commission a `usb:` spec, and the report-side
+    evidence of which physical device a CARD= name pointed at."""
+    inv = {c["card"]: c for c in _usb_card_inventory()}
+    for d in devs:
+        u = inv.get(d.get("card"))
+        if u and u.get("vid"):
+            d["usb"] = {"vid": u["vid"], "pid": u["pid"],
+                        "serial": u["serial"], "devpath": u["devpath"],
+                        "spec": f"usb:{u['vid']}:{u['pid']}"}
+    return devs
+
+
 def playback_devices():
     """`aplay -l` → list of playback device dicts ([] without ALSA)."""
     if not shutil.which("aplay"):
@@ -71,7 +149,7 @@ def playback_devices():
                              text=True, timeout=_ALSA_TIMEOUT).stdout
     except Exception:
         return []
-    return _parse_aplay_l(out)
+    return _enrich_usb(_parse_aplay_l(out))
 
 
 def capture_devices():
@@ -83,7 +161,7 @@ def capture_devices():
                              text=True, timeout=_ALSA_TIMEOUT).stdout
     except Exception:
         return []
-    return _parse_aplay_l(out)
+    return _enrich_usb(_parse_aplay_l(out))
 
 
 _NUMERIC_RE = re.compile(
@@ -96,7 +174,67 @@ def _stable_form(kind, card_name, dev):
     return f"plughw:CARD={card_name},DEV={dev if dev is not None else 0}"
 
 
-def resolve_alsa_id(spec, devices, default_dev=0):
+def _match_usb_spec(spec, devices, usb_inventory, info):
+    """Resolve a `usb:`-commissioned spec to this boot's ALSA id.
+
+    Spec grammar (commas/quotes stripped earlier):
+        usb:{vid}:{pid}              — VID:PID match
+        usb:{vid}:{pid}@{devpath}    — + physical port, e.g. @1-1.3
+        usb:{vid}:{pid}:{serial}     — + serial string
+
+    Resolution walks the sysfs card inventory — NOT the ALSA card
+    name, which is enumeration-order-dependent for same-named USB
+    devices (the cold-boot defect: speaker claimed 'Device', mic
+    claimed 'Device_1'). The matched card then maps onto the
+    aplay/arecord `devices` list. Two distinct failure reasons are
+    recorded: USB device absent vs. present-but-wrong-endpoint-kind.
+    Returns the id or None."""
+    m = re.match(r"^usb:([0-9a-fA-F]{4}):([0-9a-fA-F]{4})"
+                 r"(?:@([^:]+))?(?::(.+))?$", spec)
+    if not m:
+        info["reason"] = ("malformed usb spec (expected "
+                          "usb:vid:pid[@devpath][:serial])")
+        return None
+    vid, pid = m.group(1).lower(), m.group(2).lower()
+    want_path, want_serial = m.group(3), m.group(4)
+    info["usb"] = {"vid": vid, "pid": pid, "serial": want_serial,
+                   "devpath": want_path}
+    if usb_inventory is None:
+        usb_inventory = _usb_card_inventory()
+    matches = [c for c in usb_inventory
+               if c["vid"] == vid and c["pid"] == pid]
+    if want_serial is not None:
+        matches = [c for c in matches if c["serial"] == want_serial]
+    if want_path is not None:
+        matches = [c for c in matches if c["devpath"] == want_path]
+    if not matches:
+        info["reason"] = (f"usb {vid}:{pid}"
+                          + (f" serial {want_serial}"
+                             if want_serial else "")
+                          + (f" @{want_path}" if want_path else "")
+                          + " not enumerated")
+        return None
+    if len(matches) > 1:
+        info["reason"] = (f"usb {vid}:{pid} matches {len(matches)} "
+                          "cards — pin serial or @devpath")
+        info["candidates"] = [
+            {k: c[k] for k in ("card_name", "serial", "devpath")}
+            for c in matches]
+        return None
+    card = matches[0]
+    info["usb"]["card_name"] = card["card_name"]
+    info["usb"]["serial"] = card["serial"]
+    info["usb"]["devpath"] = card["devpath"]
+    for d in devices:
+        if d.get("card_name") == card["card_name"]:
+            return d["id"]
+    info["reason"] = (f"usb {vid}:{pid} present (card "
+                      f"{card['card_name']}) but has no matching "
+                      "endpoint")
+    return None
+
+
+def resolve_alsa_id(spec, devices, default_dev=0, usb_inventory=None):
     """Resolve a commissioned spec to the device string to hand ALSA.
 
     Returns (resolved_id, info) — info explains the decision:
@@ -110,6 +248,19 @@ def resolve_alsa_id(spec, devices, default_dev=0):
                            "stable_id": None,
                            "reason": "system default"}
     spec = str(spec).strip()
+
+    # usb:VID:PID[@devpath][:serial] — the ONLY identity stable under
+    # USB enumeration-order changes; resolves to a CARD-name id.
+    if spec.startswith("usb:"):
+        info = {"matched": False, "stable_id": None}
+        rid = _match_usb_spec(spec, devices, usb_inventory, info)
+        info["matched"] = rid is not None
+        info["stable_id"] = rid
+        if rid is not None:
+            info["card_name"] = info.get(
+                "usb", {}).get("card_name")
+            info["reason"] = "usb identity resolved"
+        return rid, info
 
     # CARD=Name shorthand → first matching card
     if spec.startswith("CARD="):
@@ -156,28 +307,35 @@ def resolve_alsa_id(spec, devices, default_dev=0):
                   "reason": "non-ALSA spec — passed through"}
 
 
-def resolve_playback(spec):
-    return resolve_alsa_id(spec, playback_devices())
+def resolve_playback(spec, usb_inventory=None):
+    return resolve_alsa_id(spec, playback_devices(),
+                           usb_inventory=usb_inventory)
 
 
-def resolve_capture(spec):
-    return resolve_alsa_id(spec, capture_devices())
+def resolve_capture(spec, usb_inventory=None):
+    return resolve_alsa_id(spec, capture_devices(),
+                           usb_inventory=usb_inventory)
 
 
 def wait_for_device(spec, kind="playback", timeout_s=25.0, poll_s=1.0,
-                    now=None, sleep=None):
+                    now=None, sleep=None, usb_inventory=None):
     """Bounded wait for a commissioned device to enumerate.
 
     Delayed USB enumeration at boot is normal (the AOC audio device
     takes ~1-3 s after power). Returns (resolved_id, info, waited_s).
     kind: 'playback' (aplay) | 'capture' (arecord).
+    usb_inventory: injectable sysfs snapshot for tests — None re-reads
+    /sys/class/sound each poll (required: enumeration IS the thing
+    we're waiting on).
     """
     now = now or time.time
     sleep = sleep or time.sleep
     fn = playback_devices if kind == "playback" else capture_devices
     t0 = now()
     while True:
-        rid, info = resolve_alsa_id(spec, fn())
+        inv = _usb_card_inventory() if usb_inventory is None \
+            else usb_inventory
+        rid, info = resolve_alsa_id(spec, fn(), usb_inventory=inv)
         if rid is not None:
             info["waited_s"] = round(now() - t0, 1)
             return rid, info

@@ -712,10 +712,18 @@ class Mixer:
     """
 
     def __init__(self, device=None, output_factory=None,
-                 reopen_cooldown_s=5.0, now=None):
+                 reopen_cooldown_s=5.0, now=None,
+                 device_resolver=None, commissioned=False):
         self.device = device
         self._output_factory = output_factory or (
             lambda dev: OutputStream(dev))
+        # device_resolver(): non-blocking single-shot spec re-resolution
+        # -> (resolved_id, info); called on every reopen so a usb:/CARD=
+        # commissioned spec tracks post-boot enumeration. commissioned:
+        # the device is deliberately chosen — NEVER substitute 'default'
+        # for absent commissioned hardware (the cold-boot defect).
+        self._device_resolver = device_resolver
+        self._commissioned = bool(commissioned)
         self._now = now or time.monotonic
         self.sources = {}
         self.history = []
@@ -724,10 +732,14 @@ class Mixer:
         self._stop = threading.Event()
         self._thread = None
         self._lock = threading.RLock()
-        # output supervision — throttled reopen, honest counters
+        # output supervision — bounded exponential backoff, honest
+        # counters, throttled logging (70-identical-error defect)
         self.reopen_cooldown_s = float(reopen_cooldown_s)
         self._reopen_at = 0.0
+        self._reopen_wait = self.reopen_cooldown_s
         self.reopens = 0               # supervisor-initiated reopens
+        self.reopen_failures = 0       # consecutive failed/absent reopens
+        self.device_switches = 0       # resolved-id changes via resolver
         self.manual_reopens = 0        # operator-initiated reopens
         self._manual_reopen = False    # reopen-in-flight guard
         self.last_output_error = None
@@ -760,6 +772,21 @@ class Mixer:
 
     # ------------------------------------------------------------- output
     def open_output(self):
+        if self._commissioned and self.device is None:
+            # Commissioned hardware absent — the mixer WAITS (supervisor
+            # retries) instead of silently substituting the unrelated
+            # 'default' device. Not counted as an open attempt. A stale
+            # dead stream is dropped so `out is None` truthfully
+            # signals "hardware absent".
+            self.last_output_error = \
+                "commissioned audio device not enumerated"
+            if self.out is not None:
+                try:
+                    self.out.close()
+                except Exception:
+                    pass
+                self.out = None
+            return
         self.out = self._output_factory(self.device)
         self.stats["output_opens"] += 1
         # session-unique stream identity across reopens — the output
@@ -791,8 +818,12 @@ class Mixer:
                     self.out.close()
                 except Exception:
                     pass
+            self._re_resolve()
             try:
                 self.open_output()
+                if self.out is None:
+                    return {"reopened": False,
+                            "reason": self.last_output_error}
                 self.manual_reopens += 1
                 return {"reopened": True,
                         "stream_id": getattr(
@@ -810,25 +841,76 @@ class Mixer:
         for k in ("pipe_queue_max_ms_win", "alsa_delay_max_ms_win"):
             self.stats[k] = 0.0
 
+    def _re_resolve(self):
+        """Re-resolve the commissioned spec against THIS enumeration —
+        USB card names (Device/Device_1) are enumeration-order
+        dependent, so a stale resolved id is corrected here and usb:
+        specs track identity across renumbering. Mixes/GAINs/buses are
+        untouched: only `self.device` (which aplay -D gets) changes."""
+        if self._device_resolver is None:
+            return
+        try:
+            rid, info = self._device_resolver()
+        except Exception as e:
+            self.last_output_error = \
+                f"device re-resolution failed: {e}"
+            return                      # keep last-known device
+        if rid != self.device:
+            log.info("audio output re-resolved %r → %r (%s)",
+                     self.device, rid, (info or {}).get("reason"))
+            self.device = rid
+            self.device_switches += 1
+        elif rid is None and self.device is None:
+            pass                        # still absent — note stays
+
     def _maybe_reopen(self):
-        """Bounded reopen — at most one attempt per cooldown. The PCM
-        holder set is the truth that an aout actually acquired
-        hardware."""
+        """Bounded reopen — exponential backoff (cooldown → 60s cap)
+        between attempts, commissioned spec re-resolved each attempt.
+        Failures after the 3rd are logged only every 10th attempt —
+        never a 70-line identical error stream."""
         if self._manual_reopen:
             return             # operator reopen owns this window
         now = self._now()
         if now < self._reopen_at:
             return
-        self._reopen_at = now + self.reopen_cooldown_s
+        self._reopen_at = now + self._reopen_wait
+        self._re_resolve()
         try:
             self.open_output()
+            if self.out is None:
+                # commissioned hardware absent — waiting, not failing
+                self.reopen_failures += 1
+                if self.reopen_failures <= 3 or \
+                        self.reopen_failures % 10 == 0:
+                    log.warning("audio output waiting for commissioned "
+                                "device (attempt %d): %s",
+                                self.reopen_failures,
+                                self.last_output_error)
+                self._reopen_wait = min(
+                    self._reopen_wait * 1.5, 60.0)
+                return
             self.reopens += 1
+            if self.reopen_failures:
+                log.warning(
+                    "audio output RECOVERED on %r after %d "
+                    "missed attempts (reopen %d)",
+                    self.device, self.reopen_failures, self.reopens)
+            else:
+                log.warning("audio output reopened (attempt %d)",
+                            self.reopens)
             self.last_output_error = None
-            log.warning("audio output reopened (attempt %d)",
-                        self.reopens)
+            self.reopen_failures = 0
+            self._reopen_wait = self.reopen_cooldown_s
         except Exception as e:
             self.last_output_error = str(e)
-            log.error("audio output reopen failed: %s", e)
+            self.reopen_failures += 1
+            if self.reopen_failures <= 3 or \
+                    self.reopen_failures % 10 == 0:
+                log.error("audio output reopen failed "
+                          "(consecutive %d): %s",
+                          self.reopen_failures, e)
+            self._reopen_wait = min(
+                self._reopen_wait * 1.5, 60.0)
 
     # ------------------------------------------------------------- sources
     def add(self, source):
@@ -1026,10 +1108,13 @@ class Mixer:
         return {
             "engine": self.engine,
             "device": self.device,
+            "commissioned": self._commissioned,
             "output_open": bool(self.out and self.out.alive()),
             "output": info,
             "output_opens": self.stats["output_opens"],
             "reopens": self.reopens,
+            "reopen_failures": self.reopen_failures,
+            "device_switches": self.device_switches,
             "manual_reopens": self.manual_reopens,
             "last_output_error": self.last_output_error,
             "sink_queue_cap_ms": self.sink_queue_cap_ms,
