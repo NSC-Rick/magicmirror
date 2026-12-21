@@ -13,6 +13,8 @@ const fmtDb = (v) => (v === null || v === undefined) ? "—"
 let CSRF = null;
 let FAST = null, SLOW = null;
 let pollFails = 0;
+let shuttingDown = false;   // accepted power-off — connectivity loss
+                            // after this point is EXPECTED, not an error
 let lastCalib = {active: false, outcome: null};
 let volDragging = false;
 
@@ -43,6 +45,7 @@ async function api(path, opts) {
       signal: ctl ? ctl.signal : undefined,
     });
     if (r.status === 401) {
+      if (shuttingDown) return {status: r.status, body: null};
       // a remembered-device credential can re-mint the session at
       // /remote/session — probe once and retry before forcing re-login
       if (!opts._reprobed) {
@@ -495,7 +498,55 @@ function markLaunchButtons(d) {
   });
 }
 
+/* ---------------- device power ---------------- */
+
+async function doShutdown() {
+  if (shuttingDown) return;               // idempotent — one request
+  if (!confirm(
+    "Power off the Mirror?\n\nThe Raspberry Pi will shut down " +
+    "safely — use this before unplugging or moving it. It stays " +
+    "off until it is powered back on."))
+    return;
+  const btn = $("shutdownBtn");
+  btn.disabled = true;                    // repeated taps are inert
+  setMsg($("pwrMsg"), "requesting shutdown…", "");
+  const r = await api("/system/shutdown",
+    {method: "POST", body: {reason: "remote console shutdown"}});
+  if (!r.body || !r.body.ok) {
+    // never accepted — this IS an unexpected failure
+    btn.disabled = false;
+    setMsg($("pwrMsg"),
+      "shutdown request failed" + httpNote(r.status) +
+      " — check connection and try again", "err");
+    return;
+  }
+  shuttingDown = true;
+  $("pwrPill").classList.remove("hidden");
+  // no new launches while the mirror powers down
+  document.querySelectorAll(
+    "[data-act], #expList button, #seqList button, #cfgApply")
+    .forEach(b => b.disabled = true);
+  setMsg($("pwrMsg"),
+    "shutdown accepted — the Mirror is powering off. The " +
+    "connection will drop shortly; that is expected.", "okm");
+  setPill($("connPill"), "shutting down", "warn");
+  stopPolling();
+  // expected loss of connectivity — light probe until the socket
+  // dies; ONLY failures before acceptance count as errors.
+  const probe = setInterval(async () => {
+    const p = await api("/system/shutdown/status");
+    if (!p.body) {
+      clearInterval(probe);
+      setMsg($("pwrMsg"),
+        "connection closed — the Mirror is powering off. " +
+        "Power it back on to use the console again.", "okm");
+      setPill($("connPill"), "powered off", "bad");
+    }
+  }, 3000);
+}
+
 async function launchExp(id, kind) {
+  if (shuttingDown) return;
   /* Two launch paths exist on the runtime contract: directed defs run
      through the director (/experiences/start), classic sequences run
      through the sequence engine (/experiences/execute). The list's
@@ -836,6 +887,7 @@ async function confirmApplied(checkFn, label, msgEl) {
 }
 
 async function quickAction(act) {
+  if (shuttingDown) return;
   if (act === "launch") {
     document.getElementById("expCard").scrollIntoView({behavior: "smooth"});
     return;
@@ -889,6 +941,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (e.key === "Enter") doLogin();
   });
   $("logoutBtn").onclick = doLogout;
+  $("shutdownBtn").onclick = doShutdown;
   document.querySelectorAll("[data-act]").forEach(b => {
     b.onclick = () => quickAction(b.dataset.act);
   });

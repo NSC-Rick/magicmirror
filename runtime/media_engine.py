@@ -31,6 +31,7 @@ from pathlib import Path
 from shared import constants as C
 from . import audio_mixer as _am
 from . import display as dmod
+from . import owned_procs as _procs
 
 log = logging.getLogger("media_engine")
 
@@ -1627,16 +1628,19 @@ class LibVlcBackend(PlayerBackend):
                 plan["src"], dst, plan["spec"], is_image=plan["is_image"])
             log.info("canvas bake start: %s", " ".join(args))
             try:
-                self._bake_proc = subprocess.Popen(
-                    args, stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE, text=True)
+                self._bake_proc = _procs.REGISTRY.track(
+                    subprocess.Popen(
+                        args, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE, text=True),
+                    "ffmpeg-bake")
                 _, serr = self._bake_proc.communicate(timeout=300)
                 ok = self._bake_proc.returncode == 0
                 err = (serr or "").strip()[-400:] or None
             except Exception as e:
                 ok, err = False, str(e)
             finally:
+                _procs.REGISTRY.untrack(self._bake_proc)
                 self._bake_proc = None
         if self._handle is not handle or handle.done.is_set():
             return  # superseded while baking — drop the result
@@ -2159,9 +2163,11 @@ class CvlcBackend(PlayerBackend):
             cmd.append("--fullscreen")
         cmd += ["--loop", str(self._underlay_path)]
         try:
-            self._u_proc = subprocess.Popen(
-                cmd, env=self._env(),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._u_proc = _procs.REGISTRY.track(
+                subprocess.Popen(
+                    cmd, env=self._env(),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+                "cvlc-underlay")
             log.info("black underlay surface active (cvlc)")
         except OSError as e:
             log.warning("black underlay unavailable: %s", e)
@@ -2169,12 +2175,15 @@ class CvlcBackend(PlayerBackend):
 
     def drop_underlay(self):
         p, self._u_proc = self._u_proc, None
-        if p and p.poll() is None:
-            p.terminate()
-            try:
-                p.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                p.kill()
+        try:
+            if p and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        finally:
+            _procs.REGISTRY.untrack(p)
 
     def release(self):
         self.drop_underlay()
@@ -2222,9 +2231,11 @@ class CvlcBackend(PlayerBackend):
             cmd.append("--loop")
         cmd.append(str(path))
         try:
-            self._proc = subprocess.Popen(
-                cmd, env=self._env(),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._proc = _procs.REGISTRY.track(
+                subprocess.Popen(
+                    cmd, env=self._env(),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+                "cvlc-play")
         except OSError as e:
             self._tracker.status = C.PB_FAILED
             self._tracker.last_error = str(e)
@@ -2236,6 +2247,7 @@ class CvlcBackend(PlayerBackend):
 
         def watch():
             proc.wait()
+            _procs.REGISTRY.untrack(proc)
             if not handle.done.is_set():
                 ok = proc.returncode == 0
                 self._tracker.status = (C.PB_COMPLETED if ok else C.PB_FAILED)
@@ -2251,13 +2263,17 @@ class CvlcBackend(PlayerBackend):
         return handle
 
     def stop(self):
-        if self._proc and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-            self._tracker.status = C.PB_STOPPED
+        p = self._proc
+        try:
+            if p and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                self._tracker.status = C.PB_STOPPED
+        finally:
+            _procs.REGISTRY.untrack(p)
         self._proc = None
         if self._handle and not self._handle.done.is_set():
             self._handle.finish()
@@ -3059,6 +3075,10 @@ class MediaEngine:
         executor is wedged (the watchdog/fatal path owns that case —
         shutdown must never block on it)."""
         self.release_surface()
+        if not hasattr(self.backend, "_mp"):
+            # subprocess/null backends have no persistent player —
+            # release() above already terminated their children.
+            return True
         deadline = time.monotonic() + max(0.5, float(grace_s))
         while time.monotonic() < deadline:
             if getattr(self.backend, "_mp", True) is None:

@@ -30,7 +30,13 @@ class SequenceEngine:
     def running_id(self):
         return self._running_id if self.running else None
 
+    def set_shutdown_block(self, on):
+        """System power-off pending — new sequence runs are refused."""
+        self._shutdown_block = bool(on)
+
     def execute(self, experience):
+        if getattr(self, "_shutdown_block", False):
+            raise RuntimeError("system shutdown in progress")
         if self.running:
             raise RuntimeError("an experience is already running")
         self._cancel.clear()

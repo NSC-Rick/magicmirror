@@ -21,6 +21,7 @@ from flask import Flask
 
 from shared import constants as C
 from .config import Config
+from . import owned_procs as _procs
 from .state_machine import StateMachine, InvalidTransition
 from .media_engine import MediaEngine
 from .asset_manager import AssetManager
@@ -238,6 +239,11 @@ class RuntimeContext:
             lambda: ExperienceDirector(
                 build_subsystems(self), self.events,
                 device_id=config.device_id))
+        # Coordinated power-off coordinator — /remote and /api/v1 both
+        # funnel through it; the worker thread owns the teardown so the
+        # HTTP ack always lands before the OS is asked to power off.
+        from .system_shutdown import SystemShutdown
+        self.system_shutdown = SystemShutdown(self)
         # Speech Recognition Engine — offline ASR tapped off the GIE's
         # single capture stream (no second mic process). Publishes
         # speech.* events; armed mode requests activations through the
@@ -697,8 +703,9 @@ class RuntimeContext:
         Order: safe-state cues → audio children (ffmpeg/aplay) → video
         surface/players → mic capture."""
         if getattr(self, "_shutdown_done", False):
-            return
+            return getattr(self, "_shutdown_results", None)
         self._shutdown_done = True
+        results = {}
         deadline = time.monotonic() + max(1.0, float(budget_s))
         steps = [
             ("director", 2.0,
@@ -713,6 +720,11 @@ class RuntimeContext:
              lambda: self.audio.shutdown()),
             ("media", 4.0,
              lambda: self.media.shutdown(grace_s=3.5)),
+            # owned-child sweep — SIGTERM/SIGKILLs any tracked child
+            # (cvlc/ffmpeg/aplay) the graceful steps missed. No locks
+            # involved: the orphaned-cvlc-on-systemd-stop fix.
+            ("owned_children", 2.5,
+             lambda: _procs.REGISTRY.sweep(grace_s=2.0)),
             ("speech", 1.5,
              lambda: getattr(self.speech, "shutdown",
                              lambda: None)()),
@@ -728,6 +740,7 @@ class RuntimeContext:
             if rem <= 0:
                 log.warning("shutdown: budget exhausted before '%s'",
                             name)
+                results[name] = "skipped_budget"
                 break
             err = []
             def _run(f=fn, err=err):
@@ -742,10 +755,24 @@ class RuntimeContext:
             if t.is_alive():
                 log.warning("shutdown: '%s' exceeded %.1fs cap — "
                             "abandoned", name, rem)
+                results[name] = "abandoned"
             elif err:
                 log.warning("shutdown: '%s' failed: %s", name, err[0])
+                results[name] = f"failed: {err[0]}"
+            else:
+                results[name] = "ok"
+        self._shutdown_results = results
         log.info("runtime shutdown complete (%.1fs of %.1fs budget)",
                  time.monotonic() - (deadline - budget_s), budget_s)
+        return results
+
+    @property
+    def shutdown_pending(self):
+        """True once an operator system-shutdown has been accepted —
+        launch paths (API, voice activation, summoning) check this to
+        reject new work while the mirror powers down."""
+        return bool(getattr(self, "system_shutdown", None)
+                    and self.system_shutdown.pending)
 
     def set_av_sync_ms(self, ms):
         """Live lip-sync calibration — updates the AvLink compensation

@@ -5,6 +5,51 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Remote graceful shutdown (Device Power)
+
+The Mobile Remote console gains a **Device Power** section with a
+visually-separated "Shutdown Mirror" button, explicit confirmation,
+in-progress messaging, and expected-vs-unexpected disconnect handling
+(the connection dropping AFTER an accepted request is normal — the
+mirror is powering off).
+
+`POST /api/v1/system/shutdown` reuses the existing auth surface —
+bearer token or remote session — with mutating-verb CSRF enforcement.
+Requests are idempotent (a duplicate reports the in-flight request);
+new experience/summoning/voice launches and manual plays return
+`409 shutdown_pending` once accepted. `GET /api/v1/system/shutdown/
+status` and the `shutdown` field in `/status` expose progress.
+
+The `SystemShutdown` coordinator runs teardown on a worker so the
+HTTP ack lands long before the OS is asked to power off: inhibit
+launches → terminate active experience → `ctx.shutdown` (now returns
+per-step results) → owned-child sweep → run-report flush → fixed
+`sudo -n /sbin/shutdown -h now` (no user input, never prompts — a
+missing sudoers grant fails fast and is logged, never reported as
+success). Structured events: `shutdown_requested`, `shutdown_accepted`,
+`shutdown_experience_terminated`, `playback_cleanup`, `report_flush`,
+`os_shutdown_requested`/`os_shutdown_failed`.
+
+**Privileged authorization (deployment):** grant ONLY the power-off
+command — `/etc/sudoers.d/magicmirror-shutdown` via `visudo`:
+`pi ALL=(root) NOPASSWD: /sbin/shutdown -h now`. Removal: delete the
+file and restart `magicmirror-runtime`. On Windows/dev hosts the
+command is absent, `os_shutdown_failed` is logged, and nothing else
+changes — graceful degradation, never a false success.
+
+### Fixed — Orphaned VLC on service stop (owned-process backstop)
+
+Stopping `magicmirror-runtime` could leave a `cvlc` child holding an
+open file on `/mnt/magicmirror`: graceful release runs under
+`_play_lock`/the libvlc executor, and a wedged call made the shutdown
+step abandon before children were reaped. All runtime-spawned children
+(cvlc playback + underlay, ffmpeg canvas bake, ffmpeg decode, aplay
+output) now register with a process-wide `OwnedProcessRegistry`; a new
+`owned_children` teardown step SIGTERMs, waits a bounded grace, then
+SIGKILLs survivors — only tracked PIDs, never name-matched processes.
+Non-libvlc `media.shutdown` also no longer burns its grace polling a
+nonexistent `_mp` attr.
+
 ### Added — Remote "Remember this device" persistent login
 
 The Mobile Remote required the device API token on every reopen:

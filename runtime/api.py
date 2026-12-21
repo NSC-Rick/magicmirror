@@ -9,7 +9,7 @@ The API exposes device control only — never OS shell access.
 
 import time
 
-from flask import Blueprint, Response, jsonify, request
+from flask import Blueprint, Response, jsonify, request, session
 
 from shared import constants as C
 from shared.schemas import ok, err, require_fields, new_correlation_id
@@ -127,6 +127,7 @@ def create_api(runtime):
                             C.AUDIO_BUS_MEDIA, {}).get("volume"),
                         "volume_effective": runtime.media.volume,
                         "experience_running": runtime.sequences.running_id,
+                        "shutdown": runtime.system_shutdown.snapshot(),
                         "playback": runtime.media.playback_status(),
                         "maintenance": runtime.maintenance,
                         "animation": runtime.animations.status(),
@@ -422,8 +423,37 @@ def create_api(runtime):
 
     # -- playback -------------------------------------------------------------
 
+    @bp.route("/system/shutdown", methods=["POST"])
+    def system_shutdown():
+        """Operator power-off — validated here (bearer token OR remote
+        session + CSRF, enforced by the blueprint auth gate), coordinated
+        by SystemShutdown on a worker so this ack returns long before
+        the OS is asked to power off. Idempotent: repeats while pending
+        report the in-flight request instead of failing."""
+        p = request.get_json(force=True, silent=True) or {}
+        reason = str(p.get("reason") or "operator request")[:200]
+        source = ("remote_console" if session.get("remote_auth")
+                  else "api")
+        res = runtime.system_shutdown.request(reason=reason,
+                                              source=source)
+        if res.get("already_pending"):
+            # idempotent acknowledgement — not an error
+            return respond({"shutdown": "pending",
+                            "accepted": False,
+                            "duplicate": True,
+                            "requested": res["requested"]})
+        return respond({"shutdown": "accepted",
+                        "requested": res["requested"]}, 202)
+
+    @bp.route("/system/shutdown/status", methods=["GET"])
+    def system_shutdown_status():
+        return respond({"shutdown": runtime.system_shutdown.snapshot()})
+
     @bp.route("/playback/play", methods=["POST"])
     def play():
+        if runtime.shutdown_pending:
+            return fail("shutdown_pending",
+                        "system shutdown in progress", 409)
         p = request.get_json(force=True, silent=True) or {}
         path = None
         meta = {}
@@ -562,6 +592,9 @@ def create_api(runtime):
             runtime.experiences.get(p.get("experience_id"))
         if not exp:
             return fail(C.ERR_NOT_FOUND, "experience not deployed", 404)
+        if runtime.shutdown_pending:
+            return fail("shutdown_pending",
+                        "system shutdown in progress", 409)
         if runtime.sequences.running:
             return fail(C.ERR_BUSY, "an experience is already running", 409)
         try:
@@ -619,7 +652,8 @@ def create_api(runtime):
                                     else "experiences/start")})
         except DirectorError as e:
             return fail(e.code, str(e),
-                        409 if e.code == "busy" else 400)
+                        409 if e.code in ("busy", "shutdown_pending")
+                        else 400)
         return respond(res, 202)
 
     @bp.route("/experiences/abort", methods=["POST"])

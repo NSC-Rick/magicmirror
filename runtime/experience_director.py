@@ -370,11 +370,17 @@ class ExperienceDirector:
                 return
 
     _maintenance_block = False
+    _shutdown_block = False
 
     def set_maintenance(self, on):
         self._maintenance_block = bool(on)
         if on and self._exec:
             self.abort("maintenance mode entered")
+
+    def set_shutdown_block(self, on):
+        """System power-off pending — new starts are refused so nothing
+        launches while the mirror tears down."""
+        self._shutdown_block = bool(on)
 
     # ------------------------------------------------------------- execution
     def start(self, exp_id=None, scene_id=None, auto=False,
@@ -382,6 +388,9 @@ class ExperienceDirector:
         with self._lock:
             if self._exec:
                 raise DirectorError("busy", "experience already active")
+            if self._shutdown_block:
+                raise DirectorError("shutdown_pending",
+                                    "system shutdown in progress")
             if self._maintenance_block:
                 raise DirectorError("maintenance", "maintenance mode active")
             d = self._defs.get(exp_id) if exp_id else None

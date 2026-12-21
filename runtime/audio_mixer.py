@@ -350,6 +350,8 @@ class MixSource:
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        from . import owned_procs as _procs
+        _procs.REGISTRY.track(self.proc, "ffmpeg-decode")
         p = self.proc
         # stderr MUST drain continuously — an undrained pipe fills at
         # ~64 KB and blocks ffmpeg on write (physical finding).
@@ -379,6 +381,8 @@ class MixSource:
                 raise RuntimeError(f"ffmpeg rc={rc}: {err}")
         finally:
             self.proc = None
+            from . import owned_procs as _procs
+            _procs.REGISTRY.untrack(p)
             if p.poll() is None:
                 p.kill()
                 p.wait()
@@ -580,6 +584,8 @@ class OutputStream:
         threading.Thread(target=self._watch_stderr, args=(p,),
                          daemon=True, name="alsa-out-err").start()
         self.proc = p
+        from . import owned_procs as _procs
+        _procs.REGISTRY.track(p, "aplay-out")
         self.open_count += 1
         self.opened_at_mono = time.monotonic()
         self.opened_at_wall = time.time()
@@ -679,6 +685,7 @@ class OutputStream:
         p, self.proc = self.proc, None
         if p is None:
             return
+        from . import owned_procs as _procs
         try:
             p.stdin.close()
             p.wait(timeout=grace_s)
@@ -688,6 +695,8 @@ class OutputStream:
                 p.wait(timeout=2)
             except Exception:
                 pass
+        finally:
+            _procs.REGISTRY.untrack(p)
         log.info("audio output CLOSED")
 
 
