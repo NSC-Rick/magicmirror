@@ -5,6 +5,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Workshop speech detection: fragmented answers rejected (R0430)
+
+`min_speech_ms` (300 ms) required CONTIGUOUS above-threshold frames: a
+single 50 ms sub-threshold frame while below the minimum zeroed and
+discarded the entire accumulated utterance. Natural syllable gaps,
+plosive closures and breath pauses routinely dip below the detection
+threshold inside the first 300 ms, so real guest answers fragmented
+into sub-300 ms bursts — detected (`speech_started`), discarded, and
+never completed. R0430: the operator's first answer produced three
+speech-starts (peak −33 dBFS, 6.4 dB above threshold) and no
+completion; only the repeated answer finished the scene.
+
+An unqualified burst now holds a bounded **bridge window**
+(`bridge_ms`, default 300 ms): the burst parks in EOS, resumed speech
+continues accumulating (silent frames never count toward the
+minimum), and silence outlasting the window discards the burst
+exactly as before — isolated noise rejection is preserved. Qualified
+utterances keep the full `end_silence_ms` endpoint window; response-
+timeout, playback-suppression, classifying-session and session-reset
+semantics are unchanged. `response_complete` now carries
+`session_evidence` (speech_starts / qualified / discarded /
+total_speech_ms / session peak) so rejected segments are visible on
+the success path too. No provider VAD, sensitivity, calibration or
+experience changes.
+
 ### Fixed — Orphaned AWAKENING after standalone playback (R0377–R0380)
 
 Manual Studio playback (`play_media`, `/playback/play`,

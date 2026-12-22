@@ -1,14 +1,17 @@
-"""Workshop speech-detection investigation — R0430.
+"""Workshop speech-detection fix — R0430.
 
-Reproduces the functional failure: the operator's first answer
-fragmented into three above-threshold bursts separated by sub-threshold
-frames, each under min_speech_ms (300 ms) — every fragment was
-discarded, no response_complete was emitted, and the operator had to
-repeat the answer. The reported metrics (6 speech-starts, 450 ms speech,
-complete at 11.04 s > 10 s timeout) match the engine mechanics exactly.
+Root cause: `min_speech_ms` (300 ms) required CONTIGUOUS above-threshold
+frames — one 50 ms sub-threshold frame while below the minimum
+discarded the entire accumulated utterance, fragmenting natural speech
+(syllable gaps, plosive closures, breath) into rejected bursts.
 
-These tests document CURRENT behavior — they are the reproduction
-evidence for the investigation, not the fix.
+Fix: an unqualified burst now holds a bounded bridge window
+(`bridge_ms`, 300 ms) instead of instant-discarding. Speech resumed
+inside the window continues accumulating — silent frames never count
+toward the minimum — and silence outlasting the window discards the
+burst exactly as before. Qualified utterances keep the full
+`end_silence_ms` endpoint window; response-timeout, playback-
+suppression and session-reset semantics are unchanged.
 """
 
 from runtime.interaction import InteractionEngine, SimulatedMicProvider
@@ -19,7 +22,7 @@ def _mk(cfg=None, playback=None):
     t = [1000.0]
     eng = InteractionEngine(
         provider=SimulatedMicProvider(cfg or {}),
-        on_director_event=lambda e: evs.append(e["type"]),
+        on_director_event=lambda e: evs.append(e),
         playback_active=playback or (lambda: False),
         now=lambda: t[0], auto_tick=False,
         cfg=cfg or {})
@@ -37,62 +40,44 @@ def _sil(eng, n):
         eng.provider.feed(-80.0)
 
 
+def _types(evs):
+    return [e["type"] for e in evs]
+
+
 # ---------------------------------------------------------------------------
-# R0430 first answer — cumulative 500 ms of speech, fragmented, all rejected
+# R0430 — the first answer now completes; no repeat needed
 # ---------------------------------------------------------------------------
 
-def test_fragmented_answer_never_completes():
-    """Three bursts (200 + 150 + 100 ms = 450 ms cumulative) each under
-    the 300 ms contiguous minimum → three speech_started events, three
-    discards, session still listening — exactly the R0430 first answer."""
+def test_fragmented_first_answer_completes():
+    """Three bursts (200 + 150 + 100 ms) separated by 50 ms dips now
+    bridge into ONE utterance — 450 ms cumulative qualifies, the
+    response completes, the operator never has to repeat."""
     eng, evs, t = _mk()
     eng.arm(); eng.tick()
-    assert eng.state == "listening"
 
-    for frames in (4, 3, 2):            # 200ms, 150ms, 100ms bursts
+    for frames in (4, 3, 2):            # R0430 first-answer pattern
         _spk(eng, frames)
-        _sil(eng, 1)                    # ONE 50 ms dip ends the burst
-        assert eng.state == "listening"     # discarded, back to listening
-
-    assert evs.count("interaction.speech_started") == 3
-    assert "interaction.response_complete" not in evs
-    assert eng._discarded_starts == 3
-    # cumulative speech was 450 ms — WELL over the 300 ms minimum —
-    # but contiguity is required, so none of it qualified
-    assert eng._total_speech_ms == 450.0
-
-
-def test_single_frame_dip_resets_accumulation():
-    """One sub-threshold frame mid-utterance discards 250 ms of
-    accumulated speech — a plosive gap or breath resets the clock."""
-    eng, evs, t = _mk()
-    eng.arm(); eng.tick()
-    _spk(eng, 5)                        # 250 ms accumulated
-    _sil(eng, 1)                        # single 50 ms dip
-    assert eng.state == "listening"
-    assert eng._speech_ms == 0.0        # accumulator zeroed
-    _spk(eng, 5)                        # another 250 ms — restarts at 0
-    _sil(eng, 1)
-    assert eng.state == "listening"     # 500 ms total speech, still none
-    assert eng._discarded_starts == 2
-
-
-# ---------------------------------------------------------------------------
-# post-qualification asymmetry — after 300 ms the SAME dips are tolerated
-# ---------------------------------------------------------------------------
-
-def test_dips_tolerated_only_after_qualification():
-    """Once 300 ms contiguous speech has qualified, subsequent dips
-    enter EOS and resumed speech re-accumulates — the fragility is only
-    in the first 300 ms of each utterance attempt."""
-    eng, evs, t = _mk()
-    eng.arm(); eng.tick()
-    _spk(eng, 8)                        # 400 ms — qualified
-    _sil(eng, 1)
+        _sil(eng, 1)                    # 50 ms dip — bridged, not fatal
+        assert eng._speech_ms > 0       # accumulator preserved
+    _sil(eng, 1)                        # answer ends
     assert eng.state == "end_of_speech_candidate"
-    _spk(eng, 3)                        # resume — same utterance
+    t[0] += 2.0                         # end_silence
+    eng.tick()
+    assert eng.state == "response_complete"
+    assert eng._discarded_starts == 0
+
+
+def test_cumulative_speech_across_bridged_gaps():
+    """Qualifying speech accumulates ACROSS bridged gaps; the silent
+    frames inside gaps do not count toward the 300 ms minimum."""
+    eng, evs, t = _mk()
+    eng.arm(); eng.tick()
+    _spk(eng, 2)                        # 100 ms
+    _sil(eng, 3)                        # 150 ms gap — inside bridge
+    assert eng.state == "end_of_speech_candidate"
+    _spk(eng, 4)                        # +200 ms = 300 ms total
     assert eng.state == "speech_active"
-    assert eng._speech_ms == 550.0      # keeps accumulating
+    assert eng._speech_ms == 300.0      # only speaking frames counted
     _sil(eng, 1)
     t[0] += 2.0
     eng.tick()
@@ -100,64 +85,180 @@ def test_dips_tolerated_only_after_qualification():
 
 
 # ---------------------------------------------------------------------------
-# R0430 end-to-end — repeat answer completes past the 10 s deadline
+# rejection preserved — noise bursts and over-wide gaps still fail
 # ---------------------------------------------------------------------------
 
-def test_in_flight_utterance_outlives_response_timeout():
-    """Non-classifying sessions only enforce response_timeout_s while
-    LISTENING — an utterance in flight at the deadline completes via
-    the EOS path, explaining R0430's 11.04 s > 10 s completion."""
-    eng, evs, t = _mk(cfg={"response_timeout_s": 10})
+def test_isolated_noise_burst_rejected():
+    """A single <300 ms blip with silence past the bridge window is
+    discarded — HVAC clicks and knocks still can't answer for a guest."""
+    eng, evs, t = _mk()
     eng.arm(); eng.tick()
-    listen_at = t[0]
-
-    _spk(eng, 4); _sil(eng, 1)          # first answer: 3 fragments
-    _spk(eng, 3); _sil(eng, 1)
-    _spk(eng, 2); _sil(eng, 1)
-    assert evs.count("interaction.speech_started") == 3
-
-    t[0] = listen_at + 9.4              # operator repeats at ~8–9.4 s
-    _spk(eng, 9)                        # second answer: 450 ms contiguous
+    _spk(eng, 3)                        # 150 ms knock
     _sil(eng, 1)
-    assert eng.state == "end_of_speech_candidate"
-    t[0] += 1.6                         # end_silence 1.5 s → ~11.05 s
+    assert eng.state == "end_of_speech_candidate"   # bridging
+    t[0] += 0.4                         # 400 ms > bridge_ms 300
     eng.tick()
-    assert eng.state == "response_complete"
-    # completed at ~11.05 s — past the configured 10 s timeout, because
-    # the deadline is skipped while a non-classifying utterance is in
-    # flight (window_states == (LISTENING,))
+    assert eng.state == "listening"
+    assert eng._discarded_starts == 1
+    assert eng._speech_ms == 0.0
+    assert eng._qualified_utterances == 0
+    assert "interaction.response_complete" not in _types(evs)
 
 
-def test_timeout_only_fires_while_pure_listening():
-    """The 10 s deadline DOES fire if the session is quiescent at the
-    mark — the bypass is specifically utterances in flight."""
-    eng, evs, t = _mk(cfg={"response_timeout_s": 10})
+def test_gap_beyond_bridge_splits_utterances():
+    """Bursts separated by MORE than bridge_ms are separate attempts —
+    the first is discarded, the second starts the accumulator fresh."""
+    eng, evs, t = _mk()
     eng.arm(); eng.tick()
-    _spk(eng, 4); _sil(eng, 1)          # fragmented, discarded
-    t[0] += 11.0                        # no second answer this time
+    _spk(eng, 3)                        # 150 ms
+    _sil(eng, 1)
+    t[0] += 0.4                         # gap 400+50 ms > 300 bridge
+    eng.tick()
+    assert eng.state == "listening"
+    assert eng._discarded_starts == 1
+    _spk(eng, 3)                        # new attempt — 150 ms again
+    _sil(eng, 1)
+    t[0] += 0.4
+    eng.tick()
+    assert eng.state == "listening"     # still no qualifying utterance
+    assert eng._discarded_starts == 2
+    t[0] += 12.0                        # session eventually times out
     eng.tick()
     assert eng.state == "timeout"
 
 
 # ---------------------------------------------------------------------------
-# diagnostic concealment — completion data reports only the LAST utterance
+# unaffected paths — continuous speech, EOS, timeout, classification
 # ---------------------------------------------------------------------------
 
-def test_response_complete_reports_final_utterance_only():
-    """The completion event's speech_ms/peak_dbfs describe the accepted
-    utterance; the discarded first answer leaves only a speech_started
-    count — the session counters exist (_speech_evidence) but are only
-    attached to timeout/unrecognized outcomes, not response_complete."""
+def test_continuous_speech_unaffected():
     eng, evs, t = _mk()
     eng.arm(); eng.tick()
-    _spk(eng, 4); _sil(eng, 1)          # discarded first answer
-    _spk(eng, 8)                        # accepted: 400 ms at -30 dBFS
+    _spk(eng, 8)                        # 400 ms contiguous — as before
     _sil(eng, 1)
+    assert eng.state == "end_of_speech_candidate"
     t[0] += 2.0
     eng.tick()
     assert eng.state == "response_complete"
-    # _speech_ms/peak describe only the second utterance; the three
-    # discarded starts exist in counters but not in the event payload
-    assert eng._utterance_starts == 2
+    assert eng._qualified_utterances == 1
+
+
+def test_classifying_session_unaffected():
+    """`responses` sessions: a bridged utterance still ends via
+    speech_ended + recycle to listening, and the response window keeps
+    applying in every active state."""
+    spec = {"categories": {"yes": ["yes", "yeah"],
+                           "no": ["no", "nope"],
+                           "unsure": ["not sure", "maybe"]},
+            "timeout_s": 30}
+    eng, evs, t = _mk()
+    eng.arm({"responses": spec}); eng.tick()
+    _spk(eng, 2); _sil(eng, 3); _spk(eng, 4)   # bridged 300 ms
+    _sil(eng, 1)
+    assert eng.state == "end_of_speech_candidate"
+    t[0] += 2.0                          # end_silence, not bridge —
+    eng.tick()                           # qualified utterance
+    assert eng.state == "listening"      # recycled for classification
+    assert eng._discarded_starts == 0
+
+
+def test_classifying_unqualified_bridge_discard():
+    """A sub-minimum blip in a classifying session also discards at
+    bridge expiry — same rejection, session keeps listening."""
+    spec = {"categories": {"yes": ["yes"]}, "timeout_s": 30}
+    eng, evs, t = _mk()
+    eng.arm({"responses": spec}); eng.tick()
+    _spk(eng, 2); _sil(eng, 1)
+    t[0] += 0.4
+    eng.tick()
+    assert eng.state == "listening"
     assert eng._discarded_starts == 1
-    assert eng._total_speech_ms == 600.0    # session-wide truth
+
+
+def test_timeout_still_fires_while_pure_listening():
+    eng, evs, t = _mk(cfg={"response_timeout_s": 10})
+    eng.arm(); eng.tick()
+    _spk(eng, 2); _sil(eng, 1)
+    t[0] += 0.4                          # bridge expires → discard
+    eng.tick()
+    t[0] += 11.0
+    eng.tick()
+    assert eng.state == "timeout"
+
+
+def test_in_flight_utterance_still_outlives_timeout():
+    """Preserved semantics: a non-classifying utterance in flight at
+    the deadline completes via EOS — the 11.04 s > 10 s completion."""
+    eng, evs, t = _mk(cfg={"response_timeout_s": 10})
+    eng.arm(); eng.tick()
+    t[0] += 9.4
+    _spk(eng, 9)                        # 450 ms
+    _sil(eng, 1)
+    assert eng.state == "end_of_speech_candidate"
+    t[0] += 1.6                         # ~11.05 s
+    eng.tick()
+    assert eng.state == "response_complete"
+
+
+def test_cancel_during_bridge():
+    eng, evs, t = _mk()
+    eng.arm(); eng.tick()
+    _spk(eng, 2); _sil(eng, 1)
+    assert eng.state == "end_of_speech_candidate"
+    eng.cancel("test")
+    assert eng.state == "cancelled"
+
+
+def test_playback_suppression_gate_unchanged():
+    """arm() while dialogue is sounding waits for quiescence +
+    suppress_ms before LISTENING — bridge changes nothing."""
+    live = {"on": True}
+    eng, evs, t = _mk(playback=lambda: live["on"],
+                      cfg={"suppress_ms": 500})
+    eng.arm(); eng.tick()
+    assert eng.state == "armed"
+    live["on"] = False
+    t[0] += 0.6                          # past suppress window
+    eng.tick()
+    assert eng.state == "listening"
+
+
+def test_bridge_state_no_carryover_between_sessions():
+    """A bridged-but-unqualified burst cannot leak into the next
+    session — arm() resets the accumulator and EOS anchor."""
+    eng, evs, t = _mk()
+    eng.arm(); eng.tick()
+    _spk(eng, 3); _sil(eng, 1)          # 150 ms bridged, never expires
+    eng.arm(); eng.tick()               # new session
+    assert eng._speech_ms == 0.0
+    assert eng._eos_at is None
+    assert eng._utterance_starts == 0
+    assert eng._discarded_starts == 0
+    _spk(eng, 6); _sil(eng, 1)          # fresh 300 ms contiguous
+    t[0] += 2.0
+    eng.tick()
+    assert eng.state == "response_complete"
+
+
+# ---------------------------------------------------------------------------
+# session evidence on the success path
+# ---------------------------------------------------------------------------
+
+def test_response_complete_carries_session_evidence():
+    """Rejected segments no longer concealed — response_complete now
+    includes speech_starts/discarded/qualified/total_speech_ms so the
+    run report shows the fragmented first attempt."""
+    eng, evs, t = _mk()
+    eng.arm(); eng.tick()
+    _spk(eng, 2); _sil(eng, 1)
+    t[0] += 0.4; eng.tick()             # first attempt discarded
+    _spk(eng, 8); _sil(eng, 1)          # accepted answer
+    t[0] += 2.0
+    eng.tick()
+    assert eng.state == "response_complete"
+    ev = eng._last_event["data"]["session_evidence"]
+    assert ev["speech_starts"] == 2
+    assert ev["discarded_starts"] == 1
+    assert ev["qualified_utterances"] == 1
+    assert ev["total_speech_ms"] == 500
+    assert ev["peak_dbfs"] == -30.0

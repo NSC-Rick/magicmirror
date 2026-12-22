@@ -58,6 +58,9 @@ INTERACTION_DEFAULTS = {
     "sample_rate": 16000,
     "channels": 1,
     "min_speech_ms": 300,
+    "bridge_ms": 300,                # silence tolerated inside an
+                                     # unqualified utterance before
+                                     # discard (syllable-gap bridging)
     "end_silence_ms": 1500,
     "response_timeout_s": 10,
     "unmatched_grace_s": 0,
@@ -72,6 +75,7 @@ _BOUNDS = {
     "sample_rate": (8000, 48000, int),
     "channels": (1, 2, int),
     "min_speech_ms": (50, 10000, int),
+    "bridge_ms": (0, 2000, int),
     "end_silence_ms": (100, 10000, int),
     "response_timeout_s": (1, 120, int),
     "unmatched_grace_s": (0, 60, float),
@@ -688,17 +692,16 @@ class InteractionEngine:
                     self._heard_speech = True
             else:
                 if self.state == STATE_SPEECH:
+                    self.state = STATE_EOS
+                    self._eos_at = self._now()
                     if self._speech_ms >= self._cfg["min_speech_ms"]:
-                        self.state = STATE_EOS
-                        self._eos_at = self._now()
                         self._heard_speech = True   # qualified utterance
                         self._qualified_utterances += 1
-                    else:
-                        # noise blip below min_speech — discard, still
-                        # listening; does not count as a response
-                        self._discarded_starts += 1
-                        self.state = STATE_LISTENING
-                        self._speech_ms = 0.0
+                    # else: unqualified burst holds EOS for bridge_ms —
+                    # syllable gaps don't fragment the utterance
+                    # (speech resumes into SPEECH and keeps
+                    # accumulating); silence past the window discards
+                    # it in _check_deadlines_locked.
             self._check_deadlines_locked()
 
     def on_device_event(self, kind, info=None):
@@ -747,26 +750,46 @@ class InteractionEngine:
                          "latency_ms", "candidates", "category",
                          "phrase", "categories")
                         if meta.get(k) is not None})
-        if self.state == STATE_EOS and \
-                (now - self._eos_at) * 1000 >= self._cfg["end_silence_ms"]:
-            data = {"speech_ms": int(self._speech_ms),
-                    "peak_dbfs": round(self._peak_dbfs, 1)
-                    if self._peak_dbfs is not None else None,
-                    "duration_s": round(now - (self._listen_at or now), 2)}
-            self._peak_dbfs = None
-            self._emit("interaction.speech_ended", data)
-            if self._session_spec:
-                # classifying session — an unmatched utterance does NOT
-                # close the window; recycle to listening (the window
-                # still measures from the original _listen_at)
-                self.state = STATE_LISTENING
-                self._speech_ms = 0.0
-                self._eos_at = None
-            else:
-                self._finish_locked(STATE_COMPLETE,
-                                    "interaction.response_complete",
-                                    data)
-                return
+        if self.state == STATE_EOS:
+            qualified = self._speech_ms >= self._cfg["min_speech_ms"]
+            # An unqualified burst is only bridged — silence outlasting
+            # bridge_ms discards it exactly as the old immediate
+            # discard did; a qualified utterance keeps the full
+            # end_silence_ms endpoint window.
+            deadline_ms = self._cfg["end_silence_ms"] if qualified \
+                else self._cfg["bridge_ms"]
+            if (now - self._eos_at) * 1000 >= deadline_ms:
+                if not qualified:
+                    # noise blip below min_speech — discard, still
+                    # listening; does not count as a response
+                    self._discarded_starts += 1
+                    self.state = STATE_LISTENING
+                    self._speech_ms = 0.0
+                    self._peak_dbfs = None
+                    self._eos_at = None
+                else:
+                    data = {"speech_ms": int(self._speech_ms),
+                            "peak_dbfs": round(self._peak_dbfs, 1)
+                            if self._peak_dbfs is not None else None,
+                            "duration_s":
+                                round(now - (self._listen_at or now), 2)}
+                    self._peak_dbfs = None
+                    self._emit("interaction.speech_ended", data)
+                    if self._session_spec:
+                        # classifying session — an unmatched utterance
+                        # does NOT close the window; recycle to
+                        # listening (the window still measures from the
+                        # original _listen_at)
+                        self.state = STATE_LISTENING
+                        self._speech_ms = 0.0
+                        self._eos_at = None
+                    else:
+                        self._finish_locked(
+                            STATE_COMPLETE,
+                            "interaction.response_complete",
+                            {**data,
+                             "session_evidence": self._speech_evidence()})
+                        return
         timeout_s = self._session_timeout_s or \
             self._cfg["response_timeout_s"]
         # The response window measures from LISTENING entry. For

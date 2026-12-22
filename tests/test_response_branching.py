@@ -359,7 +359,9 @@ class TestUnmatchedEvidence:
         eng.arm({"responses": SPEC})
         eng.tick()
         _speech_frames(eng, 2)
-        _silent_frames(eng, 1)              # blip discarded
+        _silent_frames(eng, 1)              # blip → bridge window
+        eng._eos_at -= 0.5                  # bridge expires → discard
+        eng.tick()
         _speech_frames(eng, 8)
         _silent_frames(eng)                 # qualified utterance → EOS
         eng._eos_at -= 2.0
@@ -454,8 +456,9 @@ class TestUnmatchedEvidence:
         clock.advance(3.0)                  # grace elapsed mid-speech
         eng.tick()
         assert eng.state == "speech_active" # not cut off
-        _silent_frames(eng, 1)              # blip ends → listening
-        eng.tick()
+        _silent_frames(eng, 1)              # blip ends → bridge window
+        clock.advance(0.4)                  # bridge expires → discard
+        eng.tick()                          # → listening → grace fires
         assert eng.result == "unrecognized"
 
     def test_classify_wins_over_pending_unmatched(self):

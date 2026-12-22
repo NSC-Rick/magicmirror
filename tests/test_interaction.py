@@ -98,7 +98,11 @@ def test_noise_blip_below_min_speech_is_discarded():
     eng.arm(); eng.tick()
     _speech(eng, 2)                     # 100 ms < 300 ms min
     _silent(eng, 1)
-    assert eng.state == "listening"     # back to listening, not EOS
+    # bridged: the burst holds EOS for bridge_ms before discard
+    assert eng.state == "end_of_speech_candidate"
+    t[0] += 0.4                          # > bridge_ms 300
+    eng.tick()
+    assert eng.state == "listening"     # discarded, back to listening
     t[0] += 11.0; eng.tick()
     assert eng.state == "timeout"
 
