@@ -5,6 +5,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Orphaned AWAKENING after standalone playback (R0377–R0380)
+
+Manual Studio playback (`play_media`, `/playback/play`,
+`/playback/category`) lifts DORMANT→AWAKENING ("playback start") so
+the clip presents on an awake mirror — but nothing ever handed the
+state back. Natural EOF emitted `playback_completed` and restored the
+black surface, yet the state machine stayed AWAKENING with the
+director IDLE and no lifecycle owner; AWAKENING has no
+`state_timeouts` entry, so the orphan persisted indefinitely and the
+dormant-gated summoning rule (`required_state: ["dormant"]`) rejected
+every voice activation until a manual Black/Dormant command.
+
+Terminal playback events (`ended` / `stopped` / `error`) now hand the
+wake back: when the event is current-generation, the state is
+AWAKENING, and no lifecycle owner is active (director exec, GIE
+session), the state machine transitions AWAKENING→DORMANT
+("playback finished — no owner"). Experience-owned wakes are
+untouched — the director still owns its lifecycle end-to-end — and
+superseded-generation events cannot steal the wake from a successor
+play. Natural EOF, explicit stop and playback failure all clean up;
+voice activation eligibility rules are unchanged.
+
 ### Fixed — Intermittent black flashes between scenes (R0351)
 
 `playback_completed`-driven scene transitions could expose the

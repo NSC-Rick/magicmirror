@@ -624,6 +624,31 @@ class RuntimeContext:
                 self.interaction.notify_playback_event(name)
                 if getattr(self, "speech", None):
                     self.speech.notify_playback_event(name)
+                self._restore_unowned_wake(snapshot)
+
+    def _restore_unowned_wake(self, snapshot):
+        """Playback-owned wake return. play_media / play_category lift
+        DORMANT→AWAKENING so a clip presents on an awake mirror, but for
+        a standalone (non-director) play nothing ever handed the state
+        back — AWAKENING has no timeout and no director owner, so the
+        mirror sat orphaned and dormant-gated voice activation rejected
+        every summon (R0377–R0380). On a terminal playback event, hand
+        the state back when no lifecycle owner is active."""
+        if self.sm.state != C.STATE_AWAKENING:
+            return
+        gen = snapshot.get("generation")
+        if gen is not None and gen != self.media.tracker.generation:
+            return                  # superseded event — a newer play owns it
+        if self.director._exec is not None:
+            return                  # an experience owns the lifecycle
+        from .interaction.engine import ACTIVE_STATES
+        if getattr(self.interaction, "state", None) in ACTIVE_STATES:
+            return                  # a guest-interaction session owns the wake
+        try:
+            self.sm.transition(C.STATE_DORMANT,
+                               "playback finished — no owner")
+        except InvalidTransition:
+            pass
 
     def _on_audio_event(self, etype, message, data=None):
         """AudioEngine events → log + Director (cue completions etc.)."""
