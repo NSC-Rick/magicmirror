@@ -5,6 +5,32 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Playback-integrity diagnostic: compositor darkness probe
+
+Optional, disabled-by-default `black_probe` subsystem: a bounded daemon
+samples the real composited frame via `grim -t ppm -` at a configurable
+rate (base `hz`, elevated `burst_hz` for `burst_window_s` after each
+media transition) and emits `black_episode` events classified
+`expected` / `unexpected` / `ambiguous` — correlated to exec_id,
+scene_id, cue_id, asset and tracker context at episode start. Mid-clip
+darkness under mapped content and seam darkness past
+`transition_grace_ms` are unexpected; dormant/internal/no-content
+darkness is expected; indeterminate contexts are ambiguous.
+
+Honesty guarantees: unavailable capture (no grim/Wayland) reports
+`unavailable` with a reason and retries; consecutive capture failures
+report `degraded`; coverage, latency, actual intervals and missed
+samples are measured, never synthesized — a non-running probe never
+reports zero flashes. Compositor darkness is labeled
+`compositor_grim` confidence — hardware-plane rendering can read
+black while the display is lit; the field check (grim during
+playback) and camera comparison decide physical truth.
+
+Bounded by construction: single worker thread, hard subprocess
+timeout (no overlapping grim), fixed ring buffers, episode-only event
+writes, no work on playback-critical threads. Metrics surface on
+`/status.black_probe`; teardown runs in the bounded shutdown steps.
+
 ### Fixed — Workshop speech detection: fragmented answers rejected (R0430)
 
 `min_speech_ms` (300 ms) required CONTIGUOUS above-threshold frames: a

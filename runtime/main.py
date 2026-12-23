@@ -337,6 +337,24 @@ class RuntimeContext:
             self.readiness.record("health_engine", status="skipped",
                                   critical=False, detail="disabled")
 
+        # Playback-integrity diagnostic — passive compositor darkness
+        # probe (optional, disabled by default; diagnostics only).
+        bpcfg = dict(getattr(config, "black_probe", {}) or {})
+        self.black_probe = None
+        if bpcfg.get("enabled"):
+            from .black_probe import BlackProbe
+            try:
+                self.black_probe = BlackProbe(
+                    bpcfg, events_log=self.events,
+                    context_cb=self._probe_context,
+                    display_env=getattr(config, "display_env", None))
+                self.black_probe.start()
+            except Exception as e:
+                log.warning("black_probe init failed: %s", e)
+                self.black_probe = None
+                self.readiness.record("black_probe", status="failed",
+                                      critical=False, detail=str(e))
+
         # Execution Run Reports (v0.10 observability) — an EventManager
         # listener assembles one canonical record per execution; the
         # recorder's writer thread owns ALL I/O so producer callbacks
@@ -650,6 +668,24 @@ class RuntimeContext:
         except InvalidTransition:
             pass
 
+    def _probe_context(self):
+        """BlackProbe correlation context — tracker + lifecycle snapshot.
+        Cheap locked reads only; called from the probe's own thread."""
+        t = self.media.tracker.snapshot()
+        ex = getattr(self.director, "_exec", None)
+        return {"state": self.sm.state,
+                "exec_id": t.get("exec_id"),
+                "scene_id": (ex or {}).get("scene_id"),
+                "cue_id": (ex or {}).get("cue_id"),
+                "asset_id": t.get("asset_id"),
+                "asset_name": t.get("asset_name"),
+                "status": t.get("status"),
+                "internal": self.media.tracker.internal,
+                "vout_mapped": t.get("vout_mapped"),
+                "loop": t.get("loop"),
+                "generation": t.get("generation"),
+                "item_index": t.get("item_index")}
+
     def _on_audio_event(self, etype, message, data=None):
         """AudioEngine events → log + Director (cue completions etc.)."""
         self.events.log(etype, message, device_id=self.config.device_id,
@@ -758,6 +794,9 @@ class RuntimeContext:
              lambda: self.animations.suspend(True)),
             ("sequences", 1.0,
              lambda: self.sequences.stop()),
+            ("black_probe", 1.0,
+             lambda: getattr(self, "black_probe", None)
+             and self.black_probe.stop()),
             # audio BEFORE media — releases the predecoded sources and
             # kills the ffmpeg/aplay children while the vout unwinds.
             ("audio", 4.0,

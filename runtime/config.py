@@ -41,6 +41,9 @@ DEFAULTS = {
     "state_timeouts": {          # optional auto-transitions, seconds
         "IDLE": {"seconds": 300, "to": "DEPARTING"},
     },
+    # Passive compositor darkness probe (playback-integrity diagnostic)
+    # — disabled by default; see black_probe.PROBE_DEFAULTS for keys.
+    "black_probe": {"enabled": False},
     "max_upload_mb": 512,
     # Sprint 2 — display management (validated against DISPLAY_DEFAULTS;
     # optional "resolution": "600x1024" overrides probing)

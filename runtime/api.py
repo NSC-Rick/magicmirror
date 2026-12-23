@@ -140,6 +140,10 @@ def create_api(runtime):
                         # failed init; surface it, don't 500 the poll
                         "speech": (runtime.speech.health()
                                    if runtime.speech else None),
+                        "black_probe":
+                            (runtime.black_probe.snapshot()
+                             if getattr(runtime, "black_probe", None)
+                             else {"enabled": False}),
                         "simulated": False})
 
     @bp.route("/diagnostics")

@@ -127,3 +127,21 @@ state_timeouts:
   IDLE:
     seconds: 300
     to: DEPARTING
+
+# Playback-integrity diagnostic — passive compositor darkness probe.
+# DISABLED BY DEFAULT. Measures real displayed imagery via grim; emits
+# black_episode events classified expected/unexpected/ambiguous with
+# exec/scene/asset correlation. Requires grim (wlroots compositor).
+# Benchmarking: set hz to 5/10/20/30; burst_hz elevates the rate for
+# burst_window_s after each media transition.
+#black_probe:
+#  enabled: false
+#  hz: 5.0
+#  burst_hz: 20.0
+#  burst_window_s: 1.5
+#  capture_timeout_s: 1.0
+#  pixel_threshold: 16          # max-channel < this = dark pixel
+#  black_fraction: 0.95         # sampled dark-pixel share = dark frame
+#  sample_stride: 8             # measure every Nth pixel
+#  transition_grace_ms: 250     # seam darkness beyond this = unexpected
+#  min_episode_ms: 40
