@@ -10,7 +10,7 @@ Simulated runtimes are cached per-device so state persists between requests.
 
 from types import SimpleNamespace
 
-from flask import current_app
+from flask import current_app, request
 
 from ..extensions import db
 from .device_client import RuntimeClient
@@ -61,6 +61,32 @@ def default_device():
             .order_by(Device.name).first())
 
 
+def selected_device(device_id=None):
+    """The operator's chosen runtime device.
+
+    Resolution order: explicit device_id → 'mm_device' browser cookie
+    → default_device(). A cookie naming a deleted or non-runtime
+    device is inert — it falls through to the default (the stale value
+    is left in place; nothing writes cookies server-side).
+
+    An UNREACHABLE device still resolves — adapters surface the
+    connection failure per call; operational commands are never
+    silently retargeted to a different device."""
+    from ..models import Device
+
+    did = device_id
+    if not did:
+        try:
+            did = request.cookies.get("mm_device")
+        except RuntimeError:           # outside a request context
+            did = None
+    if did:
+        d = db.session.get(Device, did)
+        if d and (d.device_type or "runtime") == "runtime":
+            return d
+    return default_device()
+
+
 def resolve_runtime_device(device_id=None):
     """Pick a runtime-capable device.
 
@@ -78,7 +104,7 @@ def resolve_runtime_device(device_id=None):
                           f"'{d.name}' is a {d.device_type} controller — "
                           f"select a runtime device for this operation")
         return d, None
-    d = default_device()
+    d = selected_device()
     if not d:
         return None, ("not_found", "no runtime device registered")
     return d, None

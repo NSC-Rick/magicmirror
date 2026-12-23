@@ -1110,7 +1110,7 @@ async function speechJournal() {
   } catch (e) { /* journal stays */ }
 }
 
-devSel.addEventListener('change', () => { refresh(); refreshSpeech();
+devSel.addEventListener('change', () => { document.cookie='mm_device='+encodeURIComponent(devSel.value)+';path=/;samesite=lax'; refresh(); refreshSpeech();
   speechJournal(); });
 renderSeqMembers();
 refresh(); journal(); refreshSpeech(); speechJournal();

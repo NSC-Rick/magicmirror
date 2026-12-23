@@ -12,7 +12,7 @@ from flask import Blueprint, jsonify, render_template, request
 
 from ..extensions import db
 from ..models import Device, Experience
-from ..services.adapter import default_device, get_adapter
+from ..services.adapter import get_adapter, selected_device
 from ..services.device_client import DeviceError
 from shared import constants as C
 from shared.schemas import err, ok
@@ -76,7 +76,7 @@ def lab_page():
 def _ad(p=None):
     p = p or request.get_json(force=True, silent=True) or request.args
     device = (db.session.get(Device, p.get("device_id"))
-              if p.get("device_id") else default_device())
+              if p.get("device_id") else selected_device())
     if not device:
         return None, (jsonify(err(C.ERR_NOT_FOUND,
                                   "no target device")), 404)

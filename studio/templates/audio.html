@@ -353,7 +353,7 @@ BUSES.forEach(b => {
   });
 });
 
-devSel.addEventListener('change', refresh);
+devSel.addEventListener('change', () => { document.cookie='mm_device='+encodeURIComponent(devSel.value)+';path=/;samesite=lax'; refresh(); });
 refresh(); setInterval(refresh, 3000);
 </script>
 {% endblock %}

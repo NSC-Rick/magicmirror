@@ -7,7 +7,7 @@ from ..extensions import db
 from ..models import (Device, Experience, ExperienceStep, MediaAsset,
                       LightingPreset)
 from ..services.adapter import (
-    get_adapter, default_device, resolve_runtime_device)
+    get_adapter, resolve_runtime_device, selected_device)
 from ..services.device_client import DeviceError
 from ..services.events import log_event
 from ..services.rehearsal import manager as rehearsal_manager
@@ -128,8 +128,10 @@ def monitor_page():
     exps = (Experience.query
             .filter_by(kind="directed", status="published", enabled=True)
             .order_by(Experience.name).all())
+    sel = selected_device()
     return render_template("experience_monitor.html", devices=devices,
-                           experiences=exps)
+                           experiences=exps,
+                           selected_id=sel.id if sel else "")
 
 
 @bp.route("/<exp_id>")

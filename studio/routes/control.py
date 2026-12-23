@@ -10,7 +10,7 @@ from flask import Blueprint, jsonify, request
 from ..extensions import db
 from ..models import Character, Device, EventLog, MediaAsset
 from ..services.adapter import (
-    get_adapter, default_device, resolve_runtime_device)
+    get_adapter, resolve_runtime_device)
 from ..services.device_client import DeviceError
 from ..services.events import log_event
 from shared import constants as C

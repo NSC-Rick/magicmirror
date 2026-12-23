@@ -6,8 +6,8 @@
   <div class="desc" id="connLabel">connecting…</div>
 </div>
 
-<select id="mdevice" onchange="poll()" class="mt">
-  {% for d in devices %}<option value="{{ d.id }}">{{ d.name }}</option>{% endfor %}
+<select id="mdevice" onchange="document.cookie='mm_device='+encodeURIComponent(this.value)+';path=/;samesite=lax';poll()" class="mt">
+  {% for d in devices %}<option value="{{ d.id }}" {{ 'selected' if d.id == selected_id }}>{{ d.name }}</option>{% endfor %}
 </select>
 
 <div class="remote-state" id="mstate">—</div>

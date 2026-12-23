@@ -160,7 +160,11 @@ function fmtUptime(sec) {
   return s + 's';
 }
 
-function setDevice(id) { DEVICE_ID = id; poll(); ccLoad(); }
+function setDevice(id) {
+  document.cookie = 'mm_device=' + encodeURIComponent(id) +
+    ';path=/;samesite=lax';
+  location.search = '?device_id=' + encodeURIComponent(id);
+}
 
 function setSelMode(mode) {
   SEL_MODE = mode;
@@ -186,12 +190,21 @@ async function maint(on) {
 
 async function poll() {
   if (!DEVICE_ID) return;
+  const want = DEVICE_ID;
   try {
-    const d = await api('/api/status?device_id=' + DEVICE_ID);
-    const s = d.status || {}, g = d.diagnostics || {};
+    const d = await api('/api/status?device_id=' + want);
+    if (want !== DEVICE_ID ||
+        (d.device && d.device.id && d.device.id !== want)) return;
+    const s = d.status || {}, g = d.diagnostics || {}, dv = d.device || {};
+    document.getElementById('dname').textContent = dv.name || '—';
+    document.getElementById('dmode').textContent = dv.mode || '—';
+    document.getElementById('dseen').textContent = dv.last_seen_at || '—';
     document.getElementById('rstate').innerHTML = stateBadge(s.state || '—', s.simulated);
-    document.getElementById('rreachable').textContent =
-      d.reachable ? (s.simulated ? 'simulated runtime' : 'live hardware') : 'unreachable';
+    const rr = document.getElementById('rreachable');
+    rr.textContent =
+      d.reachable ? (s.simulated ? 'simulated runtime' : 'live hardware')
+                  : 'unreachable';
+    rr.classList.toggle('dim', !d.reachable);
     // runtime-process uptime — /status now carries uptime_sec via the
     // same read-only contract; diagnostics is the fallback source
     const up = s.uptime_sec ?? g.uptime_sec;

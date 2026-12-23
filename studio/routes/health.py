@@ -8,7 +8,7 @@ from flask import Blueprint, Response, jsonify, render_template, request
 
 from ..extensions import db
 from ..models import Device
-from ..services.adapter import default_device, get_adapter
+from ..services.adapter import get_adapter, selected_device
 from ..services.device_client import DeviceError
 from shared import constants as C
 from shared import diagnostics_contract as DC
@@ -46,8 +46,7 @@ def _pick(device_id=None):
         d = db.session.get(Device, device_id)
         if d and (d.device_type or "runtime") == "runtime":
             return d
-    live = [d for d in _runtime_devices() if d.mode == "live"]
-    return live[0] if live else (_runtime_devices() or [None])[0]
+    return selected_device()
 
 
 def _call(device, fn):

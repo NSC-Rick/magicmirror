@@ -13,7 +13,7 @@ from shared.production_report import (
 
 from ..extensions import db
 from ..models import Character, MediaAsset
-from ..services.adapter import default_device, get_adapter
+from ..services.adapter import selected_device, get_adapter
 from ..services.device_client import DeviceError
 
 
@@ -58,7 +58,7 @@ def _resolvers():
 def _deployed_ids(device=None):
     """asset_ids present on the runtime's index, or None when the
     runtime is unreachable (deployed status unknown, not absent)."""
-    device = device or default_device()
+    device = device or selected_device()
     if not device:
         return None
     try:

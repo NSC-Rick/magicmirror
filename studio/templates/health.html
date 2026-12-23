@@ -54,7 +54,7 @@
 <script>
 const CL = {{ health_classes | tojson }};
 let ov = null;
-function pickDev() { location.search = '?device_id=' + devSel.value; }
+function pickDev() { document.cookie='mm_device='+encodeURIComponent(devSel.value)+';path=/;samesite=lax'; location.search = '?device_id=' + devSel.value; }
 snapBtn.href = '/health/snapshot?device_id=' + devSel.value;
 
 function badge(h) {

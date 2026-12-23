@@ -14,7 +14,7 @@ from ..models import (
 )
 from ..services import media_inspect
 from ..services.adapter import (
-    get_adapter, default_device, resolve_runtime_device)
+    get_adapter, resolve_runtime_device, selected_device)
 from ..services.device_client import DeviceError
 from ..services.events import log_event
 from ..services.storage import get_storage, safe_filename, sha256_file
@@ -116,7 +116,7 @@ def api_list():
                   if s in (a.name or "").lower()
                   or s in (a.original_filename or "").lower()
                   or s in " ".join(a.tags_list).lower()]
-    deployed_map = _runtime_deployed_map(default_device())
+    deployed_map = _runtime_deployed_map(selected_device())
     out = []
     for a in assets:
         d = _serialize(a)
@@ -375,7 +375,7 @@ def api_update(asset_id):
 
     sync_state, sync_detail = asset.sync_state or "local", {}
     if changed:
-        device = default_device()
+        device = selected_device()
         if device:
             sync_state, sync_detail = _sync_to_runtime(asset, device)
         else:
@@ -397,7 +397,7 @@ def api_sync(asset_id):
     asset = db.session.get(MediaAsset, asset_id)
     if not asset:
         return jsonify(err(C.ERR_NOT_FOUND, "asset not found")), 404
-    device = default_device()
+    device = selected_device()
     if not device:
         return jsonify(err(C.ERR_NOT_FOUND, "no target device")), 404
     state, detail = _sync_to_runtime(asset, device)

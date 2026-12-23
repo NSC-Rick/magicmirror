@@ -5,8 +5,8 @@
   <div><h2>Experience Execution Monitor</h2>
     <div class="desc">Live directed-experience state on the selected runtime</div></div>
   <div class="btn-row">
-    <select id="devSel">{% for d in devices %}
-      <option value="{{ d.id }}">{{ d.name }} ({{ d.mode }})</option>{% endfor %}
+    <select id="devSel" onchange="document.cookie='mm_device='+encodeURIComponent(devSel.value)+';path=/;samesite=lax';">{% for d in devices %}
+      <option value="{{ d.id }}" {{ 'selected' if d.id == selected_id }}>{{ d.name }} ({{ d.mode }})</option>{% endfor %}
     </select>
     <select id="expSel">{% for e in experiences %}
       <option value="{{ e.id }}">{{ e.name }} v{{ e.version }}</option>{% endfor %}

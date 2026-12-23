@@ -1,7 +1,7 @@
-from flask import Blueprint, render_template
+from flask import Blueprint, render_template, request
 
 from ..models import Character, Device
-from ..services.adapter import get_adapter, default_device
+from ..services.adapter import get_adapter, selected_device
 from ..services.device_client import DeviceError
 from shared import constants as C
 
@@ -11,7 +11,7 @@ bp = Blueprint("main", __name__)
 @bp.route("/")
 def dashboard():
     devices = Device.query.order_by(Device.name).all()
-    device = default_device()
+    device = selected_device(request.args.get("device_id"))
     status, diagnostics, error = {}, {}, None
     if device:
         try:

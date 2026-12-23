@@ -5,6 +5,33 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Studio device selection consistency
+
+Device selection is now resolved centrally by `selected_device()`:
+explicit `device_id` → persisted `mm_device` cookie →
+`default_device()`. Previously the dashboard selector only set a
+client-side variable while every page render and several proxy paths
+re-resolved `default_device()`, so selecting a different runtime
+(e.g. home → portable during commissioning) left the Runtime Details
+card and render-time status polling bound to the old endpoint.
+
+- Dashboard `setDevice` persists `mm_device` and reloads with the
+  explicit `?device_id=`, so selection survives navigation, reloads
+  and Studio restarts.
+- `dashboard()`, media/audio/interaction render and proxy fallbacks,
+  health `_pick`, reports and `resolve_runtime_device` all honor the
+  persisted selection. Per-page selectors (audio, interaction,
+  health, mobile, experience monitor) write the same cookie.
+- `poll()` refreshes Runtime Details (name/mode/last-seen) from the
+  `device` object in `/api/status`, dims and labels the reachability
+  indicator when `reachable: false`, and ignores responses whose
+  `device.id` no longer matches the current selection (stale-poll
+  guard for rapid switching).
+- An unreachable selected device stays selected and reports
+  `unreachable` — commands are never silently retargeted. A stale
+  cookie naming a deleted or non-runtime device falls through to the
+  default. Studio-only change; no runtime/schema impact.
+
 ### Added — Playback-integrity diagnostic: compositor darkness probe
 
 Optional, disabled-by-default `black_probe` subsystem: a bounded daemon

@@ -11,7 +11,7 @@ from flask import (Blueprint, Response, jsonify, render_template,
                    request)
 
 from ..models import Device
-from ..services.adapter import get_adapter, default_device
+from ..services.adapter import get_adapter, selected_device
 from ..services.device_client import DeviceError
 from shared.execution_report import (EXECUTION_TYPES, EXECUTION_OUTCOMES,
                                      ACCEPTANCE_STATUSES, events_csv,
@@ -26,7 +26,7 @@ def _pick_device():
         dev = Device.query.get(did)
         if dev:
             return dev
-    return default_device()
+    return selected_device()
 
 
 def _adapter():
